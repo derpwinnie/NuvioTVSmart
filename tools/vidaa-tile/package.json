@@ -1,0 +1,14 @@
+{
+  "name": "nuvio-vidaa-tile",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-timeout=120000 test/*.test.mjs"
+  },
+  "dependencies": {
+    "mqtt": "^5.16.0"
+  },
+  "devDependencies": {
+    "aedes": "^0.51.3"
+  }
+}
