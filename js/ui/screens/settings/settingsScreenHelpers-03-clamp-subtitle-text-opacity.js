@@ -1,136 +1,12 @@
-import { Router } from "../../navigation/routerState.js";
+import { normalizeSubtitleVerticalOffset } from "../../../core/player/subtitleVerticalOffset.js";
 
-import { ScreenUtils } from "../../navigation/screen.js";
-
-import { addonRepository } from "../../../data/repository/addonRepository.js";
-
-import { LocalStore } from "../../../core/storage/localStore.js";
-
-import { SessionStore } from "../../../core/storage/sessionStore.js";
-
-import { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
-
-import { HomeCatalogStore } from "../../../data/local/homeCatalogStore.js";
-
-import { accentColorForTheme, ThemeStore } from "../../../data/local/themeStore.js";
-
-import { MemberAccessRepository } from "../../../data/remote/supabase/memberAccessRepository.js";
-
-import { ThemeManager } from "../../theme/themeManager.js";
-
-import { ThemeColors } from "../../theme/themeColors.js";
-
-import { availableThemeIds, resolveThemeName } from "../../theme/themeAccess.js";
-
-import { renderMemberBrandWordmark } from "../../components/memberBrandWordmark.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import {
-  SUBTITLE_VERTICAL_OFFSET_DEFAULT,
-  SUBTITLE_VERTICAL_OFFSET_MAX,
-  SUBTITLE_VERTICAL_OFFSET_MIN,
-  normalizeSubtitleVerticalOffset
-} from "../../../core/player/subtitleVerticalOffset.js";
-
-import {
-  SUBTITLE_TEXT_OPACITY_MAX,
-  SUBTITLE_TEXT_OPACITY_MIN,
-  SUBTITLE_TEXT_OPACITY_STEP,
-  normalizeSubtitleTextOpacity
-} from "../../../core/player/subtitleTextOpacity.js";
-
-import { TorrentSettingsStore } from "../../../data/local/torrentSettingsStore.js";
-
-import { LayoutPreferences } from "../../../data/local/layoutPreferences.js";
-
-import { ExperienceModeStore } from "../../../data/local/experienceModeStore.js";
-
-import { MdbListSettingsStore } from "../../../data/local/mdbListSettingsStore.js";
-
-import { AnimeSkipSettingsStore } from "../../../data/local/animeSkipSettingsStore.js";
-
-import {
-  DEBRID_SETTINGS_DEFAULTS,
-  DEBRID_SORT_PROFILES,
-  DEBRID_STREAM_AUDIO_CHANNELS,
-  DEBRID_STREAM_AUDIO_TAGS,
-  DEBRID_STREAM_ENCODES,
-  DEBRID_STREAM_LANGUAGES,
-  DEBRID_STREAM_QUALITIES,
-  DEBRID_STREAM_RESOLUTIONS,
-  DEBRID_STREAM_VISUAL_TAGS,
-  DEFAULT_STREAM_PREFERENCES,
-  normalizeDebridStreamPreferences,
-  DebridSettingsStore
-} from "../../../data/local/debridSettingsStore.js";
-
-import { StreamBadgeSettingsStore } from "../../../data/local/streamBadgeSettingsStore.js";
-
-import { DebridApi } from "../../../data/remote/api/debridApi.js";
-
-import { DEBRID_AUTH_METHODS, DebridProviders } from "../../../core/debrid/debridProviders.js";
-
-import { DEBRID_DEVICE_AUTH_STATUS, DebridDeviceAuthService } from "../../../core/debrid/debridDeviceAuthService.js";
-
-import { ProfileManager } from "../../../core/profile/profileManager.js";
-
-import { AuthManager } from "../../../core/auth/authManager.js";
-
-import { SupabaseApi } from "../../../data/remote/supabase/supabaseApi.js";
-
-import { Platform } from "../../../platform/index.js";
-
-import { TizenCapabilities } from "../../../platform/tizen/tizenCapabilities.js";
-
-import { isFastHorizontalNavigationEnabled } from "../../../platform/sharedKeys.js";
-
-import { CW_DISPLAY_SNAPSHOT_KEY, CW_ENRICHMENT_CACHE_KEY } from "../home/homeConstants.js";
-
-import { I18n } from "../../../i18n/index.js";
-
-import { isContentRtl } from "../../../core/util/contentTextDirection.js";
-
-import { PluginManager } from "../../../core/player/pluginManager.js";
-
-import { QrCodeGenerator } from "../../../core/qr/qrCodeGenerator.js";
-
-import { TraktAuthService } from "../../../data/repository/traktAuthService.js";
-
-import { mdbListRepository } from "../../../data/repository/mdbListRepository.js";
-
-import {
-  getStreamBadgePreviewSections,
-  normalizeStreamBadgeChipColor,
-  STREAM_BADGE_IMPORT_LIMIT
-} from "../../../core/streams/streamBadgeRules.js";
+import { normalizeSubtitleTextOpacity } from "../../../core/player/subtitleTextOpacity.js";
 
 import {
   TRAKT_CONTINUE_WATCHING_DAYS_CAP_ALL,
   TraktLibrarySourceMode,
-  TraktSettingsStore,
   WatchProgressSource
 } from "../../../data/local/traktSettingsStore.js";
-
-import {
-  activateLegacySidebarAction,
-  bindRootSidebarEvents,
-  getRootSidebarNodes,
-  getRootSidebarSelectedNode,
-  getSidebarProfileState,
-  isModernSidebarBlurAvailable,
-  isSelectedSidebarAction,
-  isRootSidebarNode,
-  renderRootSidebar,
-  setModernSidebarExpanded,
-  setLegacySidebarExpanded
-} from "../../components/sidebarNavigation.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { getLatestAppUpdate } from "../../../core/update/appUpdateService.js";
-
-import { showAppUpdatePrompt } from "../../components/appUpdatePrompt.js";
 
 import { AVAILABLE_LANGUAGES } from "./settingsScreenHelpers-02-available-languages.js";
 
@@ -299,7 +175,6 @@ export const SECTION_META = [
     labelKey: "settings.sections.appearance.label",
     subtitleKey: "settings.sections.appearance.subtitle"
   },
-  { id: "ambient", labelKey: "ambient_mode_title", subtitleKey: "ambient_mode_subtitle" },
   {
     id: "layout",
     labelKey: "settings.sections.layout.label",
@@ -319,19 +194,14 @@ export const SECTION_META = [
     hideFromNav: true
   },
   {
-    id: "integration",
-    labelKey: "settings.sections.integration.label",
-    subtitleKey: "settings.sections.integration.subtitle"
-  },
-  {
-    id: "streams",
-    labelKey: "settings_stream_badges_section",
-    subtitleKey: "settings_stream_badges_description"
-  },
-  {
     id: "playback",
     labelKey: "settings.sections.playback.label",
     subtitleKey: "settings.sections.playback.subtitle"
+  },
+  {
+    id: "integration",
+    labelKey: "settings.sections.integration.label",
+    subtitleKey: "settings.sections.integration.subtitle"
   },
   {
     id: "trakt",
@@ -355,6 +225,7 @@ export const SECTION_ICONS = {
   profiles: "people",
   watchParty: "groups",
   appearance: "palette",
+  ambient: "tv",
   layout: "grid_view",
   contentDiscovery: "explore",
   plugins: "build",

@@ -1,7 +1,10 @@
-import { customPosterForItem, posterFallbackAttributes } from "../../../core/poster/customPoster.js";
-/* eslint-disable no-unused-vars */
+import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
+import { isLayoutMirrored } from "../../../i18n/layoutDirection.js";
+import { posterFallbackAttributes } from "../../../core/poster/customPoster.js";
+import { scaleUiPx } from "../../../platform/uiPlane.js";
+import { posterGridArtwork, renderPosterGridLogo } from "../../components/posterGrid.js";
 import * as internals from "./libraryScreen.js";
-import { calculateAdaptivePosterGridMetrics } from "./libraryPosterGridLayout.js";
+import { calculateAdaptivePosterGridMetrics } from "../../components/posterGridLayout.js";
 
 const LIBRARY_POSTER_GRID_COLUMN_GAP = 24;
 const LIBRARY_POSTER_GRID_ROW_GAP = 32;
@@ -17,51 +20,60 @@ export function createLibraryScreenMethods03() {
     escapeHtml,
     t,
     bookmarkOutlineSvg,
-    selectorValue
+    selectorValue,
+    groupLibraryItemsByType
   } = internals;
 
   return {
     applyNoCssGridPosterLayout() {
-      const grid = this.container?.querySelector(".library-poster-grid");
-      if (!(grid instanceof HTMLElement) || !document.documentElement.classList.contains("no-css-grid")) {
+      if (!document.documentElement.classList.contains("no-css-grid")) {
         return;
       }
-
-      const cards = Array.from(grid.children).filter((node) => node.classList.contains("library-grid-card"));
-      if (!cards.length) {
+      const columnGap = scaleUiPx(LIBRARY_POSTER_GRID_COLUMN_GAP);
+      const rowGap = scaleUiPx(LIBRARY_POSTER_GRID_ROW_GAP);
+      const grids = Array.from(this.container?.querySelectorAll(".library-poster-grid") || []).filter(
+        (grid) => grid instanceof HTMLElement
+      );
+      if (!grids.length) {
         return;
       }
+      grids.forEach((grid) => {
+        const cards = Array.from(grid.children).filter((node) => node.classList.contains("library-grid-card"));
+        if (!cards.length) {
+          return;
+        }
+        const posterWidthValue = getComputedStyle(grid).getPropertyValue("--home-poster-width");
+        const parsedPosterWidth = Number.parseFloat(posterWidthValue);
+        const minPosterWidth = Number.isFinite(parsedPosterWidth) && parsedPosterWidth > 0 ? parsedPosterWidth : 252;
+        const css = globalThis.CSS;
+        const supportsGridTemplate =
+          typeof css?.supports === "function" &&
+          css.supports("display", "grid") &&
+          css.supports("grid-template-columns", `repeat(auto-fill, minmax(${minPosterWidth}px, 1fr))`);
+        if (supportsGridTemplate) {
+          return;
+        }
+        const layout = calculateAdaptivePosterGridMetrics(grid.getBoundingClientRect().width, minPosterWidth, columnGap);
+        if (!layout) {
+          return;
+        }
+        grid.classList.add("library-poster-grid-flex-fallback");
+        const lastRow = Math.floor((cards.length - 1) / layout.columns);
+        cards.forEach((card, index) => {
+          const row = Math.floor(index / layout.columns);
+          const column = index % layout.columns;
+          const cardsInRow = Math.min(layout.columns, cards.length - row * layout.columns);
+          // Android fills the column only in Landscape Poster Mode.
+          const cardWidth = grid.classList.contains("library-grid-landscape") ? layout.cardWidth : minPosterWidth;
+          const width = `${cardWidth}px`;
 
-      const posterWidthValue = getComputedStyle(grid).getPropertyValue("--library-poster-width");
-      const parsedPosterWidth = Number.parseFloat(posterWidthValue);
-      const minPosterWidth = Number.isFinite(parsedPosterWidth) && parsedPosterWidth > 0 ? parsedPosterWidth : 252;
-      const css = globalThis.CSS;
-      const supportsGridTemplate =
-        typeof css?.supports === "function" &&
-        css.supports("display", "grid") &&
-        css.supports("grid-template-columns", `repeat(auto-fill, minmax(${minPosterWidth}px, 1fr))`);
-      if (supportsGridTemplate) {
-        return;
-      }
-
-      const layout = calculateAdaptivePosterGridMetrics(grid.getBoundingClientRect().width, minPosterWidth, LIBRARY_POSTER_GRID_COLUMN_GAP);
-      if (!layout) {
-        return;
-      }
-
-      grid.classList.add("library-poster-grid-flex-fallback");
-      const lastRow = Math.floor((cards.length - 1) / layout.columns);
-      cards.forEach((card, index) => {
-        const row = Math.floor(index / layout.columns);
-        const column = index % layout.columns;
-        const cardsInRow = Math.min(layout.columns, cards.length - row * layout.columns);
-        const width = `${layout.cardWidth}px`;
-
-        card.style.flex = `0 0 ${width}`;
-        card.style.width = width;
-        card.style.maxWidth = width;
-        card.style.marginRight = column < cardsInRow - 1 ? `${LIBRARY_POSTER_GRID_COLUMN_GAP}px` : "0";
-        card.style.marginBottom = row < lastRow ? `${LIBRARY_POSTER_GRID_ROW_GAP}px` : "0";
+          card.style.flex = `0 0 ${width}`;
+          card.style.width = width;
+          card.style.maxWidth = width;
+          card.style[isLayoutMirrored() ? "marginLeft" : "marginRight"] =
+            column < cardsInRow - 1 ? `${columnGap + layout.cardWidth - cardWidth}px` : "0";
+          card.style.marginBottom = row < lastRow ? `${rowGap}px` : "0";
+        });
       });
     },
     updateRenderedLibraryContent(state, { preservePickerRow = true, preserveFocus = null } = {}) {
@@ -103,14 +115,16 @@ export function createLibraryScreenMethods03() {
         contentMount.outerHTML = this.renderLibraryContentArea(state);
       }
 
-      this.applyNoCssGridPosterLayout();
-      this.buildGridRows();
-      ScreenUtils.indexFocusables(this.container);
+      // Sync sidebar classes before layout/row measurement so the grid rows
+      // match the final content width (modern/collapsible sidebar has no main offset).
       bindRootSidebarEvents(this.container, {
         currentRoute: "library",
         onSelectedAction: () => this.focusMainNode(),
         onExpandSidebar: () => this.focusSidebarNode()
       });
+      this.applyNoCssGridPosterLayout();
+      this.buildGridRows();
+      ScreenUtils.indexFocusables(this.container);
       if (this.isModalFocusLocked()) {
         return;
       }
@@ -132,35 +146,52 @@ export function createLibraryScreenMethods03() {
       this.restoreFocus();
     },
     renderGrid(items) {
-      items = items.map((item) => customPosterForItem(item, "library"));
       const state = this.controller.getState();
+      const sections = groupLibraryItemsByType(items);
       return `
           <section class="library-grid-wrap">
-            <div class="library-grid library-poster-grid">
-              ${items
-                .map((item) => {
-                  const focusKey = `${item.type}:${item.id}`;
-                  const isWatched = isTitleItemWatched(item, state.watchedTitleIds);
-                  return `
-                  <article class="library-grid-card focusable"
-                           data-action="openDetail"
-                           data-item-id="${escapeHtml(item.id)}"
-                           data-item-type="${escapeHtml(item.type || "movie")}"
-                           data-item-title="${escapeHtml(item.name || item.id || "Untitled")}"
-                           data-poster-src="${escapeHtml(item.poster || "")}"
-                           data-backdrop-src="${escapeHtml(item.background || "")}"
-                           data-addon-base-url="${escapeHtml(item.addonBaseUrl || "")}"
-                           data-focus-key="${escapeHtml(focusKey)}">
-                    <div class="library-grid-poster${item.poster ? "" : " placeholder"}">
-                      ${item.poster ? `<img class="library-grid-poster-image" src="${escapeHtml(item.poster)}"${posterFallbackAttributes(item)} alt="" loading="lazy" decoding="async" />` : ""}
-                      ${isWatched ? renderTitleWatchedBadge({ className: "library-watched-badge", iconClassName: "library-watched-badge-svg" }) : ""}
-                    </div>
-                    <div class="library-grid-title">${escapeHtml(item.name || item.id || "Untitled")}</div>
-                  </article>
-                `;
-                })
-                .join("")}
-            </div>
+            ${sections
+              .map(
+                (section) => `
+              <section class="library-type-section" data-library-section="${escapeHtml(section.key)}">
+                <h2 class="library-type-section-title">${escapeHtml(section.title)}</h2>
+                <div class="library-grid library-poster-grid${this.layoutPrefs?.modernLandscapePostersEnabled ? " library-grid-landscape" : ""}">
+                  ${section.items
+                    .map((sourceItem) => {
+                      // Android shows every Library title as a poster, whatever shape its addon declared.
+                      const { item, forced, image, logo } = posterGridArtwork(
+                        { ...sourceItem, posterShape: "POSTER" },
+                        "library",
+                        this.layoutPrefs
+                      );
+                      const focusKey = `${item.type}:${item.id}`;
+                      const isWatched = isTitleItemWatched(item, state.watchedTitleIds);
+                      return `
+                      <article class="library-grid-card focusable"
+                               data-action="openDetail"
+                               data-item-id="${escapeHtml(item.id)}"
+                               data-item-type="${escapeHtml(item.type || "movie")}"
+                               data-item-title="${escapeHtml(item.name || item.id || "Untitled")}"
+                               data-poster-src="${escapeHtml(item.poster || "")}"
+                               data-backdrop-src="${escapeHtml(item.background || "")}"
+                               data-logo-src="${escapeHtml(item.logo || "")}"
+                               data-addon-base-url="${escapeHtml(item.addonBaseUrl || "")}"
+                               data-focus-key="${escapeHtml(focusKey)}">
+                        <div class="library-grid-poster${image ? "" : " placeholder"}">
+                          ${image ? `<img class="library-grid-poster-image" src="${escapeHtml(image)}"${posterFallbackAttributes(item, forced)} alt="" loading="lazy" decoding="async" />` : ""}
+                          ${renderPosterGridLogo(escapeHtml(logo))}
+                          ${isWatched ? renderTitleWatchedBadge({ className: "library-watched-badge", iconClassName: "library-watched-badge-svg" }) : ""}
+                        </div>
+                        <div class="library-grid-title" dir="${contentTextDirection(item.name || item.id)}">${escapeHtml(item.name || item.id || "Untitled")}</div>
+                      </article>
+                    `;
+                    })
+                    .join("")}
+                </div>
+              </section>
+            `
+              )
+              .join("")}
           </section>
         `;
     },

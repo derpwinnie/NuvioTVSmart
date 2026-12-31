@@ -1,12 +1,12 @@
+import { createRegExp } from "../util/dotAllRegExp.js";
 import { filenameMatches } from "./filenameEpisodeMatcher.js";
 import { indexOfPluginBingeMatch } from "./pluginBingeGroup.js";
+import { needsMissingHevcDecoder } from "./missingHevcDecoder.js";
 import { canResolveMediaServerStream } from "../../data/mediaserver/mediaServerRepository.js";
 // Auto stream selection, ported from the Android TV app's StreamAutoPlaySelector
 // and StreamAutoPlayPolicy so the two clients behave the same. Given the list of
 // streams shown in the picker and the user's auto-play settings, it returns the
 // stream that should play automatically, or null to leave the picker open.
-
-import { normalizeStreamMatchPattern, normalizeStreamSearchText } from "./streamDisplayText.js";
 
 export const STREAM_AUTO_PLAY_MODE = {
   MANUAL: "MANUAL",
@@ -34,13 +34,27 @@ function normalizeSource(value) {
   return STREAM_AUTO_PLAY_SOURCE[source] ? source : STREAM_AUTO_PLAY_SOURCE.ALL_SOURCES;
 }
 
+// Android (Kotlin) accepts leading inline flags such as the "(?is)" of its
+// "No Remux/HDR" preset; JS RegExp does not, so they become constructor flags.
+export function compileAutoPlayRegex(regexPattern) {
+  let pattern = String(regexPattern || "").trim();
+  let flags = "i";
+  const inline = /^\(\?([imsx]+)\)/.exec(pattern);
+  if (inline) {
+    pattern = pattern.slice(inline[0].length);
+    if (inline[1].includes("s")) flags += "s";
+    if (inline[1].includes("m")) flags += "m";
+  }
+  return createRegExp(pattern, flags);
+}
+
 export function isRegexSelectionConfigured(regexPattern) {
-  const pattern = normalizeStreamMatchPattern(regexPattern).trim();
+  const pattern = String(regexPattern || "").trim();
   if (!pattern || !/[a-z0-9]/i.test(pattern)) {
     return false;
   }
   try {
-    new RegExp(pattern, "i");
+    compileAutoPlayRegex(pattern);
     return true;
   } catch (_) {
     return false;
@@ -72,6 +86,16 @@ export function isAutoPlayEffectivelyEnabled(settings = {}) {
   return false;
 }
 
+function externalUrlOf(stream = {}) {
+  return String(stream?.externalUrl || stream?.raw?.externalUrl || "").trim();
+}
+
+// nuvio:// links open a page inside Nuvio, so they are playable; other external
+// links (error pages, websites) are not.
+export function isNuvioAppLink(stream = {}) {
+  return /^nuvio:\/\//i.test(externalUrlOf(stream));
+}
+
 // A stream is auto-playable when it can actually start playback. External-url
 // only entries (e.g. an addon's "open this website" cast link) are skipped so
 // auto-play never lands on a non-video page.
@@ -83,9 +107,13 @@ function isPlayableStream(stream = {}) {
   if (["CHECKING", "NOT_CACHED", "UNKNOWN"].includes(debridState)) {
     return false;
   }
+  if (needsMissingHevcDecoder(stream)) {
+    return false;
+  }
   return Boolean(
     stream &&
-    (canResolveMediaServerStream(stream) ||
+    (isNuvioAppLink(stream) ||
+      canResolveMediaServerStream(stream) ||
       stream.url ||
       stream.ytId ||
       stream.infoHash ||
@@ -103,6 +131,31 @@ function streamBingeGroup(stream = {}) {
   ).trim();
 }
 
+function streamAddonName(stream = {}) {
+  return String(
+    stream?.addonName || stream?.raw?.addonName || stream?.streamOrigin?.addonName || ""
+  ).trim();
+}
+
+export function isStreamFromAddon(stream = {}, addonName = "") {
+  const preferred = String(addonName || "").trim();
+  return Boolean(preferred && streamAddonName(stream) === preferred);
+}
+
+export function orderStreamsByPreferredAddon(streams = [], preferredAddonName = "") {
+  const list = Array.isArray(streams) ? streams.filter(Boolean) : [];
+  const preferred = String(preferredAddonName || "").trim();
+  if (!preferred || list.length <= 1) {
+    return list.slice();
+  }
+  const first = [];
+  const rest = [];
+  list.forEach((stream) => {
+    (isStreamFromAddon(stream, preferred) ? first : rest).push(stream);
+  });
+  return first.length ? [...first, ...rest] : list.slice();
+}
+
 /** The stream whose plugin variant continues the saved group when the strings are not equal. */
 function findPluginBingeGroupMatchStream(streams = [], targetGroup = "") {
   const group = String(targetGroup || "").trim();
@@ -117,12 +170,7 @@ function findPluginBingeGroupMatchStream(streams = [], targetGroup = "") {
 }
 
 function streamSearchableText(stream = {}) {
-  // Match the readable labels even when addons decorate them with mathematical
-  // letters or flag symbols. URLs and hashes are identities, not display text.
-  const parts = [stream.addonName, stream.name, stream.title, stream.description].map(
-    normalizeStreamSearchText
-  );
-  parts.push(stream.url);
+  const parts = [stream.addonName, stream.name, stream.title, stream.description, stream.url];
   if (stream.infoHash) {
     parts.push(stream.infoHash);
   }
@@ -160,21 +208,37 @@ function buildExcludeRegex(pattern) {
     return null;
   }
   try {
-    return new RegExp(normalizeStreamMatchPattern(`\\b(${words.join("|")})\\b`), "i");
+    return new RegExp(`\\b(${words.join("|")})\\b`, "i");
   } catch (_) {
     return null;
   }
 }
 
 export function selectAutoPlayStream(streams, options = {}) {
-  const list = Array.isArray(streams) ? streams.filter(Boolean) : [];
-  if (!list.length) {
+  const rawList = Array.isArray(streams) ? streams.filter(Boolean) : [];
+  if (!rawList.length) {
     return null;
+  }
+  const preferredAddonName = String(options.preferredAddonName || "").trim();
+  const list = orderStreamsByPreferredAddon(rawList, preferredAddonName);
+  if (preferredAddonName && !options.bingeGroupOnly) {
+    const watched = list.filter((stream) => isStreamFromAddon(stream, preferredAddonName));
+    // Android tries the watched addon's filename match and normal selection
+    // before falling back to another addon's filename match.
+    if (watched.length && watched.length < list.length) {
+      const watchedSelection = selectAutoPlayStream(watched, {
+        ...options,
+        preferredAddonName: ""
+      });
+      if (watchedSelection) {
+        return watchedSelection;
+      }
+    }
   }
   const filename = (stream) =>
     stream?.behaviorHints?.filename || stream?.raw?.behaviorHints?.filename;
   const preciseCandidates = list.filter(
-    (stream) => !stream.externalUrl && !stream.raw?.externalUrl && isPlayableStream(stream)
+    (stream) => (!externalUrlOf(stream) || isNuvioAppLink(stream)) && isPlayableStream(stream)
   );
   const group = String(options.preferredBingeGroup || "").trim();
   if (options.filenameOnlyFallback && options.preferredFilename) {
@@ -251,14 +315,19 @@ export function selectAutoPlayStream(streams, options = {}) {
   }
 
   // REGEX_MATCH
-  const pattern = normalizeStreamMatchPattern(options.regexPattern).trim();
+  const pattern = String(options.regexPattern || "").trim();
+  // An empty or unusable pattern matches everything as /(?:)/. Android's
+  // StreamAutoPlayPolicy treats that as unconfigured, so no stream is picked.
+  if (!isRegexSelectionConfigured(pattern)) {
+    return null;
+  }
   let includeRegex;
   try {
-    includeRegex = new RegExp(pattern, "i");
+    includeRegex = compileAutoPlayRegex(pattern);
   } catch (_) {
     return null;
   }
-  const excludeRegex = buildExcludeRegex(options.regexPattern);
+  const excludeRegex = buildExcludeRegex(pattern);
   const match = candidates.find((stream) => {
     if (!isPlayableStream(stream)) {
       return false;

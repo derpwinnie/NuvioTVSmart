@@ -1,19 +1,4 @@
-/* eslint-disable no-unused-vars */
-
-import { Router } from "../navigation/routerState.js";
 import { focusWithoutScroll } from "../navigation/focusWithoutScroll.js";
-
-import { ProfileManager } from "../../core/profile/profileManager.js";
-
-import { AvatarRepository } from "../../data/remote/supabase/avatarRepository.js";
-
-import { MemberAccessRepository } from "../../data/remote/supabase/memberAccessRepository.js";
-
-import { I18n } from "../../i18n/index.js";
-
-import { getTvRuntimePerformanceProfile } from "../../platform/tvRuntimePerformance.js";
-
-import { Platform } from "../../platform/index.js";
 
 import { syncSidebarStateClasses, scheduleRootSidebarTextFit } from "./sidebarNavigationHelpers-01-root-sidebar-items.js";
 
@@ -21,47 +6,6 @@ export function setModernSidebarExpanded(container, expanded) {
   const shell = container?.querySelector(".modern-sidebar-shell");
   if (!shell) {
     return false;
-  }
-  if (Platform.isVidaa()) {
-    const shouldExpand = Boolean(expanded);
-    const requestedExpanded = shell._vidaaSidebarExpanded ?? shell.classList.contains("expanded");
-    if (requestedExpanded === shouldExpand) {
-      return true;
-    }
-    shell._vidaaSidebarExpanded = shouldExpand;
-    const panel = shell.querySelector(".modern-sidebar-panel");
-    const pill = shell.querySelector(".modern-sidebar-pill");
-    if (shell._modernOpenTimer) {
-      clearTimeout(shell._modernOpenTimer);
-      shell._modernOpenTimer = null;
-    }
-    if (shell._modernCloseEndTimer) {
-      clearTimeout(shell._modernCloseEndTimer);
-      shell._modernCloseEndTimer = null;
-    }
-    shell.classList.toggle("expanded", shouldExpand);
-    shell.classList.toggle("opening", shouldExpand);
-    shell.classList.toggle("collapsing", !shouldExpand);
-    if (shouldExpand) {
-      shell.classList.add("panel-visible");
-      panel?.setAttribute("aria-hidden", "false");
-    }
-    pill?.setAttribute("aria-expanded", String(shouldExpand));
-    syncSidebarStateClasses(container);
-    if (shouldExpand) {
-      scheduleRootSidebarTextFit(container);
-      shell._modernOpenTimer = setTimeout(() => {
-        shell.classList.remove("opening");
-        shell._modernOpenTimer = null;
-      }, 120);
-    } else {
-      shell._modernCloseEndTimer = setTimeout(() => {
-        shell.classList.remove("panel-visible", "collapsing");
-        panel?.setAttribute("aria-hidden", "true");
-        shell._modernCloseEndTimer = null;
-      }, 120);
-    }
-    return true;
   }
   // Tizen fast path: Chromium 56-76 cannot composite the 395ms width +
   // 375ms panel scale animation at 60fps. Toggle instantly so menu

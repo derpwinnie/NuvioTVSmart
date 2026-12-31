@@ -1,16 +1,9 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
+import { computeOpenSubtitlesHash } from "../../../core/player/openSubtitlesHash.js";
 
 export function createPlayerScreenMethods68() {
-  const {
-    PlayerController,
-    subtitleRepository,
-    PlayerSettingsStore,
-    subtitleLabel,
-    normalizeTrackLanguageCode,
-    clamp,
-    normalizeSubtitleLanguageKey
-  } = internals;
+  const { subtitleRepository, PlayerSettingsStore, clamp, normalizeSubtitleLanguageKey, SUBTITLE_LANGUAGE_UNKNOWN_KEY } = internals;
+  const UNKNOWN_SUBTITLE_LANGUAGES = new Set(["", "und", "unk", "unknown", SUBTITLE_LANGUAGE_UNKNOWN_KEY]);
 
   return {
     async loadSubtitles() {
@@ -19,7 +12,31 @@ export function createPlayerScreenMethods68() {
       this.subtitleLoading = true;
 
       const sidecarSubtitles = this.collectStreamSidecarSubtitles();
-      const subtitleLookup = this.buildSubtitleLookupContext();
+      let subtitleLookup = this.buildSubtitleLookupContext();
+      const playbackUrl = String(this.activePlaybackUrl || "").trim();
+      const currentCandidate = typeof this.getCurrentStreamCandidate === "function" ? this.getCurrentStreamCandidate() : null;
+      // Android TV computes the OpenSubtitles hash only when the stream did not carry one,
+      // and sends it with the same subtitle request.
+      if (
+        subtitleLookup.id &&
+        subtitleLookup.type &&
+        !subtitleLookup.videoHash &&
+        playbackUrl &&
+        !this.isCurrentSourceLikelyHls?.(playbackUrl, currentCandidate) &&
+        !this.isCurrentSourceLikelyDash?.(playbackUrl, currentCandidate)
+      ) {
+        const computed = await computeOpenSubtitlesHash(
+          playbackUrl,
+          typeof this.getCurrentStreamRequestHeaders === "function" ? this.getCurrentStreamRequestHeaders(currentCandidate) : {}
+        );
+        if (requestToken === this.subtitleLoadToken && computed) {
+          this.subtitleLookupHash = { url: playbackUrl, ...computed };
+          subtitleLookup = this.buildSubtitleLookupContext();
+        }
+      }
+      if (requestToken !== this.subtitleLoadToken) {
+        return;
+      }
       try {
         this.subtitles = this.mergeSubtitleCandidates(sidecarSubtitles, []);
         this.refreshTrackDialogs();
@@ -33,6 +50,7 @@ export function createPlayerScreenMethods68() {
               subtitleLookup.id,
               subtitleLookup.videoId || null,
               {
+                contentId: subtitleLookup.contentId,
                 season: subtitleLookup.season,
                 episode: subtitleLookup.episode,
                 title: subtitleLookup.title,
@@ -53,10 +71,16 @@ export function createPlayerScreenMethods68() {
 
         const subtitleSettings = PlayerSettingsStore.get();
         const preferredOnly = Boolean(subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);
-        if (preferredOnly) {
-          const preferredTargets = new Set(this.getStartupPreferredSubtitleLanguageTargets());
+        const preferredTargets = preferredOnly ? new Set(this.getStartupPreferredSubtitleLanguageTargets()) : new Set();
+        // Without a preferred language the filter does nothing (Android parity), and subtitles with no
+        // usable language tag stay visible under Unknown since releases often mislabel them.
+        if (preferredTargets.size) {
           repositorySubtitles = repositorySubtitles.filter((entry) => {
-            const language = normalizeSubtitleLanguageKey(entry?.lang || entry?.language || entry?.languageCode || "");
+            const rawLanguage = String(entry?.lang || entry?.language || entry?.languageCode || "").trim();
+            const language = normalizeSubtitleLanguageKey(rawLanguage);
+            if (UNKNOWN_SUBTITLE_LANGUAGES.has(rawLanguage.toLowerCase()) || UNKNOWN_SUBTITLE_LANGUAGES.has(language)) {
+              return true;
+            }
             return Array.from(preferredTargets).some((target) => {
               if (language === target) return true;
               if (target === "pt" || target === "es") return false;
@@ -85,36 +109,6 @@ export function createPlayerScreenMethods68() {
           this.reapplyPendingWebOsAddonSubtitle?.();
         }
       }
-    },
-    attachExternalSubtitles() {
-      const video = PlayerController.video;
-      if (!video) {
-        return;
-      }
-
-      this.clearMountedExternalSubtitleTracks();
-
-      this.builtInSubtitleCount = this.getTextTracks().length;
-      const usingAvPlay = typeof PlayerController.isUsingAvPlay === "function" ? PlayerController.isUsingAvPlay() : false;
-      if (usingAvPlay) {
-        return;
-      }
-
-      this.subtitles.forEach((subtitle, index) => {
-        if (!subtitle.url) {
-          return;
-        }
-        const subtitleId = subtitle.id || subtitle.url || `subtitle-${index}`;
-        const track = document.createElement("track");
-        track.kind = "subtitles";
-        track.label = subtitle.lang || subtitleLabel(index);
-        track.srclang = normalizeTrackLanguageCode(subtitle.lang) || "und";
-        track.src = subtitle.url;
-        track.default = false;
-        track.setAttribute("data-addon-subtitle-id", subtitleId);
-        video.appendChild(track);
-        this.externalTrackNodes.push(track);
-      });
     },
     moveControlFocus(delta) {
       const controls = this.getControlDefinitions();
@@ -232,7 +226,7 @@ export function createPlayerScreenMethods68() {
         this.controlFocusZone = "buttons";
         this.controlFocusIndex = Math.max(
           0,
-          this.getControlDefinitions().findIndex((entry) => entry.action === "speed" || entry.action === "aspect")
+          this.getControlDefinitions().findIndex((entry) => ["speed", "aspect", "streamInfo"].includes(entry.action))
         );
         this.renderControlButtons();
         return;

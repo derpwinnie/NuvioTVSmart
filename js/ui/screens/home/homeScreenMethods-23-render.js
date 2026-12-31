@@ -1,7 +1,13 @@
+import { renderClassicFocusBackdrop, syncClassicFocusGradient } from "./classicFocusGradient.js";
+import { ARTWORK_BASE_MARKUP } from "../../components/artworkBackground.js";
+import { homeBackgroundClass, homeBackgroundMode, syncHomeArtworkBackground } from "./homeArtworkBackground.js";
+import { posterLabelsEnabledForLayout } from "../../../data/local/layoutPreferences.js";
+import { homeCardDepthRingStyle } from "../../theme/cardDepthRing.js";
 import { ensureHeroMdbListRatings } from "./homeHeroMdbListLoad.js";
 import * as internals from "./homeScreenContext.js";
-import { hasMountedHomeDom, updateHomeDom } from "./homeDomUpdate.js";
+import { hasMountedHomeDom, shouldRefreshHomeDomDerivedSetup, updateHomeDom } from "./homeDomUpdate.js";
 import { supportsHomeGridRowWindow } from "./homeRowWindow.js";
+import { HOME_COMPACT_CW_CARDS, selectCompactHomeRowKeys } from "./homeRowCompletion.js";
 import { hasMarkedFirstHomePaint, markFirstHomePaint } from "../../../core/diagnostics/bootTiming.js";
 
 export function createHomeScreenMethods23() {
@@ -20,6 +26,7 @@ export function createHomeScreenMethods23() {
     homePerfNow,
     logHomePerf,
     renderHeroBackdropImage,
+    buildLegacyHomeSizingStyle,
     buildModernHomeSizingStyle,
     renderHomeLoadingState,
     shouldEnrichModernHero,
@@ -54,9 +61,6 @@ export function createHomeScreenMethods23() {
         !this.isRestoringFocusFromBack &&
         !this.pendingBackFocusState
       );
-      this.teardownModernTrackScrollPagination();
-      this.teardownContinueWatchingProgressiveRendering();
-      this.invalidateNavigationModel();
       const backFocusState = this.isRestoringFocusFromBack ? this.pendingBackFocusState || this.readStoredReturnFocusState() || null : null;
       const liveFocusState = this.captureCurrentFocusState();
       const savedFocusState = this.savedFocusStates?.[this.layoutMode] || null;
@@ -86,7 +90,12 @@ export function createHomeScreenMethods23() {
       const modernCarouselHasContent = this.layoutMode === "modern" && Boolean(this.rows?.length || this.continueWatchingDisplay?.length);
       const showHeroSection = (modernCarouselHasContent || Boolean(this.layoutPrefs?.heroSectionEnabled)) && Boolean(heroItem);
       const modernLandscapePostersEnabled = this.layoutMode === "modern" && Boolean(this.layoutPrefs?.modernLandscapePostersEnabled);
-      const modernLandscapeLayoutClass = modernLandscapePostersEnabled ? " home-modern-landscape-posters" : "";
+      const legacyLandscapePostersEnabled = this.layoutMode !== "modern" && Boolean(this.layoutPrefs?.modernLandscapePostersEnabled);
+      const modernLandscapeLayoutClass = modernLandscapePostersEnabled
+        ? " home-modern-landscape-posters"
+        : legacyLandscapePostersEnabled
+          ? " home-landscape-posters"
+          : "";
       const modernHeroFullScreenBackdropClass =
         this.layoutMode === "modern" && Boolean(this.layoutPrefs?.modernHeroFullScreenBackdropEnabled)
           ? " home-modern-fullscreen-backdrop"
@@ -97,16 +106,23 @@ export function createHomeScreenMethods23() {
         : "";
       const classicGradientClass =
         this.layoutMode === "classic" && this.layoutPrefs?.classicFocusGradientEnabled ? " home-classic-focus-gradient" : "";
-      const layoutClass = `home-layout-${this.layoutMode}${modernLandscapeLayoutClass}${modernHeroFullScreenBackdropClass}${modernSidebarLayoutClass}${depthClass}${classicGradientClass}`;
+      const backgroundMode = homeBackgroundMode(this.layoutMode, this.layoutPrefs);
+      const artworkClass = backgroundMode === "NORMAL" ? "" : ` ${homeBackgroundClass(backgroundMode)}`;
+      // Android keeps the Classic label at the expanded label's height so the row never shifts.
+      const posterExpandClass = this.layoutPrefs?.focusedPosterBackdropExpandEnabled ? " home-poster-expand-enabled" : "";
+      const layoutClass = `home-layout-${this.layoutMode}${posterExpandClass}${modernLandscapeLayoutClass}${modernHeroFullScreenBackdropClass}${modernSidebarLayoutClass}${depthClass}${classicGradientClass}${artworkClass}`;
       const sizingStyle = [
-        this.layoutMode === "modern" ? buildModernHomeSizingStyle(this.layoutPrefs) : "",
+        this.layoutMode === "modern"
+          ? buildModernHomeSizingStyle(this.layoutPrefs)
+          : buildLegacyHomeSizingStyle(this.layoutPrefs, this.layoutMode),
+        homeCardDepthRingStyle(this.layoutPrefs, this.layoutMode),
         `--card-depth-edge:${Number(this.layoutPrefs?.cardDepthEdgeStrength ?? 28) / 100}`,
         `--card-depth-sheen:${Number(this.layoutPrefs?.cardDepthSheenStrength ?? 10) / 100}`,
         `--card-depth-coverage:${Number(this.layoutPrefs?.cardDepthEdgeCoverage ?? 0)}%`
       ]
         .filter(Boolean)
         .join(";");
-      const showPosterLabels = this.layoutPrefs?.posterLabelsEnabled !== false;
+      const showPosterLabels = posterLabelsEnabledForLayout(this.layoutPrefs, this.layoutMode);
       const showCatalogAddonName = this.layoutPrefs?.catalogAddonNameEnabled !== false;
       const showCatalogTypeSuffix = this.layoutPrefs?.catalogTypeSuffixEnabled !== false;
       const pendingPosterFocusState = this.pendingPosterHoldFocus?.rowKey
@@ -115,9 +131,13 @@ export function createHomeScreenMethods23() {
             itemIndex: Number(this.pendingPosterHoldFocus.index || 0)
           }
         : null;
-      const focusState =
-        pendingPosterFocusState ||
-        (!this.homeHoldFocusLocked && retainedFocusState && retainedFocusState.focusKind === "item" ? retainedFocusState : null);
+      // A focused Continue Watching card must reach the CW render limit below, or a
+      // card past the first batch is not in the DOM when the return focus lands.
+      const retainedMainFocusState =
+        retainedFocusState && (retainedFocusState.focusKind === "continue" || retainedFocusState.focusKind === "item")
+          ? retainedFocusState
+          : null;
+      const focusState = pendingPosterFocusState || (!this.homeHoldFocusLocked ? retainedMainFocusState : null);
       const continueWatchingEnabled = this.layoutPrefs?.continueWatchingEnabled !== false;
       const continueWatchingRows = continueWatchingEnabled
         ? partitionContinueWatchingRows(this.continueWatchingDisplay || [], this.layoutPrefs?.continueWatchingSortMode)
@@ -136,7 +156,10 @@ export function createHomeScreenMethods23() {
           ? continueWatchingRows.main.length
           : Math.min(
               Number(this.continueWatchingDisplay?.length || 0),
-              Math.max(this.getContinueWatchingRenderBatchSize(), continueWatchingFocusIndex >= 0 ? continueWatchingFocusIndex + 1 : 0)
+              Math.max(
+                this.layoutMode === "modern" && this.homeCwCompact ? HOME_COMPACT_CW_CARDS : this.getContinueWatchingRenderBatchSize(),
+                continueWatchingFocusIndex >= 0 ? continueWatchingFocusIndex + 1 : 0
+              )
             );
       const focusedPosterFlowConfig = this.getFocusedPosterFlowConfig(this.layoutPrefs || {});
       const expandFocusedPoster =
@@ -173,11 +196,27 @@ export function createHomeScreenMethods23() {
       let modernLayoutPayload = null;
       let legacyRowsPayload = null;
 
-      if (this.isInitialHomeLoading) {
-        mainContentMarkup = renderHomeLoadingState();
+      const homeGateReleased = this.updateHomeStableGate();
+      if (!homeGateReleased) {
+        const bootGuard = globalThis.NuvioBootGuard;
+        mainContentMarkup = bootGuard?.isSplashVisible() && bootGuard.isStartupSplashEnabled?.() !== false ? "" : renderHomeLoadingState();
         this.catalogSeeAllMap = new Map();
       } else if (this.layoutMode === "modern") {
+        this.homeCompletedRowKeys = this.homeCompletedRowKeys || new Set();
+        const compactRowKeys = selectCompactHomeRowKeys(
+          this.rows || [],
+          // With the menu or a dialog open the viewport stays on the last card.
+          focusState?.rowKey || this.lastMainFocus?.dataset?.navRowKey || "",
+          this.homeCompletedRowKeys
+        );
+        (this.rows || []).forEach((row) => {
+          if (!compactRowKeys.has(String(row.homeCatalogKey || ""))) {
+            this.homeCompletedRowKeys.add(String(row.homeCatalogKey || ""));
+          }
+        });
+        this.homeCompactRowKeys = compactRowKeys;
         modernLayoutPayload = renderModernHomeLayout({
+          compactRowKeys,
           rows: this.rows,
           heroItem,
           heroCandidates: this.heroCandidates,
@@ -197,6 +236,7 @@ export function createHomeScreenMethods23() {
           focusedRowKey: focusState?.rowKey || "",
           focusedItemIndex: Number.isFinite(focusState?.itemIndex) ? focusState.itemIndex : -1,
           expandFocusedPoster,
+          artworkBackground: backgroundMode !== "NORMAL",
           buildModernHeroPresentation,
           renderHeroBackdropImage,
           renderContinueWatchingSection,
@@ -210,6 +250,7 @@ export function createHomeScreenMethods23() {
           escapeHtml,
           escapeAttribute
         });
+        this.homeRowRenderContext = modernLayoutPayload.rowContext;
         this.catalogSeeAllMap = modernLayoutPayload.catalogSeeAllMap;
         mainContentMarkup = modernLayoutPayload.markup;
       } else {
@@ -246,6 +287,7 @@ export function createHomeScreenMethods23() {
           expandFocusedPoster: false,
           rowItemLimit: classicCatalogRowItemLimit,
           gridMaxDisplayItems,
+          preferLandscapePosters: legacyLandscapePostersEnabled,
           watchedTitleIds: this.watchedTitleIds,
           mountedRowMarkups: canUpdateInPlace ? this.renderedRowMarkups : null
         });
@@ -281,7 +323,8 @@ export function createHomeScreenMethods23() {
               expanded: Boolean(this.sidebarExpanded),
               pillIconOnly: Boolean(this.pillIconOnly)
             })}
-
+            ${classicGradientClass ? renderClassicFocusBackdrop() : ""}
+            ${artworkClass ? ARTWORK_BASE_MARKUP : ""}
             <main class="home-main home-screen-main">
               <div class="home-route-content${routeEnterClass}">
                 ${mainContentMarkup}
@@ -309,6 +352,9 @@ export function createHomeScreenMethods23() {
           this.cancelModernCameraFollow({ stopAnimations: true });
           this.cancelFocusedPosterFlow();
           this.expandedPosterNode = null;
+          this.hydratedHomeLazyRows = null;
+          this.homeLazyImageEntriesByRow = null;
+          this.homeLazyImageEntriesIndexRef = null;
         }
         // Rows whose markup is the one already mounted are not parsed again.
         const rowsPayload = modernLayoutPayload || legacyRowsPayload;
@@ -341,6 +387,12 @@ export function createHomeScreenMethods23() {
           }
         }
       }
+      // Android drops the startup splash in the composition that draws Home: releasing it any earlier
+      // uncovers an empty Home until this commit. While the boot is active the router releases it.
+      const splashGuard = globalThis.NuvioBootGuard;
+      if (homeGateReleased && splashGuard?.isSplashVisible() && !splashGuard.isActive()) {
+        splashGuard.ready();
+      }
       this.applyHeroDescriptionAutoScroll?.();
       this.homeGridColumnCount = null;
       if (this.layoutMode === "grid") {
@@ -352,6 +404,22 @@ export function createHomeScreenMethods23() {
         // geometric grouping and no row window.
         this.homeGridColumnCount = supportsHomeGridRowWindow() ? gridColumnCount : null;
       }
+      // A Grid model is grouped by the measured column count, so it is only
+      // reusable while that measurement (or the geometric fallback DOM) is the
+      // one the model was built from.
+      const gridModelStale =
+        this.layoutMode === "grid" && (!this.homeGridColumnCount || this.navModel?.gridColumnCount !== this.homeGridColumnCount);
+      // Read the model before the teardown below: an unchanged render must keep
+      // the mounted model instead of invalidating it and rebuilding it.
+      const navigationModelValid =
+        Boolean(this.navModel) && this.navModel.domVersion === Number(this.navigationDomVersion || 0) && !gridModelStale;
+      // Background updates often reproduce the mounted markup exactly. The DOM,
+      // navigation model and image index are still valid then, so only a real
+      // markup change or an invalidated model needs the DOM-derived setup.
+      const refreshDomDerivedSetup = shouldRefreshHomeDomDerivedSetup({
+        markupUnchanged: markupUnchanged && canUpdateInPlace,
+        navigationModelValid
+      });
       const focusSurvived = Boolean(
         updatedInPlace &&
         liveFocusedNode?.isConnected &&
@@ -371,18 +439,28 @@ export function createHomeScreenMethods23() {
           this.container.querySelector(".home-screen-shell.home-layout-modern:not(.home-modern-landscape-posters)")
         );
       }
-      bindRootSidebarEvents(this.container, {
-        currentRoute: "home",
-        onSelectedAction: () => this.closeSidebarToContent(),
-        onExpandSidebar: () => this.openSidebar()
-      });
-      this.scheduleModernSidebarPillAutoCollapse();
+      if (refreshDomDerivedSetup) {
+        this.teardownModernTrackScrollPagination();
+        this.teardownContinueWatchingProgressiveRendering();
+        this.invalidateNavigationModel();
+        bindRootSidebarEvents(this.container, {
+          currentRoute: "home",
+          onSelectedAction: () => this.closeSidebarToContent(),
+          onExpandSidebar: () => this.openSidebar()
+        });
+        this.scheduleModernSidebarPillAutoCollapse();
 
-      this.buildNavigationModel();
-      this.bindHomeViewportEvents();
-      this.setupContinueWatchingProgressiveRendering();
+        this.buildNavigationModel();
+        this.bindHomeViewportEvents();
+        this.setupContinueWatchingProgressiveRendering();
+        if (this.layoutMode === "modern") {
+          this.setupModernTrackScrollPagination();
+        }
+      }
       if (this.layoutMode === "modern") {
-        this.setupModernTrackScrollPagination();
+        this.scheduleModernRowFadeUpdate?.({ refreshMetrics: true });
+      } else {
+        this.resetModernRowFade?.();
       }
       const canAttemptRestore = Boolean(retainedFocusState);
       let restoredFocus = focusSurvived;
@@ -506,17 +584,26 @@ export function createHomeScreenMethods23() {
       if (this.layoutMode === "grid") {
         this.setupGridStickyHeader(showHeroSection);
       }
+      syncClassicFocusGradient(this, this.container?.querySelector(".home-main .focusable.focused"));
+      syncHomeArtworkBackground(this);
       this.startHeroRotation();
       if (this.layoutMode === "modern" && heroItem && shouldEnrichModernHero(heroItem)) {
         void this.enrichCurrentHeroAsync(heroItem);
       }
       this.homeRouteEnterPending = false;
       this.renderedLayoutMode = this.layoutMode;
-      this.ensureHomeTruncationObservers();
-      this.scheduleHomeTruncationUpdate();
+      if (refreshDomDerivedSetup) {
+        this.ensureHomeTruncationObservers();
+        this.scheduleHomeTruncationUpdate();
+      }
       void ensureHeroMdbListRatings.call(this);
-      this.scheduleHomeLazyImageHydration(null, { refreshIndex: true });
+      if (refreshDomDerivedSetup) {
+        this.scheduleHomeLazyImageHydration(null, { refreshIndex: true });
+      }
       this.scheduleReturnFocusRestore();
+      if (homeGateReleased && this.layoutMode === "modern") {
+        this.scheduleHomeRowCompletion?.();
+      }
       const mountedRows = Number(this.navModel?.rows?.length || 0);
       const mountedCards = Number((this.navModel?.rows || []).reduce((total, rowNodes) => total + rowNodes.length, 0));
       logHomePerf("render", {

@@ -1,7 +1,6 @@
 import { activeStreamLinkProfile } from "../../../data/local/streamLinkCacheStore.js";
-/* eslint-disable no-unused-vars */
+import { warmStreamingLibsForPlayback } from "../../../runtime/loadStreamingLibs.js";
 import * as internals from "./streamScreen.js";
-import { shouldShowVidaaAutoPlaySelecting } from "../../../platform/vidaa/vidaaAutoPlaySelecting.js";
 
 export function createStreamScreenMethods03() {
   const {
@@ -17,7 +16,6 @@ export function createStreamScreenMethods03() {
     normalizeAddonLogoLookup,
     preloadAddonLogoImages,
     Environment,
-    isAutoPlayEffectivelyEnabled,
     ensureAddonLogoImageProxyReady
   } = internals;
 
@@ -25,6 +23,7 @@ export function createStreamScreenMethods03() {
     async mount(params = {}, navigationContext = {}) {
       streamRepository.setLocalPluginSearchPaused(false);
       this.container = document.getElementById("stream");
+      warmStreamingLibsForPlayback();
       ScreenUtils.show(this.container);
       this.params = params || {};
       this.bindStreamParty();
@@ -50,6 +49,7 @@ export function createStreamScreenMethods03() {
       this.hasRenderedStreamRouteShell = false;
       this.renderedStreamListStable = false;
       this.renderedStreamListStreams = null;
+      this.renderedStreamFocusStreams = null;
       this.renderedStreamListSourceChips = null;
       // Returning here from the player is a back navigation, not a fresh open, so
       // do not auto-resume or auto-play again. Otherwise exiting the player drops
@@ -74,18 +74,12 @@ export function createStreamScreenMethods03() {
         (String(this.params?.resumeStreamIdentity || "").trim() || String(this.params?.preferredStreamId || "").trim())
       );
       this.autoPlayAttempted = returningFromPlayer;
-      this.autoPlayLaunching = false;
-      this.vidaaAutoPlayUiActive = shouldShowVidaaAutoPlaySelecting({
-        isVidaa: Environment.isVidaa(),
-        isBackNavigation: Boolean(navigationContext?.isBackNavigation),
-        manualSelection: Boolean(this.params?.manualSelection),
-        autoPlayMode: playerSettings.streamAutoPlayMode,
-        autoPlayEnabled: isAutoPlayEffectivelyEnabled(playerSettings)
-      });
-      this.cancelAutoPlayCountdown();
       this.cancelAutoPlaySelectionWait();
+      this.cancelAutoPlayHardTimeout();
       const autoPlayWaitSeconds = Math.max(0, Math.trunc(Number(playerSettings.streamAutoPlayTimeoutSeconds || 0)));
+      this.autoPlayTimeoutUnlimited = autoPlayWaitSeconds === 2147483647;
       this.autoPlaySelectionReady = autoPlayWaitSeconds === 0;
+      this.initializeDirectAutoPlayFlow({ returningFromPlayer });
       if (autoPlayWaitSeconds > 0 && autoPlayWaitSeconds !== 2147483647) {
         this.autoPlaySelectionWaitTimer = setTimeout(() => {
           this.autoPlaySelectionWaitTimer = null;

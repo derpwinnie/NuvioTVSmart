@@ -211,11 +211,6 @@
   max-height: 900px;
 }
 
-.no-css-math .profile-dialog {
-  width: 500px;
-  max-width: 92vw;
-}
-
 .no-aspect-ratio .settings-layout-preview-modern-card {
   flex-basis: var(--settings-layout-modern-card-width);
   width: var(--settings-layout-modern-card-width);
@@ -352,7 +347,7 @@
 }
 
 .no-flex-gap .search-results-track > * + * {
-  margin-left: 16px;
+  margin-left: 32px;
 }
 
 .no-flex-gap .settings-theme-row > * + * {
@@ -375,31 +370,28 @@
   margin-left: 16px;
 }
 
-.no-flex-gap .discover-content > * + *,
 .no-flex-gap .settings-account-list > * + *,
 .no-flex-gap .settings-trakt-header-row + *,
 .no-flex-gap .settings-trakt-footer-row + * {
   margin-top: 12px;
 }
 
-.no-flex-gap .discover-hero > * + *,
 .no-flex-gap .settings-action-row > * + *,
 .no-flex-gap .settings-collapsible-trigger > * + *,
 .no-flex-gap .settings-subsection-card .settings-action-row > * + * {
   margin-left: 24px;
 }
 
-.no-flex-gap .discover-hero-copy > * + *,
-.no-flex-gap .discover-loading-state > * + *,
-.no-flex-gap .discover-empty-state > * + *,
-.no-flex-gap .settings-collapsible > * + *,
 .no-flex-gap .settings-trakt-scroll-area > * + *,
 .no-flex-gap .settings-trakt-options-stack > * + *,
 .no-flex-gap .settings-stream-badge-preview-section > * + * {
   margin-top: 8px;
 }
 
-.no-flex-gap .discover-meta-line > *,
+.no-flex-gap .settings-collapsible > * + * {
+  margin-top: 20px;
+}
+
 .no-flex-gap .settings-profile-summary > * {
   margin-right: 8px;
   margin-bottom: 8px;
@@ -410,7 +402,6 @@
   margin-bottom: 12px;
 }
 
-.no-flex-gap .discover-results-head > * + *,
 .no-flex-gap .settings-account-signout-button > * + *,
 .no-flex-gap .settings-row-tail > * + *,
 .no-flex-gap .settings-collapsible-trigger .settings-row-tail > * + *,
@@ -442,6 +433,34 @@
 .no-flex-gap .settings-account-status-card > * + *,
 .no-flex-gap .settings-language-option-meta > * + * {
   margin-top: 16px;
+}
+
+.no-flex-gap .settings-phone-qr > * + * {
+  margin-top: 16px;
+}
+
+.no-flex-gap .settings-trakt-stats > * + * {
+  margin-top: 8px;
+}
+
+.no-flex-gap .trakt-route-shell .settings-trakt-stats > * + * {
+  margin-top: min(0.83vw, 16px);
+}
+
+.no-flex-gap .settings-account-loading > * + * {
+  margin-left: 16px;
+}
+
+.no-flex-gap .settings-about-brand > * + * {
+  margin-top: 14px;
+}
+
+.no-flex-gap .settings-app-icon-option-preview > * + * {
+  margin-top: 12px;
+}
+
+.no-flex-gap .settings-app-icon-option-row > * + * {
+  margin-left: 12px;
 }
 
 .no-flex-gap .settings-debrid-auth-body > * + *,

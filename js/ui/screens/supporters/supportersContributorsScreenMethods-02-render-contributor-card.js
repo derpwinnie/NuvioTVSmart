@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./supportersContributorsScreen.js";
 
 export function createSupportersContributorsScreenMethods02() {
@@ -194,14 +193,15 @@ export function createSupportersContributorsScreenMethods02() {
     },
     applyFocus() {
       this.container?.querySelectorAll?.(".focusable.focused").forEach((node) => node.classList.remove("focused"));
-      const selector = `.focusable[data-focus-key="${String(this.focusKey || "").replace(/["\\]/g, "\\$&")}"]`;
+      const enabledFilter = ':not([disabled]):not([aria-disabled="true"])';
+      const selector = `.focusable[data-focus-key="${String(this.focusKey || "").replace(/["\\]/g, "\\$&")}"]${enabledFilter}`;
       const fallbackSelector = this.dialog
-        ? ".supporters-dialog .focusable:not([disabled])"
-        : `.focusable[data-focus-key="tab:${this.selectedTab}"]`;
+        ? `.supporters-dialog .focusable${enabledFilter}`
+        : `.focusable[data-focus-key="tab:${this.selectedTab}"]${enabledFilter}`;
       const node =
         this.container?.querySelector?.(selector) ||
         this.container?.querySelector?.(fallbackSelector) ||
-        this.container?.querySelector?.(".focusable");
+        this.container?.querySelector?.(`.focusable${enabledFilter}`);
       if (!node) return;
       node.classList.add("focused");
       focusNode(node);
@@ -266,6 +266,27 @@ export function createSupportersContributorsScreenMethods02() {
         const currentIndex = tabs.indexOf(current);
         const nextIndex = currentIndex + (direction === "left" ? -1 : 1);
         return tabs[nextIndex] || (direction === "left" ? this.getMembershipFocusTarget() : null);
+      }
+
+      // The membership card is its own column: up/down never leave it for the list beside it.
+      const membershipCard = current.closest?.(".supporters-membership-card");
+      if (membershipCard && (direction === "up" || direction === "down")) {
+        // Only the face showing: the flipped side's button still has a layout box.
+        const face = current.closest?.(".supporters-brand-face") || membershipCard;
+        return findDirectionalTarget(visibleFocusableNodes(face), current, direction);
+      }
+      if (membershipCard && direction === "left") {
+        return null;
+      }
+      if (membershipCard && direction === "right") {
+        return this.container.querySelector?.(`.supporters-tab[data-tab="${this.selectedTab}"]`) || null;
+      }
+
+      if (current.dataset.action === "retry" && direction === "up") {
+        return this.container.querySelector(`.supporters-tab[data-tab="${this.selectedTab}"]`);
+      }
+      if (current.dataset.action === "retry" && (direction === "down" || direction === "right")) {
+        return null;
       }
 
       if (current.dataset.action === "retry" && direction === "left") {

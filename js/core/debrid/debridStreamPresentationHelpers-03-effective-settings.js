@@ -1,12 +1,7 @@
-import { DebridSettingsStore } from "../../data/local/debridSettingsStore.js";
 
-import { DebridProviders } from "./debridProviders.js";
 
-import { DebridStreamTemplateEngine } from "./debridStreamTemplateEngine.js";
 
-import { sizeBytesFromStreamText } from "./streamTextSizeParser.js";
 
-import { resolutionFromFields } from "./streamResolution.js";
 
 import {
   DEFAULT_RESOLUTION_ORDER,
@@ -117,6 +112,20 @@ export function equalsAnyReleaseGroup(value = "", groups = []) {
   );
 }
 
+export function resolveLanguageChoice(choice, originalLanguage = null) {
+  const value = String(choice || "").trim();
+  if (value.toLowerCase() === "original") {
+    return originalLanguage || null;
+  }
+  return value;
+}
+
+export function resolveLanguageChoices(choices = [], originalLanguage = null) {
+  return (Array.isArray(choices) ? choices : [])
+    .map((choice) => resolveLanguageChoice(choice, originalLanguage))
+    .filter(Boolean);
+}
+
 export function matchesFilters(fact, preferences) {
   if (preferences.requiredResolutions?.length && !preferences.requiredResolutions.includes(fact.resolution)) return false;
   if (preferences.excludedResolutions?.includes(fact.resolution)) return false;
@@ -130,8 +139,10 @@ export function matchesFilters(fact, preferences) {
   if (includesAny(fact.audioChannels, preferences.excludedAudioChannels)) return false;
   if (preferences.requiredEncodes?.length && !preferences.requiredEncodes.includes(fact.codec)) return false;
   if (preferences.excludedEncodes?.includes(fact.codec)) return false;
-  if (preferences.requiredLanguages?.length && !includesAny(fact.languages, preferences.requiredLanguages)) return false;
-  if (fact.languages.length && fact.languages.every((language) => preferences.excludedLanguages?.includes(language))) return false;
+  const requiredLanguages = resolveLanguageChoices(preferences.requiredLanguages, fact.originalLanguage);
+  const excludedLanguages = resolveLanguageChoices(preferences.excludedLanguages, fact.originalLanguage);
+  if (requiredLanguages.length && !includesAny(fact.languages, requiredLanguages)) return false;
+  if (fact.languages.length && fact.languages.every((language) => excludedLanguages.includes(language))) return false;
   if (preferences.requiredReleaseGroups?.length && !equalsAnyReleaseGroup(fact.releaseGroup, preferences.requiredReleaseGroups))
     return false;
   if (equalsAnyReleaseGroup(fact.releaseGroup, preferences.excludedReleaseGroups)) return false;

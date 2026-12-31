@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./streamScreen.js";
 import { focusWithoutScroll } from "../../navigation/focusWithoutScroll.js";
 import { startStreamBadgeMarquee, stopStreamBadgeMarquee } from "./streamBadgeMarquee.js";
@@ -51,12 +50,11 @@ export function createStreamScreenMethods06() {
         row.hidden = !visible;
         row.style.display = visible ? "" : "none";
         row.dataset.streamRow = String(visible ? rowIndex : -1);
-        const card = row.querySelector("[data-card-action]");
-        if (card) {
+        row.querySelectorAll("[data-card-action]").forEach((card) => {
           card.hidden = !visible;
           card.style.display = visible ? "" : "none";
           card.dataset.streamRow = String(visible ? rowIndex : -1);
-        }
+        });
         row.querySelectorAll("[data-lazy-stream-badges]").forEach((placeholder) => {
           placeholder.dataset.streamBadgeRow = String(visible ? rowIndex : -1);
         });
@@ -103,6 +101,9 @@ export function createStreamScreenMethods06() {
       if (!this.applyAddonFilterDomState(filtered, allStreams)) {
         return false;
       }
+      // The next late source must follow the card focused in this list, not in the previous filter.
+      this.renderedStreamFocusStreams = filtered;
+      this.streamVirtualFocusReset = false;
       if (!filterChanged) {
         this.streamFocusDomCache = null;
         this.hydrateVisibleStreamBadges();
@@ -157,6 +158,25 @@ export function createStreamScreenMethods06() {
         String(this.focusState?.action || "play") === String(action || "play")
       );
     },
+    // Left/right on a stream card changes the selected source without focusing
+    // its chip, so the chip row has to follow the selected chip too.
+    revealSourceChip(focusedChip = null) {
+      const chip = focusedChip || this.container?.querySelector?.(".stream-route-chip.selected");
+      const track = chip?.closest?.(".stream-route-chip-track");
+      if (!track || (!focusedChip && chip === this.revealedSourceChip)) {
+        return;
+      }
+      this.revealedSourceChip = chip;
+      // The track is not the chips' offset parent: measure from its own edge.
+      const left = chip.offsetLeft - (chip.offsetParent === track ? 0 : track.offsetLeft);
+      const right = left + chip.offsetWidth;
+      const pad = 24;
+      if (left < track.scrollLeft + pad) {
+        track.scrollLeft = Math.max(0, left - pad);
+      } else if (right > track.scrollLeft + track.clientWidth - pad) {
+        track.scrollLeft = Math.max(0, Math.min(left - pad, right - track.clientWidth + pad));
+      }
+    },
     focusElement(target, { ensureVisible = true } = {}) {
       if (!target) {
         return false;
@@ -178,19 +198,7 @@ export function createStreamScreenMethods06() {
       startStreamBadgeMarquee(target.closest(".stream-route-card-row"));
       focusWithoutScroll(target);
 
-      const chipTrack = target.closest(".stream-route-chip-track");
-      if (chipTrack) {
-        const left = target.offsetLeft;
-        const right = left + target.offsetWidth;
-        const viewLeft = chipTrack.scrollLeft;
-        const viewRight = viewLeft + chipTrack.clientWidth;
-        const pad = 24;
-        if (right > viewRight - pad) {
-          chipTrack.scrollLeft = Math.max(0, right - chipTrack.clientWidth + pad);
-        } else if (left < viewLeft + pad) {
-          chipTrack.scrollLeft = Math.max(0, left - pad);
-        }
-      }
+      this.revealSourceChip(target.closest(".stream-route-chip"));
 
       const listNode = target.closest(".stream-route-list");
       if (listNode && ensureVisible) {

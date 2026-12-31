@@ -192,6 +192,36 @@ test("warmStreamingLibs falls back directly to warmup after delayMs when request
   }
 });
 
+test("warmStreamingLibs skips dash.js on Chromium 38/47", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      userAgent:
+        "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/38.0.2125.122 Safari/537.36"
+    }
+  });
+  const harness = createHarness();
+  try {
+    const { warmStreamingLibs } = await import("./loadStreamingLibs.js?legacy=1");
+    warmStreamingLibs({ delayMs: 0 });
+    harness.advanceTime(0);
+    await harness.flushMicrotasks();
+    assert.deepEqual(
+      harness.appendedScripts.map((script) => script.src),
+      ["assets/libs/hls.min.js"],
+      "dash.js cannot parse on Chromium 38 and must not be requested"
+    );
+  } finally {
+    harness.restore();
+    if (descriptor) {
+      Object.defineProperty(globalThis, "navigator", descriptor);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});
+
 test("warmStreamingLibs deduplicates pending calls and honors zero delayMs", async () => {
   const harness = createHarness();
   try {
@@ -213,6 +243,20 @@ test("warmStreamingLibs deduplicates pending calls and honors zero delayMs", asy
     harness.runIdleCallbacks();
     await harness.flushMicrotasks();
     assert.equal(harness.appendedScripts.length, 0, "already-loaded globals need no script tags");
+  } finally {
+    harness.restore();
+  }
+});
+
+test("opening the sources screen warms the libraries only on capable TVs", async () => {
+  const harness = createHarness();
+  try {
+    const { warmStreamingLibsForPlayback } =
+      await import("./loadStreamingLibs.js?playback-intent=1");
+    warmStreamingLibsForPlayback({ isPerformanceConstrained: true });
+    assert.equal(harness.timers.size, 0);
+    warmStreamingLibsForPlayback({ isPerformanceConstrained: false });
+    assert.equal(harness.timers.size, 1);
   } finally {
     harness.restore();
   }

@@ -1,9 +1,49 @@
 import * as internals from "./homeScreenContext.js";
 
+function scaleUiPx(value) {
+  return Number(value) * (Number(globalThis.__NUVIO_WEBOS_UI_PLANE__?.scale) || 1);
+}
+
+// Android NuvioFocus.tokens.scrollViewportTarget
+const GRID_FOCUS_VIEWPORT_TARGET = 0.42;
+// Android CLASSIC_ROW_HEADER_FOCUS_INSET (85 dp): room for the row title above the focused card.
+const CLASSIC_ROW_HEADER_FOCUS_INSET = 170;
+
 export function createHomeScreenMethods17() {
-  const { MODERN_HOME_CONSTANTS, VIDAA_FOCUS_SCROLL_DURATION_MS } = internals;
+  const { MODERN_HOME_CONSTANTS } = internals;
 
   return {
+    getModernVerticalFastScrollMaxScrollTop(main) {
+      const scrollHeight = Number(main?.scrollHeight || 0);
+      const clientHeight = Number(main?.clientHeight || 0);
+      const rawMax = Math.max(0, scrollHeight - clientHeight);
+      if (rawMax <= 0) {
+        return 0;
+      }
+      const rows = this.navModel?.rows;
+      const lastRow = Array.isArray(rows) && rows.length ? rows[rows.length - 1] : null;
+      const lastAnchor = lastRow?.[0] && typeof this.getMainFocusAnchor === "function" ? this.getMainFocusAnchor(lastRow[0]) : null;
+      if (!lastAnchor || typeof lastAnchor.getBoundingClientRect !== "function" || typeof main?.getBoundingClientRect !== "function") {
+        return rawMax;
+      }
+      const mainRect = main.getBoundingClientRect();
+      const lastRect = lastAnchor.getBoundingClientRect();
+      const mainTop = Number(mainRect?.top);
+      const anchorTop = Number(lastRect?.top);
+      if (!Number.isFinite(mainTop) || !Number.isFinite(anchorTop)) {
+        return rawMax;
+      }
+      const scrollTop = Number(main.scrollTop || 0);
+      const lastRowTop = anchorTop - mainTop + scrollTop;
+      const anchorBottom = Number(lastRect?.bottom);
+      if (Number.isFinite(anchorBottom)) {
+        const lastRowBottom = anchorBottom - mainTop + scrollTop;
+        if (rawMax - lastRowBottom > Math.max(clientHeight, 200)) {
+          return rawMax;
+        }
+      }
+      return Math.min(rawMax, Math.max(0, lastRowTop - 8));
+    },
     endModernVerticalFastScroll({ land = true } = {}) {
       const state = this.modernVerticalFastScrollState || null;
       if (state?.raf) {
@@ -13,20 +53,22 @@ export function createHomeScreenMethods17() {
         clearTimeout(this.modernVerticalFastScrollEndTimer);
         this.modernVerticalFastScrollEndTimer = null;
       }
+      state?.container?.classList?.remove?.("is-camera-scrolling");
       this.modernVerticalFastScrollState = null;
       if (land && state?.direction) {
         this.landModernVerticalFastScroll(state.direction);
-        this.scheduleHomeLazyImageHydration();
+        this.scheduleHomeLazyImageHydration(this.getCurrentFocusedNode?.() || null, {
+          deferUntilVerticalSettle: true
+        });
       }
     },
     canModernFastScroll(main, direction) {
       if (!main) {
         return false;
       }
-      const maxScrollTop = Math.max(0, Number(main.scrollHeight || 0) - Number(main.clientHeight || 0));
       const scrollTop = Number(main.scrollTop || 0);
       if (direction > 0) {
-        return scrollTop < maxScrollTop - 1;
+        return scrollTop < this.getModernVerticalFastScrollMaxScrollTop(main) - 1;
       }
       return scrollTop > 1;
     },
@@ -34,10 +76,12 @@ export function createHomeScreenMethods17() {
       const main = this.container?.querySelector(".home-modern-rows-viewport");
       if (this.layoutMode !== "modern" || !main || !direction || this.shouldUseImmediateFocusScroll()) {
         // Constrained TV runtimes cannot sustain a frame-by-frame scrollTop write
-        // over the fully mounted Home DOM. Let the existing throttled focus path
-        // handle repeated D-pad input with immediate focus scrolling instead.
+        // over the fully mounted Home DOM. Let the throttled focus path handle
+        // repeated D-pad input with its bounded focus tween instead.
         return false;
       }
+      // Every row can cross the screen within a second.
+      this.completeHomeRows?.(this.homeCompactRowKeys || []);
       this.cancelModernCameraFollow({ stopAnimations: true });
       if (this._mainVertRaf) {
         cancelAnimationFrame(this._mainVertRaf);
@@ -76,17 +120,19 @@ export function createHomeScreenMethods17() {
         }
         const dtMs = Math.min(MODERN_HOME_CONSTANTS.verticalFastScrollMaxFrameMs, Math.max(0, now - state.lastTime));
         state.lastTime = now;
-        const maxScrollTop = Math.max(0, Number(main.scrollHeight || 0) - Number(main.clientHeight || 0));
+        const maxScrollTop = this.getModernVerticalFastScrollMaxScrollTop(main);
         const current = Number(main.scrollTop || 0);
         const delta = direction * MODERN_HOME_CONSTANTS.verticalFastScrollVelocityPxPerSec * (dtMs / 1000);
         const next = Math.max(0, Math.min(maxScrollTop, current + delta));
         main.scrollTop = next;
+        this.onHomeViewportVerticalScrollFrame?.(main, next);
         if (Math.abs(next - current) <= 0.1 || next <= 0 || next >= maxScrollTop) {
           this.endModernVerticalFastScroll({ land: true });
           return;
         }
         state.raf = requestAnimationFrame(tick);
       };
+      main.classList?.add?.("is-camera-scrolling");
       this.modernVerticalFastScrollState = state;
       state.raf = requestAnimationFrame(tick);
       this.armModernVerticalFastScrollEndTimer();
@@ -104,42 +150,62 @@ export function createHomeScreenMethods17() {
     landModernVerticalFastScroll(direction) {
       const main = this.container?.querySelector(".home-modern-rows-viewport");
       if (!main || !this.navModel?.rows?.length) {
-        return;
+        return false;
       }
       const mainRect = main.getBoundingClientRect();
-      const visibleRows = this.navModel.rows
-        .map((rowNodes) => {
-          const anchor = this.getMainFocusAnchor(rowNodes[0]);
-          if (!anchor) {
-            return null;
-          }
-          const rect = anchor.getBoundingClientRect();
-          const overlap = Math.min(rect.bottom, mainRect.bottom) - Math.max(rect.top, mainRect.top);
-          if (overlap <= 0) {
-            return null;
-          }
-          const edgeDistance = direction > 0 ? Math.abs(rect.top - mainRect.top) : Math.abs(rect.bottom - mainRect.bottom);
-          return { rowNodes, overlap, edgeDistance };
-        })
-        .filter(Boolean)
-        .sort((left, right) => {
-          if (right.overlap !== left.overlap) {
-            return right.overlap - left.overlap;
-          }
-          return left.edgeDistance - right.edgeDistance;
-        });
-      const target = this.resolveBestVisibleNodeForRow(visibleRows[0]?.rowNodes || []);
-      const current = this.container?.querySelector(".home-main .focusable.focused") || null;
-      if (target && current !== target) {
-        this.focusNode(current, target, direction > 0 ? "down" : "up", { repeat: true });
-      } else if (target) {
-        this.syncMainFocusToViewport({ suppressFlows: false });
+      const measureVisibleRows = (includeParked) =>
+        this.navModel.rows
+          .map((rowNodes) => {
+            const anchor = this.getMainFocusAnchor(rowNodes[0]);
+            if (!anchor) {
+              return null;
+            }
+            if (!includeParked) {
+              const section = anchor.closest?.(".home-modern-row, .home-row, .home-row-continue");
+              if (section?.classList?.contains?.("home-row-parked")) {
+                return null;
+              }
+            }
+            const rect = anchor.getBoundingClientRect();
+            const overlap = Math.min(rect.bottom, mainRect.bottom) - Math.max(rect.top, mainRect.top);
+            if (overlap <= 0) {
+              return null;
+            }
+            const edgeDistance = direction > 0 ? Math.abs(rect.top - mainRect.top) : Math.abs(rect.bottom - mainRect.bottom);
+            return { rowNodes, overlap, edgeDistance };
+          })
+          .filter(Boolean)
+          .sort((left, right) => {
+            if (right.overlap !== left.overlap) {
+              return right.overlap - left.overlap;
+            }
+            return left.edgeDistance - right.edgeDistance;
+          });
+      let visibleRows = measureVisibleRows(false);
+      if (!visibleRows.length) {
+        visibleRows = measureVisibleRows(true);
       }
+      const chosenRow =
+        visibleRows[0]?.rowNodes || (direction > 0 ? this.navModel.rows[this.navModel.rows.length - 1] : this.navModel.rows[0]) || [];
+      if (chosenRow[0]) {
+        this.homeRowWindow?.ensureReady?.(chosenRow[0]);
+      }
+      const target = this.resolveBestVisibleNodeForRow(chosenRow);
+      const current = this.container?.querySelector(".home-main .focusable.focused") || null;
+      const moveDirection = direction > 0 ? "down" : "up";
+      if (target && current !== target) {
+        const moved = this.focusNode(current, target, moveDirection, { repeat: true });
+        return moved !== false;
+      }
+      if (target) {
+        this.syncMainFocusToViewport({ suppressFlows: false });
+        return false;
+      }
+      return false;
     },
     ensureMainVerticalVisibility(target, direction = null, current = null, layoutAdjustment = 0) {
       if (this.layoutMode === "modern") {
         if (
-          this.isVidaaHomeRuntime() &&
           (direction === "left" || direction === "right") &&
           current &&
           this.getMainFocusAnchor(current) === this.getMainFocusAnchor(target)
@@ -164,18 +230,8 @@ export function createHomeScreenMethods17() {
           if (!next?.container) {
             return;
           }
-          if (this.isVidaaHomeRuntime()) {
-            this.modernCameraFollowLastVerticalContainer = next.container;
-            this.animateScroll(next.container, "y", next.value, VIDAA_FOCUS_SCROLL_DURATION_MS);
-            return;
-          }
           const delta = Math.abs(Number(next.container.scrollTop || 0) - Number(next.value || 0));
           if (delta <= 1) {
-            return;
-          }
-          if (this.shouldUseImmediateFocusScroll()) {
-            this.cancelScrollAnimation(next.container, "y");
-            next.container.scrollTop = Math.round(Number(next.value || 0));
             return;
           }
           this.modernCameraFollowLastVerticalContainer = next.container;
@@ -205,7 +261,6 @@ export function createHomeScreenMethods17() {
       this.applyClassicMainVerticalVisibility(target, direction, current, layoutAdjustment);
     },
     applyClassicMainVerticalVisibility(target, direction = null, current = null, layoutAdjustment = 0) {
-      void direction;
       void current;
       const main =
         this.layoutMode === "modern"
@@ -214,12 +269,27 @@ export function createHomeScreenMethods17() {
       if (!main || !target || !this.container?.contains(target)) {
         return;
       }
+      if (this.layoutMode === "grid") {
+        // Android follows the focused card: a grid section can be taller than
+        // the screen, so aligning its edges would alternate between the two.
+        const card = target.querySelector(".home-poster-frame, .home-seeall-card-inner") || target;
+        const viewportRect = main.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        const cardCenter = (cardRect.top + cardRect.bottom) / 2 - viewportRect.top + main.scrollTop;
+        this.animateScroll(main, "y", cardCenter - main.clientHeight * GRID_FOCUS_VIEWPORT_TARGET, this.getScrollDuration(150));
+        return;
+      }
+      if (this.layoutMode === "classic" && direction && this.viewMode !== "ROWS") {
+        const cardTop = target.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop;
+        this.animateScroll(main, "y", cardTop - scaleUiPx(CLASSIC_ROW_HEADER_FOCUS_INSET), this.getScrollDuration(150));
+        return;
+      }
       const anchor = this.getMainFocusAnchor(target);
       const mainRect = main.getBoundingClientRect();
       const anchorRect = anchor.getBoundingClientRect();
       const inset = this.getRowFocusInset();
       const visibleTop = mainRect.top + inset;
-      const visibleBottom = mainRect.bottom - 24;
+      const visibleBottom = mainRect.bottom - scaleUiPx(24);
       const anchorTop = anchorRect.top - mainRect.top + main.scrollTop - Number(layoutAdjustment || 0);
       const anchorBottom = anchorRect.bottom - mainRect.top + main.scrollTop - Number(layoutAdjustment || 0);
 
@@ -229,7 +299,7 @@ export function createHomeScreenMethods17() {
       }
 
       if (anchorRect.bottom > visibleBottom) {
-        const targetScrollTop = anchorBottom - main.clientHeight + 24;
+        const targetScrollTop = anchorBottom - main.clientHeight + scaleUiPx(24);
         this.animateScroll(main, "y", targetScrollTop, this.getScrollDuration(150));
       }
     },
@@ -238,19 +308,6 @@ export function createHomeScreenMethods17() {
         if (this._trackHorizRaf) {
           cancelAnimationFrame(this._trackHorizRaf);
           this._trackHorizRaf = null;
-        }
-        if (
-          !this.isVidaaHomeRuntime() &&
-          (this.shouldUseImmediateHorizontalScrollForNode(target) || this.shouldUseImmediateFocusScroll())
-        ) {
-          const next = this.getModernTrackAlignedScrollTarget(target, layoutAdjustment);
-          if (next?.container) {
-            this.cancelScrollAnimation(next.container, "x");
-            if (Math.abs(Number(next.container.scrollLeft || 0) - Number(next.value || 0)) > 1) {
-              next.container.scrollLeft = Math.round(Number(next.value || 0));
-            }
-          }
-          return;
         }
         const _target = target;
         const _adj = layoutAdjustment;
@@ -263,21 +320,11 @@ export function createHomeScreenMethods17() {
           if (!next?.container) {
             return;
           }
-          if (this.isVidaaHomeRuntime()) {
-            this.modernCameraFollowLastHorizontalContainer = next.container;
-            this.animateScroll(next.container, "x", next.value, VIDAA_FOCUS_SCROLL_DURATION_MS);
-            return;
-          }
           if (Math.abs(Number(next.container.scrollLeft || 0) - Number(next.value || 0)) <= 1) {
             return;
           }
-          if (this.shouldUseImmediateHorizontalScrollForNode(_target)) {
-            this.cancelScrollAnimation(next.container, "x");
-            next.container.scrollLeft = Math.round(Number(next.value || 0));
-            return;
-          }
           this.modernCameraFollowLastHorizontalContainer = next.container;
-          this.animateSpringScroll(next.container, "x", next.value);
+          this.animateSpringScroll(next.container, "x", next.value, { startInFrame: true });
         });
         return;
       }
@@ -291,36 +338,18 @@ export function createHomeScreenMethods17() {
       const targetRight = targetLeft + target.offsetWidth;
       const visibleLeft = metrics.visibleLeft;
       const visibleRight = metrics.visibleRight;
-      const useImmediateHorizontalScroll = !this.isVidaaHomeRuntime() && this.shouldUseImmediateHorizontalScrollForNode(target);
 
       if (targetLeft < visibleLeft) {
-        if (useImmediateHorizontalScroll) {
-          this.cancelScrollAnimation(track, "x");
-          track.scrollLeft = Math.max(0, Math.round(targetLeft - metrics.leftPadding));
-          return;
-        }
         this.animateScroll(track, "x", targetLeft - metrics.leftPadding, this.getScrollDuration(160));
         return;
       }
       if (targetRight > visibleRight) {
-        if (useImmediateHorizontalScroll) {
-          this.cancelScrollAnimation(track, "x");
-          const maxScrollLeft = Math.max(0, Number(track.scrollWidth || 0) - Number(track.clientWidth || 0));
-          track.scrollLeft = Math.max(0, Math.min(maxScrollLeft, Math.round(targetRight - track.clientWidth + metrics.safeRightPadding)));
-          return;
-        }
         this.animateScroll(track, "x", targetRight - track.clientWidth + metrics.safeRightPadding, this.getScrollDuration(160));
         return;
       }
       if (this.layoutMode !== "modern" && !direction) {
         const targetCenter = targetLeft + target.offsetWidth / 2;
         const centeredLeft = targetCenter - track.clientWidth / 2;
-        if (useImmediateHorizontalScroll) {
-          this.cancelScrollAnimation(track, "x");
-          const maxScrollLeft = Math.max(0, Number(track.scrollWidth || 0) - Number(track.clientWidth || 0));
-          track.scrollLeft = Math.max(0, Math.min(maxScrollLeft, Math.round(centeredLeft)));
-          return;
-        }
         this.animateScroll(track, "x", centeredLeft, this.getScrollDuration(160));
       }
     }

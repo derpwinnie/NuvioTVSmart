@@ -15,6 +15,8 @@ import {
 import { NuvioDialog } from "../../components/nuvioDialog.js";
 import { I18n } from "../../../i18n/index.js";
 import { watchedItemsShareIdentity } from "../../../data/repository/watchedIdentity.js";
+import { isSeriesDetailMeta } from "./metaDetailsScreenHelpers-02-has-in-progress-simkl-movie-progress.js";
+import { formatCssVh, scaleUiPx } from "../../../platform/uiPlane.js";
 const t = (key) => I18n.t(key);
 
 export function detailShuffleSettings(screen) {
@@ -37,11 +39,17 @@ export function selectDetailShuffle(screen, settings = null) {
     settings
   });
 }
+export function canShuffleDetailEpisodes(screen, settings = detailShuffleSettings(screen)) {
+  const videos = screen.meta?.videos;
+  return (
+    isSeriesDetailMeta(screen.meta, screen.episodes) &&
+    (settings.enabled ||
+      (Array.isArray(videos) &&
+        videos.some((video) => Number(video?.season) > 0 && Number(video?.episode) > 0)))
+  );
+}
 export function openDetailShuffle(screen) {
-  if (
-    !LayoutPreferences.get().randomEpisodeEnabled ||
-    !["series", "tv"].includes(String(screen.params?.itemType || screen.meta?.type).toLowerCase())
-  )
+  if (!LayoutPreferences.get().randomEpisodeEnabled || !canShuffleDetailEpisodes(screen))
     return false;
   const profileId = ProfileManager.getActiveProfileId(),
     token = screen.detailLoadToken;
@@ -177,8 +185,7 @@ export function openDetailShuffle(screen) {
             const image = document.createElement("img");
             image.src = selected.thumbnail;
             image.alt = "";
-            image.style.cssText =
-              "display:block;width:100%;max-height:22vh;object-fit:cover;border-radius:12px";
+            image.style.cssText = `display:block;width:100%;max-height:${formatCssVh(22)};object-fit:cover;border-radius:${scaleUiPx(12)}px`;
             return image;
           }
         : null;
@@ -186,6 +193,8 @@ export function openDetailShuffle(screen) {
       title: t("random_episode_title"),
       error,
       content,
+      // Android EpisodeShuffleDialog width 420dp (43.75vw).
+      widthVw: 43.75,
       subtitle: choosing
         ? t(
             allCount === 0

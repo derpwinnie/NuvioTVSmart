@@ -1,4 +1,4 @@
-/* eslint-disable no-unused-vars */
+import { requestAppExit } from "../../navigation/appExit.js";
 import * as internals from "./discoverScreen.js";
 
 export function createDiscoverScreenMethods06() {
@@ -37,6 +37,19 @@ export function createDiscoverScreenMethods06() {
         });
       });
     },
+    showMoreNearEnd() {
+      const scroller = this.getContentScroller();
+      if (
+        this.shouldAutoLoadMoreFromScroll(scroller) &&
+        this.maybeExpandRenderedItems(this.renderedItemsLimit - 1) &&
+        !this.appendRenderedDiscoverCards()
+      ) {
+        this.updateRenderedDiscoverResults();
+      }
+      if (this.shouldAutoLoadMoreFromScroll(scroller)) {
+        this.loadNextPage({ preserveViewport: true });
+      }
+    },
     bindShellEvents() {
       const scroller = this.getContentScroller();
       if (!scroller || scroller.__discoverScrollBound) {
@@ -48,14 +61,7 @@ export function createDiscoverScreenMethods06() {
         () => {
           this.savedScrollTop = Number(scroller.scrollTop || 0);
           this.scheduleDiscoverPosterHydration();
-          if (this.shouldAutoLoadMoreFromScroll(scroller)) {
-            if (this.maybeExpandRenderedItems(this.renderedItemsLimit - 1)) {
-              this.updateRenderedDiscoverResults();
-            }
-          }
-          if (this.shouldAutoLoadMoreFromScroll(scroller)) {
-            this.loadNextPage({ preserveViewport: true });
-          }
+          this.showMoreNearEnd();
         },
         { passive: true }
       );
@@ -112,7 +118,7 @@ export function createDiscoverScreenMethods06() {
         }
         if (this.isSidebarRootRoute()) {
           if (this.focusZone === "sidebar") {
-            Platform.exitApp();
+            requestAppExit();
           } else {
             await this.openSidebar();
           }
@@ -337,10 +343,6 @@ export function createDiscoverScreenMethods06() {
       resetDpadRepeat(this);
       this.endDiscoverVerticalFastScroll({ land: false });
       this.cancelScheduledRender();
-      for (const timerKey of ["vidaaDiscoverHydrationTimer", "vidaaDiscoverPaginationTimer"]) {
-        if (this[timerKey]) clearTimeout(this[timerKey]);
-        this[timerKey] = null;
-      }
       if (this.discoverPosterHydrationRaf) {
         cancelAnimationFrame(this.discoverPosterHydrationRaf);
         this.discoverPosterHydrationRaf = 0;
@@ -353,6 +355,7 @@ export function createDiscoverScreenMethods06() {
       this.posterOptionsController = null;
       this.pendingPosterOptionsFocusKey = "";
       this.suppressHoldMenuEnterUntilKeyUp = false;
+      this.navModel = null;
       ScreenUtils.hide(this.container);
     }
   };

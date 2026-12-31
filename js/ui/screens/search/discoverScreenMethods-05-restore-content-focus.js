@@ -1,10 +1,9 @@
-/* eslint-disable no-unused-vars */
+import { fitPosterGridColumns, posterGridStyleFromLayout } from "../../components/posterGrid.js";
 import * as internals from "./discoverScreen.js";
 
 export function createDiscoverScreenMethods05() {
   const {
     ScreenUtils,
-    Platform,
     LayoutPreferences,
     renderContentFilterPicker,
     bindRootSidebarEvents,
@@ -232,7 +231,7 @@ export function createDiscoverScreenMethods05() {
 
       const loadedPosters = this.captureLoadedDiscoverPosters();
       this.container.innerHTML = `
-          <div class="home-shell search-screen-shell discover-shell${showRootSidebar ? " discover-root-route" : ""}">
+          <div class="home-shell search-screen-shell discover-shell${showRootSidebar ? " discover-root-route" : ""}" style="${posterGridStyleFromLayout(this.layoutPrefs)}">
             ${
               showRootSidebar
                 ? renderRootSidebar({
@@ -253,7 +252,7 @@ export function createDiscoverScreenMethods05() {
                 <section class="library-picker-row discover-picker-row" id="discoverPickerRow">
                   ${this.renderPickerRowMarkup()}
                 </section>
-                <section class="seeall-grid discover-grid" id="discoverGridMount">
+                <section class="seeall-grid discover-grid${this.layoutPrefs?.modernLandscapePostersEnabled ? " seeall-grid-landscape" : ""}" id="discoverGridMount">
                   ${cards}
                 </section>
                 <div id="discoverLoadingMount">${this.renderDiscoverLoadingMarkup()}</div>
@@ -264,7 +263,6 @@ export function createDiscoverScreenMethods05() {
 
       this.restoreLoadedDiscoverPosters(loadedPosters);
       ScreenUtils.indexFocusables(this.container);
-      this.buildNavigationModel();
       if (showRootSidebar) {
         bindRootSidebarEvents(this.container, {
           currentRoute: "discover",
@@ -272,6 +270,8 @@ export function createDiscoverScreenMethods05() {
           onExpandSidebar: () => this.openSidebar()
         });
       }
+      fitPosterGridColumns(this.container.querySelector("#discoverGridMount"));
+      this.buildNavigationModel();
       this.bindCardEvents();
       this.bindShellEvents();
       this.bindPointerEvents();
@@ -328,15 +328,6 @@ export function createDiscoverScreenMethods05() {
       });
     },
     scheduleDiscoverPosterHydration() {
-      if (this.isVidaaDiscoverLoadingBusy()) {
-        if (!this.vidaaDiscoverHydrationTimer) {
-          this.vidaaDiscoverHydrationTimer = setTimeout(() => {
-            this.vidaaDiscoverHydrationTimer = null;
-            this.scheduleDiscoverPosterHydration();
-          }, 60);
-        }
-        return;
-      }
       if (!this.container || this.discoverPosterHydrationRaf) {
         return;
       }
@@ -346,10 +337,6 @@ export function createDiscoverScreenMethods05() {
       }
       this.discoverPosterHydrationRaf = requestAnimationFrame(() => {
         this.discoverPosterHydrationRaf = 0;
-        if (this.isVidaaDiscoverLoadingBusy()) {
-          this.scheduleDiscoverPosterHydration();
-          return;
-        }
         this.hydrateDiscoverPosterImages();
       });
     },
@@ -360,7 +347,6 @@ export function createDiscoverScreenMethods05() {
       }
       const viewport = scroller.getBoundingClientRect();
       const margin = DISCOVER_POSTER_PREFETCH_MARGIN_PX;
-      const queued = [];
       this.container?.querySelectorAll(".seeall-card-poster-image[data-src]").forEach((image) => {
         if (!(image instanceof HTMLImageElement) || !image.isConnected) {
           return;
@@ -379,34 +365,12 @@ export function createDiscoverScreenMethods05() {
           image.removeAttribute("data-src");
           return;
         }
-        if (Platform.isVidaa()) {
-          queued.push({ image, src });
-          return;
-        }
         // The app owns the visible-image decision. Do not delegate it to native
         // lazy loading, which can delay posters inside the TV scroll container.
         image.loading = "eager";
         image.removeAttribute("data-src");
         image.src = src;
       });
-      if (!queued.length) return;
-      const commitBatch = () => {
-        this.discoverPosterHydrationRaf = 0;
-        if (this.isVidaaDiscoverLoadingBusy()) {
-          // Retain data-src and recompute the visible window after navigation.
-          this.scheduleDiscoverPosterHydration();
-          return;
-        }
-        for (let assigned = 0; queued.length && assigned < 4; assigned += 1) {
-          const { image, src } = queued.shift();
-          if (!image.isConnected || !image.dataset.src) continue;
-          image.loading = "eager";
-          image.removeAttribute("data-src");
-          image.src = src;
-        }
-        if (queued.length) this.discoverPosterHydrationRaf = requestAnimationFrame(commitBatch);
-      };
-      this.discoverPosterHydrationRaf = requestAnimationFrame(commitBatch);
     }
   };
 }

@@ -1,13 +1,20 @@
-/* eslint-disable no-unused-vars */
+import { isInlineHlsUrl } from "./inlineHlsPlaylist.js";
 import * as internals from "./playerController.js";
 
 export function createPlayerControllerMethods12() {
-  const { Platform, nativeVideoEngine, WEBOS_MEDIA_TYPE_PROBE_TIMEOUT_MS, classifyWebPlaybackHeaders, isBrowserRestrictedPlaybackHeader } =
-    internals;
+  const { Platform, nativeVideoEngine, WEBOS_MEDIA_TYPE_PROBE_TIMEOUT_MS, normalizeHttpHeaderEntries } = internals;
 
   return {
     getPlaybackEngineCandidates(url, sourceType = null, itemType = this.currentItemType) {
       const normalizedSourceType = String(sourceType || this.guessMediaMimeType(url) || "").trim();
+      if (this.video?.loadNativeSource) {
+        // Vega: one native player opens every source type.
+        if (this.isLikelyHlsMimeType(normalizedSourceType)) return ["native-hls"];
+        if (this.isLikelyDashMimeType(normalizedSourceType)) return ["native-dash"];
+        return ["native-file"];
+      }
+      // Neither the TV's native pipelines nor AVPlay can open a data: playlist.
+      if (isInlineHlsUrl(url)) return ["hls.js"];
       const avplayEngine = this.getPlatformAvplayEngineName();
       const isTizenRuntime = Platform.isTizen();
       const isLivePlayback = this.isLivePlaybackItemType(itemType);
@@ -28,11 +35,6 @@ export function createPlayerControllerMethods12() {
 
       if (this.isLikelyHlsMimeType(normalizedSourceType)) {
         const candidates = [];
-        // Like Stremio's VIDAA player, use the TV's HTML media pipeline when
-        // it advertises HLS support. Keep the shared MSE path as a fallback.
-        if (Platform.isVidaa() && canPlayNativeHls) {
-          pushCandidate(candidates, "native-hls");
-        }
         if (isTizenRuntime && canUseHlsJs) {
           // Match Android's single HLS media pipeline when MSE is available.
           // This also avoids the long AVPlay connection-failure path observed
@@ -50,6 +52,18 @@ export function createPlayerControllerMethods12() {
           // is unavailable; the normal path above has already preferred it when
           // MSE support was confirmed.
           pushCandidate(candidates, "hls.js");
+        }
+        // Chromium 53 can stall before hls.js receives the manifest. Keep
+        // custom loaders and requests with headers on the JS pipeline.
+        const webOsVersion = Platform.isWebOS() ? Platform.getWebOsMajorVersion() : 0;
+        if (
+          ((webOsVersion > 0 && webOsVersion <= 4) || Platform.getName() === "vidaa") &&
+          canPlayNativeHls &&
+          !this.currentClearKeys &&
+          !this.expiringHlsSession &&
+          !Object.keys(this.currentPlaybackHeaders || {}).length
+        ) {
+          pushCandidate(candidates, "native-hls");
         }
         if (!isTizenRuntime) {
           // Android opens HLS through HlsMediaSource, which reports manifest
@@ -89,7 +103,7 @@ export function createPlayerControllerMethods12() {
         if (isTizenRuntime && !isLivePlayback) {
           pushCandidate(candidates, "dash.js");
         }
-        if (!isTizenRuntime && canUseDashJs) {
+        if (!isTizenRuntime && (canUseDashJs || Platform.getName() === "vidaa")) {
           pushCandidate(candidates, "dash.js");
         }
         if (canUseAvPlay) {
@@ -140,12 +154,19 @@ export function createPlayerControllerMethods12() {
       if (!normalizedUrl) {
         return null;
       }
+      if (this.currentClearKeys) {
+        // ClearKey only exists in the MSE paths: switching to a native/AVPlay
+        // engine cannot decrypt it, so report the failure instead of looping.
+        return null;
+      }
       const attemptedEngines = this.getAttemptedPlaybackEngines(normalizedUrl);
       const currentEngine = String(this.playbackEngine || "").trim();
       const candidates = this.getPlaybackEngineCandidates(normalizedUrl, sourceType, itemType);
       return candidates.find((candidate) => candidate !== currentEngine && !attemptedEngines.has(candidate)) || null;
     },
     isEngineFsPlaybackUrl(url = "") {
+      // Debrid add-ons also use /<info hash>/<file index>/ in their links. EngineFS is always local.
+      if (this.isRemoteDirectHttpSource(url)) return false;
       try {
         const parsedUrl = new URL(String(url || ""));
         return /\/([0-9a-f]{40})\/\d+(?:\/|$)/i.test(parsedUrl.pathname);
@@ -207,6 +228,12 @@ export function createPlayerControllerMethods12() {
         // Ignore HLS cleanup failures.
       }
       this.hlsInstance = null;
+      // Right after its own media reset, hls.js leaves its revoked blob on the
+      // element. That load fails later and would hit the next engine (#2702).
+      if (this.video?.getAttribute?.("src")?.startsWith("blob:")) {
+        this.video.removeAttribute("src");
+        this.video.load();
+      }
     },
     teardownDashInstance() {
       if (!this.dashInstance) {
@@ -230,7 +257,16 @@ export function createPlayerControllerMethods12() {
       const normalizedMimeType = this.normalizeMimeType(mimeType);
       const sourceMimeType =
         Platform.isWebOS() && (this.isEngineFsPlaybackUrl(url) || normalizedMimeType === "video/x-matroska") ? null : mimeType;
-      if (!nativeVideoEngine.load(this.video, url, sourceMimeType)) {
+      if (
+        !nativeVideoEngine.load(
+          this.video,
+          url,
+          sourceMimeType,
+          this.currentPlaybackHeaders,
+          this.currentClearKeys,
+          this.currentStreamAudioDelay
+        )
+      ) {
         return false;
       }
       this.playbackEngine = String(engineName || "native-file");
@@ -257,10 +293,6 @@ export function createPlayerControllerMethods12() {
       }
     },
     shouldForwardHeaderToHls(name) {
-      if (Platform.isVidaa()) {
-        const normalized = String(name || "").trim();
-        return Boolean(normalized) && !isBrowserRestrictedPlaybackHeader(normalized);
-      }
       const lower = String(name || "")
         .trim()
         .toLowerCase();
@@ -287,34 +319,45 @@ export function createPlayerControllerMethods12() {
       return !forbidden.has(lower);
     },
     normalizePlaybackHeaders(headers) {
-      if (Platform.isVidaa()) {
-        return classifyWebPlaybackHeaders(headers).forwardableHeaders;
-      }
       if (!headers || typeof headers !== "object") {
         return {};
       }
-      const entries = Object.entries(headers)
-        .map(([key, value]) => [String(key || "").trim(), String(value ?? "").trim()])
-        .filter(([key, value]) => key && value)
-        .filter(([key]) => this.shouldForwardHeaderToHls(key));
+      const entries = normalizeHttpHeaderEntries(headers).filter(([key]) => key.toLowerCase() !== "range");
       return Object.fromEntries(entries);
+    },
+    headersForHls(headers) {
+      const normalized = this.normalizePlaybackHeaders(headers);
+      return Object.fromEntries(Object.entries(normalized).filter(([key]) => this.shouldForwardHeaderToHls(key)));
     },
     async probeRemoteMediaSourceType(url, requestHeaders = {}) {
       if (!Platform.isWebOS() || !this.isRemoteDirectHttpSource(url)) {
         return null;
       }
 
+      const timeoutMs = Math.max(250, Number(WEBOS_MEDIA_TYPE_PROBE_TIMEOUT_MS || 2500));
       const controller = typeof AbortController === "function" ? new AbortController() : null;
-      const timeoutId = controller ? setTimeout(() => controller.abort(), WEBOS_MEDIA_TYPE_PROBE_TIMEOUT_MS) : null;
+      let timeoutId = 0;
       try {
-        const response = await fetch(url, {
+        const fetchPromise = fetch(url, {
           method: "HEAD",
           headers: this.normalizePlaybackHeaders(requestHeaders),
           cache: "no-store",
           redirect: "follow",
           ...(controller ? { signal: controller.signal } : {})
         });
-        if (!response.ok) {
+        if (fetchPromise && typeof fetchPromise.catch === "function") {
+          fetchPromise.catch(() => {});
+        }
+        const response = await Promise.race([
+          fetchPromise,
+          new Promise((_, reject) => {
+            timeoutId = setTimeout(() => {
+              controller?.abort?.();
+              reject(new Error("timeout"));
+            }, timeoutMs);
+          })
+        ]);
+        if (!response || !response.ok) {
           return null;
         }
         return this.resolveRuntimeSourceType(response.headers?.get?.("content-type"));

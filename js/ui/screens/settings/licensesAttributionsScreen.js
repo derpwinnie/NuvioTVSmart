@@ -1,6 +1,6 @@
 import { I18n } from "../../../i18n/index.js";
 import { ScreenUtils } from "../../navigation/screen.js";
-import { Router } from "../../navigation/routerState.js";
+import { scrollFocusedIntoContainer } from "../../navigation/scrollFocusedIntoContainer.js";
 
 const SECTIONS = [
   {
@@ -26,6 +26,7 @@ const SECTIONS = [
       ["hls.js 1.7.3", "https://github.com/video-dev/hls.js", "Apache-2.0"],
       ["dash.js 5.2.1", "https://github.com/Dash-Industry-Forum/dash.js", "BSD-3-Clause"],
       ["JSZip 3.10.2", "https://github.com/Stuk/jszip", "MIT OR GPL-3.0-or-later"],
+      ["pako 1.0.11", "https://github.com/nodeca/pako", "MIT"],
       ["libbitsub 1.12.1", "https://github.com/altqx/libbitsub", "MIT"]
     ]
   }
@@ -54,15 +55,14 @@ export const LicensesAttributionsScreen = {
           ${SECTIONS.map(
             (section) => `
             <section><h2>${escapeHtml(t(section.titleKey))}</h2>
-              ${section.items.map(([id, url, license], index) => `<button class="license-row focusable" data-url="${escapeHtml(url)}" data-index="${index}"><strong>${escapeHtml(license ? id : t(`licenses_attributions_${id}_title`, id))}</strong><span>${escapeHtml(license || t(`licenses_attributions_${id}_body`, ""))}</span></button>`).join("")}
+              ${section.items.map(([id, url, license]) => `<button class="license-row focusable" data-url="${escapeHtml(url)}"><strong>${escapeHtml(license ? id : t(`licenses_attributions_${id}_title`, id))}</strong><span>${escapeHtml(license || t(`licenses_attributions_${id}_body`, ""))}</span></button>`).join("")}
             </section>`
           ).join("")}
         </div>
       </main>`;
+    ScreenUtils.indexFocusables(this.container);
     this.onClickBound = this.onClick.bind(this);
-    this.onKeyDownBound = this.onKeyDown.bind(this);
     this.container.addEventListener("click", this.onClickBound);
-    document.addEventListener("keydown", this.onKeyDownBound);
     ScreenUtils.setInitialFocus(this.container);
   },
 
@@ -71,22 +71,40 @@ export const LicensesAttributionsScreen = {
     if (url) window.open?.(url, "_blank");
   },
 
-  async onKeyDown(event) {
-    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-      event.preventDefault();
-      ScreenUtils.moveFocus(this.container, event.key === "ArrowUp" ? -1 : 1);
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      this.container.querySelector(".focusable.focused")?.click();
-    } else if (event.key === "Escape" || event.key === "Backspace") {
-      event.preventDefault();
-      await Router.back();
+  onKeyDown(event) {
+    const code = Number(event?.keyCode || 0);
+    const key = event?.key;
+    if (code === 38 || key === "ArrowUp") {
+      event?.preventDefault?.();
+      ScreenUtils.moveFocus(this.container, -1);
+      this.revealFocused();
+    } else if (code === 40 || key === "ArrowDown") {
+      event?.preventDefault?.();
+      ScreenUtils.moveFocus(this.container, 1);
+      this.revealFocused();
+    } else if (code === 13 || key === "Enter") {
+      event?.preventDefault?.();
+      this.container?.querySelector(".focusable.focused")?.click();
     }
+  },
+
+  // ScreenUtils.moveFocus focuses with preventScroll, so the list must scroll
+  // the focused row into view itself (Android scrolls the panel the same way).
+  revealFocused() {
+    const scroller = this.container?.querySelector(".licenses-screen");
+    const row = this.container?.querySelector(".focusable.focused");
+    if (!scroller || !row) {
+      return;
+    }
+    const firstRow = this.container?.querySelector(".focusable");
+    scrollFocusedIntoContainer(scroller, row, {
+      pad: 8,
+      isTopRow: Boolean(firstRow && row === firstRow)
+    });
   },
 
   cleanup() {
     this.container?.removeEventListener("click", this.onClickBound);
-    document.removeEventListener("keydown", this.onKeyDownBound);
     ScreenUtils.hide(this.container);
   }
 };

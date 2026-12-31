@@ -1,4 +1,4 @@
-/* eslint-disable no-unused-vars */
+import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods20() {
@@ -29,16 +29,31 @@ export function createPlayerScreenMethods20() {
         video?.seeking ||
         readyState < 3 ||
         PlayerController.isWebOsDtsAudioBuffering?.() ||
-        PlayerController.webOsDtsAudioState?.cancelReload
+        PlayerController.webOsDtsAudioState?.cancelReload ||
+        PlayerController.isTizenDtsAudioBuffering?.()
       );
     },
     syncNativePausedStateForPauseOverlay() {
-      if (
-        this.isExternalFrameMode() ||
-        this.isBufferingForPauseOverlay() ||
-        this.startupAudioGateActive ||
-        (typeof PlayerController.isUsingAvPlay === "function" && PlayerController.isUsingAvPlay())
-      ) {
+      if (this.isExternalFrameMode() || this.isBufferingForPauseOverlay() || this.startupAudioGateActive) {
+        return false;
+      }
+
+      // Tizen AVPlay does not drive the HTML <video> element, and webOS can
+      // report it paused while the native pipeline keeps playing after an
+      // audio/subtitle track reload. While the controller still owns a playing
+      // session, that stale flag must not leave the OSD on "Play" or open the
+      // pause overlay over a playing movie.
+      if (typeof this.isTvPlaybackIntentActive === "function" && this.isTvPlaybackIntentActive()) {
+        if (this.paused) {
+          this.paused = false;
+          this.updateMediaSessionPlaybackState?.();
+          this.dismissPauseOverlay?.();
+          this.renderControlButtons?.();
+        }
+        return false;
+      }
+
+      if (typeof PlayerController.isUsingAvPlay === "function" && PlayerController.isUsingAvPlay()) {
         return false;
       }
 
@@ -127,6 +142,7 @@ export function createPlayerScreenMethods20() {
       overlay.classList.toggle("hidden", hidden);
       overlay.classList.toggle("is-still-watching", Boolean(this.stillWatchingPromptVisible));
       controlsOverlay?.classList.toggle("pause-overlay-active", !hidden);
+      this.renderSkipIntroButton?.();
       if (hidden) {
         return;
       }
@@ -168,10 +184,10 @@ export function createPlayerScreenMethods20() {
           <div class="player-pause-overlay-shade"></div>
           <div class="player-pause-overlay-content">
             <div class="player-pause-kicker">${escapeHtml(t("pause_you_are_watching", {}, "You're watching"))}</div>
-            ${meta.logoUrl ? `<img class="player-pause-logo" src="${escapeAttribute(meta.logoUrl)}" alt="${escapeAttribute(meta.title)}" />` : `<div class="player-pause-title">${escapeHtml(meta.title)}</div>`}
+            ${meta.logoUrl ? `<img class="player-pause-logo" src="${escapeAttribute(meta.logoUrl)}" alt="${escapeAttribute(meta.title)}" />` : `<div class="player-pause-title" dir="${contentTextDirection(meta.title)}">${escapeHtml(meta.title)}</div>`}
             ${meta.releaseYear || meta.episodeCode ? `<div class="player-pause-meta-line">${escapeHtml([meta.releaseYear, meta.episodeCode].filter(Boolean).join(" • "))}</div>` : ""}
-            ${meta.episodeTitle ? `<div class="player-pause-episode-title">${escapeHtml(meta.episodeTitle)}</div>` : ""}
-            ${meta.description ? `<div class="player-pause-description">${escapeHtml(meta.description)}</div>` : ""}
+            ${meta.episodeTitle ? `<div class="player-pause-episode-title" dir="${contentTextDirection(meta.episodeTitle)}">${escapeHtml(meta.episodeTitle)}</div>` : ""}
+            ${meta.description ? `<div class="player-pause-description" dir="${contentTextDirection(meta.description)}">${escapeHtml(meta.description)}</div>` : ""}
             ${
               castItems.length
                 ? `
@@ -194,6 +210,18 @@ export function createPlayerScreenMethods20() {
             }
           </div>
         `;
+    },
+    updateStillWatchingPromptCountdownText() {
+      const overlay = this.uiRefs?.pauseOverlay;
+      const status = overlay?.querySelector?.(".player-still-watching-status");
+      if (!status) {
+        return false;
+      }
+      const text = t("still_watching_countdown", [this.stillWatchingPromptCountdownSec], "Stopping in %1$s");
+      if (status.textContent !== text) {
+        status.textContent = text;
+      }
+      return true;
     },
     clearStillWatchingPromptTimer() {
       if (this.stillWatchingPromptTimer) {
@@ -243,7 +271,12 @@ export function createPlayerScreenMethods20() {
           return;
         }
         this.stillWatchingPromptCountdownSec = nextCountdown;
-        this.renderPauseOverlay();
+        // The prompt owns a thumbnail and two focusable buttons. Rebuilding the
+        // whole overlay every second re-decodes the image and drops the live
+        // DOM focus; only the countdown label changes on a tick.
+        if (!this.updateStillWatchingPromptCountdownText()) {
+          this.renderPauseOverlay();
+        }
       }, 1000);
     },
     async onStillWatchingContinue() {

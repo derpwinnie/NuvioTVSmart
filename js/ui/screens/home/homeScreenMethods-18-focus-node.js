@@ -8,6 +8,9 @@ import {
 } from "./homeRowWindow.js";
 import { chunkHomeGridCards } from "./homeScreenHelpers-14-get-home-grid-column-count.js";
 
+// Bounded TV runtimes decode the overlay after the focus frame instead of inside it.
+const MODERN_TV_COLLECTION_GIF_SETTLE_DELAY_MS = 380;
+
 export function createHomeScreenMethods18() {
   const { HOME_PERF_DEBUG, homePerfNow, logHomePerf, groupNodesByOffsetTop } = internals;
 
@@ -20,12 +23,18 @@ export function createHomeScreenMethods18() {
         return false;
       }
       this.refreshPendingHomeTrailerCleanup();
+      this.completeHomeRowsAround?.(target);
+      this.endedHeroTrailerKey = "";
       this.homeRowWindow?.ensureReady(target);
       const focusStart = HOME_PERF_DEBUG ? homePerfNow() : 0;
       const scrollAdjustments = this.getExpandedPosterScrollAdjustments(current, target, direction);
       const shouldInstantCollapseExpandedPoster =
         this.layoutMode === "modern" && (direction === "left" || direction === "right" || this.shouldUseImmediateFocusScroll());
-      if (this.layoutMode === "modern" && this.expandedPosterNode && this.expandedPosterNode !== target) {
+      if (
+        (this.layoutMode === "modern" || this.layoutMode === "classic") &&
+        this.expandedPosterNode &&
+        this.expandedPosterNode !== target
+      ) {
         this.collapseFocusedPoster(this.expandedPosterNode, {
           instant: shouldInstantCollapseExpandedPoster
         });
@@ -43,14 +52,40 @@ export function createHomeScreenMethods18() {
           (direction === "left" || direction === "right"));
       this.scheduleHomeLazyImageHydration(target, {
         deferUntilVerticalSettle: deferHomeArtworkUntilSettle,
-        focusedRowOnly: this.isLegacyTvRuntime(),
-        navigationDirection: direction
+        focusedRowOnly: this.isLegacyTvRuntime()
       });
-      if (this.isCollectionFolderNode(current)) {
-        this.hydrateCollectionFocusGif(current, false);
+      if (this.collectionFocusGifTimer) {
+        clearTimeout(this.collectionFocusGifTimer);
+        this.collectionFocusGifTimer = null;
       }
-      if (this.isCollectionFolderNode(target)) {
-        this.hydrateCollectionFocusGif(target, true);
+      if (this.collectionFocusGifRaf && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(this.collectionFocusGifRaf);
+        this.collectionFocusGifRaf = 0;
+      }
+      const isCollectionTarget = this.isCollectionFolderNode(target);
+      if (isCollectionTarget) {
+        const hydrateFocusedCollection = () => {
+          this.collectionFocusGifTimer = null;
+          this.collectionFocusGifRaf = 0;
+          if (
+            this.homeDomPreserved ||
+            !target.isConnected ||
+            !target.classList?.contains?.("focused") ||
+            (typeof this.getCurrentFocusedNode === "function" && this.getCurrentFocusedNode() !== target)
+          ) {
+            return;
+          }
+          this.hydrateCollectionFocusGif(target, true);
+        };
+        const shouldDeferCollectionGif =
+          deferHomeArtworkUntilSettle && (this.isPerformanceConstrained?.() || this.shouldUseBoundedHomeImageHydration?.());
+        if (shouldDeferCollectionGif) {
+          this.collectionFocusGifTimer = setTimeout(hydrateFocusedCollection, MODERN_TV_COLLECTION_GIF_SETTLE_DELAY_MS);
+        } else if (typeof requestAnimationFrame === "function") {
+          this.collectionFocusGifRaf = requestAnimationFrame(hydrateFocusedCollection);
+        } else {
+          hydrateFocusedCollection();
+        }
       }
       this.setSidebarExpanded(this.isSidebarNode(target));
       if (this.isMainNode(target)) {
@@ -58,13 +93,36 @@ export function createHomeScreenMethods18() {
         this.rememberMainRowFocus(target);
         const shouldDeferFocusEffects = this.shouldDeferContinueWatchingFocusEffects(target, direction, inputMeta);
         const usingDelayedCameraFollow = this.scheduleModernCameraFollow(target, direction, current, scrollAdjustments, inputMeta);
+        const currentMainAnchor =
+          this.layoutMode === "modern" && (direction === "left" || direction === "right") && typeof this.getMainFocusAnchor === "function"
+            ? this.getMainFocusAnchor(current)
+            : null;
+        const targetMainAnchor = currentMainAnchor ? this.getMainFocusAnchor(target) : null;
+        const sameModernRowAnchor = Boolean(currentMainAnchor && targetMainAnchor && currentMainAnchor === targetMainAnchor);
+        const isVerticalMove = direction === "up" || direction === "down";
+        const targetNavCol = Number(target?.dataset?.navCol || 0);
+        const targetNavRowNodes = this.navModel?.rows?.[Number(target?.dataset?.navRow || 0)] || null;
+        const isVerticalAtTrackOrigin =
+          this.layoutMode === "modern" &&
+          isVerticalMove &&
+          !scrollAdjustments.horizontal &&
+          targetNavCol === 0 &&
+          Number(target?.closest?.(".home-track")?.scrollLeft || 0) <= 1;
+        // A row with a single mounted card cannot be paginated by moving right,
+        // so only skip the redundant origin fetch when another card exists.
+        const canSkipOriginPagination =
+          this.layoutMode === "modern" && isVerticalMove && targetNavCol === 0 && Number(targetNavRowNodes?.length || 0) > 1;
         if (!usingDelayedCameraFollow) {
-          this.ensureTrackHorizontalVisibility(target, direction, scrollAdjustments.horizontal);
-          if (!shouldDeferFocusEffects) {
+          if (!isVerticalAtTrackOrigin) {
+            this.ensureTrackHorizontalVisibility(target, direction, scrollAdjustments.horizontal);
+          }
+          if (!shouldDeferFocusEffects && !sameModernRowAnchor) {
             this.ensureMainVerticalVisibility(target, direction, current, scrollAdjustments.vertical);
           }
         }
-        this.scheduleModernTrackPaginationForFocus(target);
+        if (!canSkipOriginPagination) {
+          this.scheduleModernTrackPaginationForFocus(target);
+        }
         this.ensureContinueWatchingRenderAhead(target);
         if (shouldDeferFocusEffects) {
           this.cancelPendingHeroFocus();
@@ -72,11 +130,16 @@ export function createHomeScreenMethods18() {
           this.scheduleDeferredContinueWatchingFocusEffects(target);
         } else {
           this.scheduleModernHeroUpdate(target, {
-            deferUntilVerticalSettle: direction === "up" || direction === "down"
+            deferUntilVerticalSettle: deferHomeArtworkUntilSettle
           });
-          this.scheduleFocusedPosterFlow(target, {
-            deferUntilVerticalSettle: direction === "up" || direction === "down"
-          });
+          if (isCollectionTarget) {
+            this.cancelFocusedPosterFlow?.();
+            this.clearFocusedPosterFlowState?.();
+          } else {
+            this.scheduleFocusedPosterFlow(target, {
+              deferUntilVerticalSettle: deferHomeArtworkUntilSettle
+            });
+          }
         }
       } else {
         this.cancelModernCameraFollow({ stopAnimations: true });
@@ -93,6 +156,22 @@ export function createHomeScreenMethods18() {
         sidebar: Boolean(this.isSidebarNode(target))
       });
       return true;
+    },
+    // Android: Back past the first card of a row returns to it. Grid posters (.home-grid-track) are not rows.
+    focusRowStart() {
+      const current = this.getCurrentFocusedNode();
+      const track = current?.closest?.(".home-track");
+      if (!track || !(Number(current.dataset.navCol || 0) > 0)) {
+        return false;
+      }
+      const target = this.navModel?.rows?.[Number(current.dataset.navRow || 0)]?.[0] || null;
+      if (!target || target === current) {
+        return false;
+      }
+      // Android jumps there (scrollToItem), however far the card is.
+      this.cancelScrollAnimation(track, "x");
+      track.scrollLeft = 0;
+      return this.focusNode(current, target, "left");
     },
     buildNavigationModel() {
       const sidebar = this.layoutPrefs?.modernSidebar
@@ -213,7 +292,8 @@ export function createHomeScreenMethods18() {
         rows,
         tracks,
         rowSectionByKey,
-        rowNodesByRowKey
+        rowNodesByRowKey,
+        gridColumnCount: this.homeGridColumnCount
       };
       if (!this.lastMainFocus || !this.container?.contains(this.lastMainFocus) || !this.isMainNode(this.lastMainFocus)) {
         this.lastMainFocus = rows[0]?.[0] || null;
@@ -226,6 +306,8 @@ export function createHomeScreenMethods18() {
       const rowKeys = Object.entries(state?.trackStates || {})
         .filter(([, scrollLeft]) => Number(scrollLeft) > 0)
         .map(([rowKey]) => rowKey);
+      this.completeHomeRows?.([...rowKeys, String(state?.rowKey || "")]);
+      this.scheduleHomeRowCompletion?.();
       this.homeRowWindow?.ensureRowKeysReady([...rowKeys, state?.rowKey]);
     },
     syncHomeRowWindow() {
@@ -250,7 +332,17 @@ export function createHomeScreenMethods18() {
       const selector = modern ? HOME_ROW_WINDOW_SELECTOR : HOME_LEGACY_ROW_WINDOW_SELECTOR;
       if (this.homeRowWindowRoot !== root) {
         this.homeRowWindow?.destroy();
-        this.homeRowWindow = createHomeRowWindow({ root, selector });
+        this.homeRowWindow = createHomeRowWindow({
+          root,
+          selector,
+          // Rows returning from parked are visible again; hydrate their
+          // posters even when scrolling did not move focus to them.
+          onRowsRevealed: () => {
+            if (this.container && typeof this.scheduleHomeLazyImageHydration === "function") {
+              this.scheduleHomeLazyImageHydration(null);
+            }
+          }
+        });
         this.homeRowWindowRoot = root;
       }
       this.homeRowWindow.observe(Array.from(root.querySelectorAll(selector)));

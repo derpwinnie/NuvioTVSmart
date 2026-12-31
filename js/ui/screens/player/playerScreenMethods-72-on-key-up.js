@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import { canResolveMediaServerStream } from "../../../data/mediaserver/mediaServerRepository.js";
 import * as internals from "./playerScreenContext.js";
 
@@ -10,19 +9,45 @@ export function createPlayerScreenMethods72() {
     Environment,
     Router,
     DirectDebridResolver,
+    UsenetResolver,
     TrackingScrobbleService,
     WebOsEngineFsResolver,
     TizenStreamingServerResolver,
     shouldEnterStillWatchingPrompt,
     isSelectKeyCode,
-    POST_PLAY_LONG_PRESS_DELAY_MS,
-    streamDirectPlaybackUrl
+    POST_PLAY_LONG_PRESS_DELAY_MS
   } = internals;
 
   return {
     onKeyUp(event) {
       const keyCode = Number(event?.keyCode || 0);
       if (this.chaptersPanelVisible || this.episodeOptionsDialogVisible) {
+        return;
+      }
+      if (this.subtitleControlHoldPending && isSelectKeyCode(keyCode)) {
+        const pending = this.subtitleControlHoldPending;
+        this.subtitleControlHoldPending = null;
+        if (pending.timer) clearTimeout(pending.timer);
+        if (!pending.longPressed) {
+          this.performFocusedControl();
+        }
+        return;
+      }
+      if (this.subtitleOptionHoldPending && isSelectKeyCode(keyCode)) {
+        const pending = this.subtitleOptionHoldPending;
+        this.subtitleOptionHoldPending = null;
+        if (pending.timer) clearTimeout(pending.timer);
+        if (!pending.longPressed && pending.option) {
+          this.selectSubtitleOption(pending.option);
+        } else if (this.subtitleSyncPanelIgnoreSelect) {
+          this.subtitleSyncPanelIgnoreSelect = false;
+        }
+        return;
+      }
+      if (this.subtitleSyncPanelVisible) {
+        if (isSelectKeyCode(keyCode) && this.subtitleSyncPanelIgnoreSelect) {
+          this.subtitleSyncPanelIgnoreSelect = false;
+        }
         return;
       }
       if (this.episodePanelVisible && this.episodePanelPendingSelect && isSelectKeyCode(keyCode)) {
@@ -107,6 +132,7 @@ export function createPlayerScreenMethods72() {
             stream?.externalUrl ||
             canResolveMediaServerStream(stream) ||
             DirectDebridResolver.canResolveStream(stream, resolveContext) ||
+            UsenetResolver?.canResolveStream?.(stream) ||
             WebOsEngineFsResolver.canResolveStream(stream) ||
             TizenStreamingServerResolver.canResolveStream(stream)
           )
@@ -198,33 +224,15 @@ export function createPlayerScreenMethods72() {
           if (!stream.url && !stream.externalUrl && DirectDebridResolver.canResolveStream(stream, resolveContext)) {
             score += 2;
           }
+          if (!stream.url && !stream.externalUrl && UsenetResolver?.canResolveStream?.(stream)) {
+            score += 3;
+          }
 
           return { stream, score };
         })
         .sort((left, right) => right.score - left.score);
 
       return scored[0]?.stream || null;
-    },
-    selectBestStreamUrl(streams = []) {
-      const candidate = this.selectBestStreamCandidate(streams);
-      return streamDirectPlaybackUrl(candidate) || null;
-    },
-    selectBestStreamCandidateForAddon(streams = [], addonName = "") {
-      const normalizedAddonName = String(addonName || "").trim();
-      if (!normalizedAddonName || !Array.isArray(streams) || !streams.length) {
-        return null;
-      }
-
-      const addonStreams = streams.filter((stream) => String(stream?.addonName || "").trim() === normalizedAddonName);
-      if (!addonStreams.length) {
-        return null;
-      }
-
-      return this.selectBestStreamCandidate(addonStreams);
-    },
-    selectBestStreamUrlForAddon(streams = [], addonName = "") {
-      const candidate = this.selectBestStreamCandidateForAddon(streams, addonName);
-      return streamDirectPlaybackUrl(candidate) || null;
     },
     async handlePlaybackEnded() {
       const naturalCompletion = this.isNaturalPlaybackCompletionEligible();

@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods55() {
@@ -34,7 +33,14 @@ export function createPlayerScreenMethods55() {
       }
 
       const usingAvPlay = typeof PlayerController.isUsingAvPlay === "function" ? PlayerController.isUsingAvPlay() : false;
-      if ((usingAvPlay && Environment.isTizen()) || Environment.isWebOS()) {
+      // The TV itself draws embedded subtitles: stop it before showing ours.
+      if (Environment.isVidaa?.()) PlayerController.setNativeTextTrack(-1);
+      if (
+        (usingAvPlay && Environment.isTizen()) ||
+        Environment.isWebOS() ||
+        PlayerController.video?.loadNativeSource ||
+        Environment.isVidaa?.()
+      ) {
         try {
           if (await this.applyTvHtmlAddonSubtitle(subtitle, subtitleIndex, selectionToken)) {
             this.maybeRunAutomaticSubtitleSync(subtitle, {
@@ -112,7 +118,9 @@ export function createPlayerScreenMethods55() {
       try {
         const raw = await this.fetchSubtitleRawBody(subtitle.url, {
           languageHint: subtitle?.lang || subtitle?.language || subtitle?.languageCode,
-          subtitleHeaders: subtitle?.headers
+          subtitleHeaders: subtitle?.headers,
+          season: this.params?.season == null ? null : Number(this.params.season),
+          episode: this.params?.episode == null ? null : Number(this.params.episode)
         });
         rawBody = raw;
         detectedAss = Boolean(raw?.body != null && isAssSubtitle(raw.body, { sourceUrl: subtitle.url, contentType: raw.contentType }));
@@ -146,6 +154,10 @@ export function createPlayerScreenMethods55() {
         });
       }
 
+      // Don't allocate a blob for a selection that is already superseded.
+      if (!isCurrentSelection()) {
+        return;
+      }
       let resolvedSubtitleUrl = "";
       if (detectedAss) {
         if (!assFallbackVtt) {
@@ -162,7 +174,7 @@ export function createPlayerScreenMethods55() {
       } else {
         resolvedSubtitleUrl = subtitle.url;
       }
-      if (!isCurrentSelection() || !resolvedSubtitleUrl) {
+      if (!resolvedSubtitleUrl) {
         return;
       }
 
@@ -255,10 +267,13 @@ export function createPlayerScreenMethods55() {
       return `
                 <div class="player-dialog-item focusable${item.selected ? " selected" : ""}${item.disabled ? " disabled" : ""}" role="radio" aria-checked="${item.selected ? "true" : "false"}" data-subtitle-rail="options" data-subtitle-index="${index}" data-subtitle-key="${escapeAttribute(optionKey)}" aria-disabled="${item.disabled ? "true" : "false"}">
                   <div class="player-subtitle-option-copy">
-                    <span class="player-subtitle-source-chip">${escapeHtml(item.sourceLabel || "")}</span>
+                    <div class="player-subtitle-option-source-row">
+                      <span class="player-subtitle-source-chip">${escapeHtml(item.sourceLabel || "")}</span>
+                      ${autoSyncedChip}
+                    </div>
                     <div class="player-subtitle-option-title-row">
                       <div class="player-dialog-item-main">${escapeHtml(item.title || "")}</div>
-                      ${autoSyncedChip}
+                      ${item.formatBadge ? `<span class="player-subtitle-format-badge">${escapeHtml(item.formatBadge)}</span>` : ""}
                     </div>
                     ${item.meta ? `<div class="player-dialog-item-sub">${escapeHtml(item.meta)}</div>` : ""}
                   </div>

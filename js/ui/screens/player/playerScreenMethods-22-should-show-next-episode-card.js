@@ -1,6 +1,6 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 import { scraperIdFromPluginBingeGroup } from "../../../core/streams/pluginBingeGroup.js";
+import { postCreditsSkipStartSeconds } from "./playerNextEpisodeRules.js";
 
 export function createPlayerScreenMethods22() {
   const {
@@ -48,16 +48,12 @@ export function createPlayerScreenMethods22() {
         typeof PlayerController.getLastPlaybackErrorCode === "function" ? Number(PlayerController.getLastPlaybackErrorCode() || 0) : 0;
       const nativeErrorCode = Number(PlayerController.video?.error?.code || 0);
       return (
-        this.isStartupErrorVisible() ||
-        Boolean(String(this.sourcesError || "").trim()) ||
-        Boolean(this.sourcesAlert) ||
-        controllerErrorCode > 0 ||
-        nativeErrorCode > 0
+        this.isStartupErrorVisible() || Boolean(String(this.sourcesError || "").trim()) || controllerErrorCode > 0 || nativeErrorCode > 0
       );
     },
     isNaturalPlaybackCompletionEligible(durationSeconds = this.getPlaybackDurationSeconds()) {
       const duration = Number(durationSeconds);
-      if (!Number.isFinite(duration) || duration <= 0) {
+      if (!Number.isFinite(duration) || duration <= 0 || PlayerController.isAvPlayEndedEarly?.()) {
         return false;
       }
       return shouldTreatAsNaturalPlaybackCompletion({
@@ -81,7 +77,7 @@ export function createPlayerScreenMethods22() {
       ) {
         return false;
       }
-      const settings = PlayerSettingsStore.get();
+      const settings = PlayerSettingsStore.getSnapshot();
       return shouldShowNextEpisodeCardRule({
         positionSeconds: position,
         durationSeconds: duration,
@@ -111,11 +107,13 @@ export function createPlayerScreenMethods22() {
       if (!this.isNaturalPlaybackCompletionEligible(durationSeconds)) {
         return false;
       }
-      const settings = PlayerSettingsStore.get();
+      const settings = PlayerSettingsStore.getSnapshot();
       const leadSeconds = Math.min(30, Math.max(10, Number(settings.streamAutoPlayTimeoutSeconds) || 0));
+      const postCreditsSkipStart = postCreditsSkipStartSeconds(settings.skipIntroEnabled ? this.skipIntervals : [], durationSeconds);
       return (
         this.getNextEpisodeCardThresholdReached(currentSeconds + leadSeconds, durationSeconds) ||
-        durationSeconds - currentSeconds <= leadSeconds
+        durationSeconds - currentSeconds <= leadSeconds ||
+        (postCreditsSkipStart != null && currentSeconds + leadSeconds >= postCreditsSkipStart)
       );
     },
     getStreamCacheKey(videoId, itemType, season = null, episode = null, preferredPluginOnly = false) {
@@ -163,7 +161,8 @@ export function createPlayerScreenMethods22() {
       if (!nextEpisode?.videoId || !isSeriesItemType(itemType) || nextEpisode.hasAired === false) {
         return;
       }
-      if (!force && !this.shouldPrefetchNextEpisodeStreams()) {
+      // Android searches ahead only with "Preload Next Episode Sources" on.
+      if (!force && (PlayerSettingsStore.getSnapshot().preloadNextEpisodeSources !== true || !this.shouldPrefetchNextEpisodeStreams())) {
         return;
       }
       const priorityBingeGroup = this.getCurrentStreamBingeGroup();

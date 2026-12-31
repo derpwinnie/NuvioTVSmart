@@ -1,9 +1,10 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./settingsScreenContext.js";
+import { openSubtitleFontPhoneImport } from "./subtitleFontPhoneImport.js";
 import { AUTO_SYNC_TOLERANCE_OPTIONS_MS } from "../../../core/player/subtitleAutoSyncEngine.js";
 import { normalizeHdrBrightness } from "../../../core/player/hdrSubtitleStyle.js";
 import { DEFAULT_SUBTITLE_STYLE } from "../../../data/local/playerSettingsStore.js";
 import { normalizeSubtitleAppearance } from "../../../core/player/subtitleAppearance.js";
+import { SubtitleFontStore, subtitleFontIds, subtitleFontName } from "../../../core/player/subtitleFonts.js";
 import {
   SUBTITLE_APPEARANCE_LIMITS,
   SUBTITLE_BACKGROUND_COLOR_PRESETS,
@@ -23,6 +24,10 @@ import {
 export function registerPlaybackActionsPart02(model) {
   const {
     PlayerSettingsStore,
+    DeviceLocalPlayerPreferences,
+    WEBOS_PARALLEL_CONNECTION_OPTIONS,
+    WEBOS_PLAYBACK_BUFFER_OPTIONS,
+    AudioSyncSettingsStore,
     SUBTITLE_VERTICAL_OFFSET_DEFAULT,
     TorrentSettingsStore,
     TORRENT_CACHE_SIZES,
@@ -42,14 +47,16 @@ export function registerPlaybackActionsPart02(model) {
     clampSubtitleSize,
     clampSubtitleTextOpacity,
     clampSubtitleOffset,
-    SECTION_META,
     t,
     escapeHtml,
-    normalizeSelectableSubtitleLanguageCode
+    normalizeSelectableSubtitleLanguageCode,
+    labelForPlaybackLanguage,
+    labelForSubtitlePlaybackLanguage
   } = internals;
+  const isEssential = model.experience?.mode === "ESSENTIAL";
   this.actionMap.set("playback:audioLanguage", () => {
     this.openOptionDialog({
-      title: t("settings.dialogs.preferredAudioLanguage"),
+      title: t(isEssential ? "essential_audio_language" : "settings.dialogs.preferredAudioLanguage"),
       options: PREFERRED_PLAYBACK_LANGUAGE_OPTIONS,
       selectedId: PlayerSettingsStore.get().preferredAudioLanguage,
       returnFocusKey: "playback:audioLanguage",
@@ -105,13 +112,64 @@ export function registerPlaybackActionsPart02(model) {
       selectedId: String(current),
       returnFocusKey: "playback:subtitleAutoSyncTolerance",
       onSelect: (option) => {
-        updateSubtitleStyle({ autoSyncToleranceMs: Math.trunc(Number(option.id)) || 0 });
+        updateSubtitleStyle({ autoSyncToleranceMs: Math.trunc(Number(option.id)) || 0, autoSyncToleranceChosen: true });
       }
     });
   });
-  this.actionMap.set("playback:subtitleAutoSyncThorough", () => {
-    updateSubtitleStyle({
-      autoSyncThorough: PlayerSettingsStore.get().subtitleStyle?.autoSyncThorough === false
+  this.actionMap.set("playback:audioSyncFallback", () => {
+    const current = AudioSyncSettingsStore.get();
+    AudioSyncSettingsStore.setFallbackEnabled(!current.fallbackEnabled);
+  });
+  this.actionMap.set("playback:audioSyncSampling", () => {
+    const current = AudioSyncSettingsStore.get();
+    this.openOptionDialog({
+      title: t("audio_sync_sampling_title", {}, "Audio sampling"),
+      message: t("audio_sync_sampling_description"),
+      optionRenderer: "single-choice",
+      options: [
+        { id: "OFF", label: t("audio_sync_sampling_off"), description: t("audio_sync_sampling_off_description") },
+        { id: "LOW", label: t("audio_sync_sampling_low"), description: t("audio_sync_sampling_low_description") },
+        { id: "HIGH", label: t("audio_sync_sampling_high"), description: t("audio_sync_sampling_high_description") }
+      ],
+      selectedId: current.samplingMode,
+      returnFocusKey: "playback:audioSyncSampling",
+      onSelect: (option) => {
+        AudioSyncSettingsStore.setSamplingMode(option.id);
+      }
+    });
+  });
+  this.actionMap.set("playback:bufferSize", () => {
+    const options = (WEBOS_PLAYBACK_BUFFER_OPTIONS || [0, 64, 128, 256]).map((mb) => ({
+      id: mb,
+      label: mb ? `${mb} MB` : t("playback_buffer_auto", {}, "Auto")
+    }));
+    this.openOptionDialog({
+      title: t("playback_buffer_target", {}, "Target Buffer Size"),
+      message: t(
+        "playback_webos_buffer_sub",
+        {},
+        "RAM read-ahead buffer for direct MKV/MP4 playback on webOS 5 and newer. Pick 64, 128 or 256 MB for high-bitrate files; Auto keeps the TV's default. Memory is checked on the TV and lowered when little is free. Applies from the next video."
+      ),
+      options,
+      selectedId: DeviceLocalPlayerPreferences.getWebOsPlaybackBufferMb(),
+      returnFocusKey: "playback:bufferSize",
+      onSelect: (option) => {
+        DeviceLocalPlayerPreferences.setWebOsPlaybackBufferMb(Number(option.id));
+      }
+    });
+  });
+  this.actionMap.set("playback:parallelConnections", () => {
+    DeviceLocalPlayerPreferences.setWebOsParallelConnectionsEnabled(!DeviceLocalPlayerPreferences.isWebOsParallelConnectionsEnabled());
+  });
+  this.actionMap.set("playback:connectionCount", () => {
+    this.openOptionDialog({
+      title: t("playback_net_connection_count", {}, "Connection Count"),
+      options: WEBOS_PARALLEL_CONNECTION_OPTIONS.map((count) => ({ id: count, label: String(count) })),
+      selectedId: DeviceLocalPlayerPreferences.getWebOsParallelConnectionCount(),
+      returnFocusKey: "playback:connectionCount",
+      onSelect: (option) => {
+        DeviceLocalPlayerPreferences.setWebOsParallelConnectionCount(option.id);
+      }
     });
   });
   this.actionMap.set("playback:subtitleLanguage", () => {
@@ -120,7 +178,7 @@ export function registerPlaybackActionsPart02(model) {
       currentSettings.subtitleStyle?.preferredLanguage || currentSettings.subtitleLanguage
     );
     this.openOptionDialog({
-      title: t("settings.dialogs.preferredSubtitleLanguage"),
+      title: t(isEssential ? "essential_subtitle_language" : "settings.dialogs.preferredSubtitleLanguage"),
       options: PREFERRED_SUBTITLE_LANGUAGE_OPTIONS,
       selectedId: currentLanguage === "system" ? "off" : currentLanguage,
       returnFocusKey: "playback:subtitleLanguage",
@@ -158,20 +216,6 @@ export function registerPlaybackActionsPart02(model) {
         })
     });
   });
-  this.actionMap.set("playback:renderMode", () => {
-    this.openOptionDialog({
-      title: t("settings.dialogs.subtitleRenderMode"),
-      options: [
-        { id: "native", labelKey: "common.native" },
-        { id: "html", labelKey: "common.htmlOverlay" }
-      ],
-      selectedId: String(PlayerSettingsStore.get().subtitleRenderMode || "native").toLowerCase(),
-      returnFocusKey: "playback:renderMode",
-      onSelect: (option) => {
-        PlayerSettingsStore.set({ subtitleRenderMode: option.id });
-      }
-    });
-  });
   const updateSubtitleStyle = (partial) => {
     const current = PlayerSettingsStore.get();
     PlayerSettingsStore.set({
@@ -185,12 +229,17 @@ export function registerPlaybackActionsPart02(model) {
     const appearance = normalizeSubtitleAppearance(style);
     const background = splitBackgroundColor(style.backgroundColor);
     const onOff = (on) => (on ? t("subtitle_on", {}, "On") : t("subtitle_off", {}, "Off"));
+    void SubtitleFontStore.get()
+      .load()
+      .catch(() => null);
     const fontLabel = (id) =>
       id === "serif"
         ? t("sub_font_serif", {}, "Serif")
         : id === "mono"
           ? t("sub_font_mono", {}, "Monospace")
-          : t("sub_font_default", {}, "Default");
+          : id === "default"
+            ? t("sub_font_default", {}, "Default")
+            : subtitleFontName(id) || t("sub_font_default", {}, "Default");
     const rows = [
       { id: "font", label: t("sub_font", {}, "Font"), value: fontLabel(appearance.fontId) },
       { id: "size", label: t("sub_size", {}, "Size"), value: `${clampSubtitleSize(style.fontSize ?? 120)}%` },
@@ -263,14 +312,50 @@ export function registerPlaybackActionsPart02(model) {
       onSelect: (option) => {
         const current = PlayerSettingsStore.get().subtitleStyle || {};
         switch (option.id) {
-          case "font":
-            return choose(
-              "font",
-              t("sub_font", {}, "Font"),
-              ["default", "serif", "mono"].map((id) => ({ id, label: fontLabel(id) })),
-              normalizeSubtitleAppearance(current).fontId,
-              (fontId) => updateSubtitleStyle({ fontId })
-            );
+          case "font": {
+            // Android SubtitleFontPicker: built-in and imported fonts, a remove action per import, then Import.
+            const store = SubtitleFontStore.get();
+            const imported = store.list();
+            this.openOptionDialog({
+              title: t("sub_font"),
+              message: t("sub_font_import_desc"),
+              options: [
+                ...subtitleFontIds().map((id) => ({ id, label: fontLabel(id) })),
+                ...imported.map((font) => ({ id: `remove:${font.id}`, label: t("sub_font_remove", [font.name]) })),
+                { id: "import", label: t("sub_font_import") }
+              ],
+              selectedId: normalizeSubtitleAppearance(current).fontId,
+              returnFocusKey: "playback:subtitleAppearance",
+              optionRenderer: "single-choice",
+              onSelect: (option) => {
+                const id = String(option.id);
+                if (id === "import") {
+                  setTimeout(
+                    () =>
+                      void openSubtitleFontPhoneImport(this, {
+                        returnFocusKey: "playback:subtitleAppearance",
+                        onImported: (font) => updateSubtitleStyle({ fontId: font.id })
+                      }),
+                    0
+                  );
+                  return true;
+                }
+                if (id.startsWith("remove:")) {
+                  const fontId = id.slice("remove:".length);
+                  void store.removeFont(fontId).then(() => {
+                    if (normalizeSubtitleAppearance(PlayerSettingsStore.get().subtitleStyle).fontId === fontId) {
+                      updateSubtitleStyle({ fontId: "default" });
+                    }
+                    reopen("font");
+                  });
+                  return true;
+                }
+                updateSubtitleStyle({ fontId: id });
+                return reopen("font");
+              }
+            });
+            return false;
+          }
           case "size":
             return choose(
               "size",
@@ -581,7 +666,7 @@ export function registerPlaybackActionsPart02(model) {
   });
   this.actionMap.set("playback:clearTorrentCache", () => this.clearP2pCache());
 
-  if (model.experience?.mode === "ESSENTIAL") {
+  if (isEssential) {
     const torrentSettings = model.torrent || TorrentSettingsStore.get();
     const tizenP2pUnsupported = TizenCapabilities.isP2pUnsupported();
     const p2pUnavailableSubtitle = tizenP2pUnsupported
@@ -593,10 +678,8 @@ export function registerPlaybackActionsPart02(model) {
         streamAutoPlayMode: current === "MANUAL" ? "FIRST_STREAM" : "MANUAL"
       });
     });
-    const preferredSubtitle = model.player.subtitleStyle?.preferredLanguage || model.player.subtitleLanguage || "off";
     return `
             ${this.renderSectionHeader({
-              ...SECTION_META.find((item) => item.id === "playback"),
               labelKey: "essential_playback_header_title",
               subtitleKey: "essential_playback_header_subtitle"
             })}
@@ -609,7 +692,9 @@ export function registerPlaybackActionsPart02(model) {
                 value:
                   String(model.player.streamAutoPlayMode || "MANUAL") === "FIRST_STREAM"
                     ? t("stream_auto_play_first_stream", {}, "First stream")
-                    : t("stream_auto_play_manual_short", {}, "Manual")
+                    : String(model.player.streamAutoPlayMode) === "REGEX_MATCH"
+                      ? t("stream_auto_play_smart_match", {}, "Smart match")
+                      : t("stream_auto_play_manual_short", {}, "Manual")
               })}
               ${this.renderToggleRow({
                 focusKey: "playback:autoplay",
@@ -639,7 +724,7 @@ export function registerPlaybackActionsPart02(model) {
                 focusKey: "playback:subtitleLanguage",
                 title: t("essential_subtitle_language", {}, "Subtitle language"),
                 subtitle: t("essential_subtitle_language_subtitle", {}, "Choose your preferred subtitle language."),
-                value: preferredSubtitle
+                value: labelForSubtitlePlaybackLanguage(model.player.subtitleLanguage)
               })}
               ${this.renderToggleRow({
                 focusKey: "playback:useForcedSubtitles",
@@ -651,7 +736,7 @@ export function registerPlaybackActionsPart02(model) {
                 focusKey: "playback:audioLanguage",
                 title: t("essential_audio_language", {}, "Audio language"),
                 subtitle: t("essential_audio_language_subtitle", {}, "Choose your preferred audio language."),
-                value: String(model.player.preferredAudioLanguage || "")
+                value: labelForPlaybackLanguage(model.player.preferredAudioLanguage)
               })}
             </div></div>`;
   }

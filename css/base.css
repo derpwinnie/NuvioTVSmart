@@ -1,6 +1,34 @@
-/* Web fonts (DM Sans, Inter, Open Sans, Material Icons) are loaded from
-   js/app.js as non-blocking stylesheets so first paint on TV does not wait
-   for fonts.googleapis.com. */
+/* Text web fonts (DM Sans, Inter, Open Sans) are loaded from js/app.js as
+   non-blocking stylesheets so first paint on TV does not wait for
+   fonts.googleapis.com. Material Icons is bundled so icons never depend on
+   the network. */
+
+@font-face {
+  font-family: "Material Icons";
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  /* WOFF, not WOFF2: Chromium 38 (webOS 3.x) cannot decode current WOFF2 files. */
+  src: url("../assets/fonts/MaterialIcons-Regular.woff") format("woff");
+}
+
+/* Same base rules Google's Material Icons stylesheet used to provide. */
+.material-icons {
+  font-family: "Material Icons";
+  font-weight: normal;
+  font-style: normal;
+  font-size: 24px;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  display: inline-block;
+  white-space: nowrap;
+  word-wrap: normal;
+  direction: ltr;
+  -webkit-font-feature-settings: "liga";
+  font-feature-settings: "liga";
+  -webkit-font-smoothing: antialiased;
+}
 
 :root {
   --bg-color: #0d0d0d;
@@ -27,7 +55,8 @@
   --focus-color-rgb-legacy: 255, 255, 255;
   --focus-bg: #303030;
   --border-color: #333333;
-  --app-font-family: "Inter", "Segoe UI", Arial, var(--app-glyph-font-families, sans-serif);
+  --app-font-family: "Inter", "Segoe UI", Arial, sans-serif;
+  --app-font-variation: "wght" 400, "opsz" 14;
   --tv-safe-gutter: 32px;
   --tv-safe-gutter: clamp(28px, 3vw, 56px);
   --tv-safe-gutter-wide: 40px;
@@ -66,6 +95,7 @@ body {
   font-size: var(--tv-body-text);
   color: var(--text-color);
   font-family: var(--app-font-family);
+  font-variation-settings: var(--app-font-variation);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -76,6 +106,217 @@ body {
   box-sizing: border-box;
   min-width: 0;
   min-height: 0;
+}
+
+/* Android TV startup fallback before profile data is available. */
+#nuvio-startup-splash {
+  position: fixed;
+  z-index: 9999;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg, rgba(30, 136, 229, 0.26), rgba(30, 136, 229, 0.08) 45%, transparent 72%),
+    linear-gradient(180deg, #1e3e5a, #14232f 42%, #121212);
+  transition: opacity 400ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+#nuvio-startup-splash img,
+#nuvio-startup-splash .home-loading-spinner {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  height: 96px;
+  transform: translate(-50%, -50%);
+  margin-top: -80px;
+}
+
+#nuvio-startup-splash .home-loading-spinner {
+  margin-top: 80px;
+}
+
+#nuvio-startup-splash.is-launch-intro {
+  background: #0d0d0d;
+}
+
+#nuvio-startup-splash .nuvio-launch-icon,
+#nuvio-startup-splash .nuvio-launch-animation {
+  display: none;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+}
+
+/* Both images use the first frame's 512 x 352 canvas. Match webOS's
+   full-screen splash.png at both 1920 x 1080 and 1280 x 720. */
+#nuvio-startup-splash.is-launch-intro .nuvio-launch-icon,
+#nuvio-startup-splash.is-launch-intro-playing .nuvio-launch-animation,
+#nuvio-startup-splash.is-launch-intro-done .nuvio-launch-animation {
+  display: block;
+  width: 26.666667vw;
+  height: auto;
+  margin: 0;
+  transform: translate3d(-50%, -50%, 0);
+}
+
+/* Engines before Chromium 66: the intro as a 6 x 6 sheet of 512 x 352 frames,
+   30 fps, moved by the compositor while the main thread is busy. Percentages
+   would keep this transform on the main thread there. The first keyframe includes
+   the 350 ms hold: a delayed animation reaches the compositor only once it starts. */
+#nuvio-startup-splash.is-launch-intro div.nuvio-launch-animation {
+  height: 18.333333vw;
+  overflow: hidden;
+}
+
+#nuvio-startup-splash .nuvio-launch-sprite {
+  left: 0;
+  right: auto;
+  top: 0;
+  width: 160vw;
+  height: 110vw;
+  margin: 0;
+  transform: none;
+  animation: nuvio-launch-sprite 1550ms step-end forwards;
+}
+
+@keyframes nuvio-launch-sprite {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  24.7312% {
+    transform: translate3d(-26.666667vw, 0, 0);
+  }
+  26.8817% {
+    transform: translate3d(-53.333333vw, 0, 0);
+  }
+  29.0323% {
+    transform: translate3d(-80vw, 0, 0);
+  }
+  31.1828% {
+    transform: translate3d(-106.666667vw, 0, 0);
+  }
+  33.3333% {
+    transform: translate3d(-133.333333vw, 0, 0);
+  }
+  35.4839% {
+    transform: translate3d(0, -18.333333vw, 0);
+  }
+  37.6344% {
+    transform: translate3d(-26.666667vw, -18.333333vw, 0);
+  }
+  39.7849% {
+    transform: translate3d(-53.333333vw, -18.333333vw, 0);
+  }
+  41.9355% {
+    transform: translate3d(-80vw, -18.333333vw, 0);
+  }
+  44.086% {
+    transform: translate3d(-106.666667vw, -18.333333vw, 0);
+  }
+  46.2366% {
+    transform: translate3d(-133.333333vw, -18.333333vw, 0);
+  }
+  48.3871% {
+    transform: translate3d(0, -36.666667vw, 0);
+  }
+  50.5376% {
+    transform: translate3d(-26.666667vw, -36.666667vw, 0);
+  }
+  52.6882% {
+    transform: translate3d(-53.333333vw, -36.666667vw, 0);
+  }
+  54.8387% {
+    transform: translate3d(-80vw, -36.666667vw, 0);
+  }
+  56.9892% {
+    transform: translate3d(-106.666667vw, -36.666667vw, 0);
+  }
+  59.1398% {
+    transform: translate3d(-133.333333vw, -36.666667vw, 0);
+  }
+  61.2903% {
+    transform: translate3d(0, -55vw, 0);
+  }
+  63.4409% {
+    transform: translate3d(-26.666667vw, -55vw, 0);
+  }
+  65.5914% {
+    transform: translate3d(-53.333333vw, -55vw, 0);
+  }
+  67.7419% {
+    transform: translate3d(-80vw, -55vw, 0);
+  }
+  69.8925% {
+    transform: translate3d(-106.666667vw, -55vw, 0);
+  }
+  72.043% {
+    transform: translate3d(-133.333333vw, -55vw, 0);
+  }
+  74.1935% {
+    transform: translate3d(0, -73.333333vw, 0);
+  }
+  76.3441% {
+    transform: translate3d(-26.666667vw, -73.333333vw, 0);
+  }
+  78.4946% {
+    transform: translate3d(-53.333333vw, -73.333333vw, 0);
+  }
+  80.6452% {
+    transform: translate3d(-80vw, -73.333333vw, 0);
+  }
+  82.7957% {
+    transform: translate3d(-106.666667vw, -73.333333vw, 0);
+  }
+  84.9462% {
+    transform: translate3d(-133.333333vw, -73.333333vw, 0);
+  }
+  87.0968% {
+    transform: translate3d(0, -91.666667vw, 0);
+  }
+  89.2473% {
+    transform: translate3d(-26.666667vw, -91.666667vw, 0);
+  }
+  91.3978% {
+    transform: translate3d(-53.333333vw, -91.666667vw, 0);
+  }
+  93.5484% {
+    transform: translate3d(-80vw, -91.666667vw, 0);
+  }
+  95.6989% {
+    transform: translate3d(-106.666667vw, -91.666667vw, 0);
+  }
+  97.8495% {
+    transform: translate3d(-133.333333vw, -91.666667vw, 0);
+  }
+  to {
+    transform: translate3d(-133.333333vw, -91.666667vw, 0);
+  }
+}
+
+#nuvio-startup-splash.is-launch-intro img[data-theme-brand-wordmark],
+#nuvio-startup-splash.is-launch-intro-playing .nuvio-launch-icon,
+#nuvio-startup-splash.is-launch-intro-done .nuvio-launch-icon {
+  display: none;
+}
+
+#nuvio-startup-splash.is-launch-intro .home-loading-spinner {
+  margin-top: 192px;
+  opacity: 0;
+}
+
+#nuvio-startup-splash.is-launch-intro-static .home-loading-spinner {
+  /* The static path keeps the taller 576px launch icon instead of the final
+     wordmark, whose artwork ends about 80px higher. Shift the loader by the
+     same amount so it keeps Android's gap below the logo instead of touching it. */
+  margin-top: 272px;
+  opacity: 1;
+}
+
+#nuvio-startup-splash.is-launch-intro-done .home-loading-spinner {
+  opacity: 1;
+  transition: opacity 300ms linear 400ms;
 }
 
 #app {
@@ -90,90 +331,11 @@ body {
   height: 100vh;
 }
 
-/* Samsung keeps its existing fixed-height TV canvas behavior. */
+/* Samsung TV apps render on a fixed 1920x1080 CSS canvas. Older Tizen
+   engines can under-report 100vh and leave an uncovered strip at the bottom. */
 .tizen-tv #app,
 .tizen-tv .screen {
   height: 1080px;
-}
-
-/* VIDAA WebApps use an explicit 1920x1080
-   CSS canvas so nested 100vw/100vh calculations cannot grow to panel pixels. */
-html.vidaa-tv {
-  width: 1920px;
-  height: 1080px;
-  overflow: hidden;
-  /* Shared TV tokens evaluated on the 1920x1080 logical canvas. */
-  --tv-safe-gutter: 56px;
-  --tv-safe-gutter-wide: 69.12px;
-  --tv-card-radius: 21.12px;
-  --tv-card-gap: 18px;
-  --tv-button-height: 68px;
-  --tv-button-padding-x: 34px;
-  --tv-control-size: 74px;
-  --tv-control-icon-size: 36px;
-  --tv-caption-text: 18px;
-  --tv-secondary-text: 20.736px;
-  --tv-body-text: 22.656px;
-  --tv-subtitle-text: 32px;
-  --tv-title-text: 55.68px;
-}
-
-/* Keep the existing VIDAA playback overlay sizing. */
-html.vidaa-tv #player {
-  font-size: 18px;
-  --tv-safe-gutter: 36px;
-  --tv-safe-gutter-wide: 52px;
-  --tv-card-radius: 16px;
-  --tv-card-gap: 14px;
-  --tv-button-height: 56px;
-  --tv-button-padding-x: 24px;
-  --tv-control-size: 58px;
-  --tv-control-icon-size: 28px;
-  --tv-caption-text: 14px;
-  --tv-secondary-text: 17px;
-  --tv-body-text: 18px;
-  --tv-subtitle-text: 24px;
-  --tv-title-text: 46px;
-}
-
-html.vidaa-tv body {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 1920px;
-  height: 1080px;
-  overflow: hidden;
-}
-
-html.vidaa-tv #app {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 1920px;
-  height: 1080px;
-  overflow: hidden;
-}
-
-html.vidaa-tv .screen {
-  width: 1920px;
-  height: 1080px;
-}
-
-/* Non-player routes must never move the app canvas. Their own internal
-   scrollers remain available for D-pad navigation. */
-html.vidaa-tv #app > .screen:not(#player) {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 1920px;
-  height: 1080px;
-  overflow: hidden;
-}
-
-/* Navigation in the installed VIDAA app uses the remote's D-pad. */
-.vidaa-tv,
-.vidaa-tv * {
-  cursor: none !important;
 }
 
 .row {

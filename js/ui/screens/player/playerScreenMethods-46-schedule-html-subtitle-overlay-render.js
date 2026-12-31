@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 // The HTML subtitle overlay used to poll every 120 ms for the whole playback.
@@ -170,16 +169,25 @@ export function createPlayerScreenMethods46() {
       }
       const subtitleId = subtitle?.id || subtitle?.url || `subtitle-${subtitleIndex}`;
       const sourceUrl = String(subtitle?.url || "");
+      const season = this.params?.season == null ? null : Number(this.params.season);
+      const episode = this.params?.episode == null ? null : Number(this.params.episode);
 
       // ASS branch: fetch the raw body and render through ass.js when
       // detected. Native AVPlay subtitle handling cannot consume ASS text,
       // so the HTML overlay (or ass.js overlay) is the only presentation.
-      if (Environment.isWebOS() || (Environment.isTizen() && PlayerController.isUsingAvPlay?.())) {
+      if (
+        Environment.isWebOS() ||
+        PlayerController.video?.loadNativeSource ||
+        Environment.isVidaa?.() ||
+        (Environment.isTizen() && PlayerController.isUsingAvPlay?.())
+      ) {
         let raw = null;
         try {
           raw = await this.fetchSubtitleRawBody(sourceUrl, {
             languageHint: subtitle?.lang || subtitle?.language || subtitle?.languageCode,
-            subtitleHeaders: subtitle?.headers
+            subtitleHeaders: subtitle?.headers,
+            season,
+            episode
           });
         } catch (assFetchError) {
           if (!isCurrentSelection()) {
@@ -282,7 +290,9 @@ export function createPlayerScreenMethods46() {
         ? await this.resolveTizenAvPlaySubtitleUrl(subtitle?.url)
         : await this.resolveSubtitlePlaybackUrl(subtitle?.url, {
             languageHint: subtitle?.lang || subtitle?.language || subtitle?.languageCode,
-            subtitleHeaders: subtitle?.headers
+            subtitleHeaders: subtitle?.headers,
+            season,
+            episode
           });
       if (!subtitleUrl) {
         return false;

@@ -1,12 +1,38 @@
 import { LocalStore } from "../../core/storage/localStore.js";
 import { ProfileManager } from "../../core/profile/profileManager.js";
-import { SimklAnimeIdPreference, TraktSettingsStore } from "../local/traktSettingsStore.js";
+import {
+  SimklAnimeIdPreference,
+  SimklRewatchMode,
+  TraktSettingsStore
+} from "../local/traktSettingsStore.js";
 import { SimklAuthService } from "./simklAuthService.js";
 import { simklRequest } from "./simklAuthService.js";
 import { shouldMarkCompletedSeriesWatched } from "./simklCompletedSeries.js";
+import {
+  accountCaughtUpWithOptimisticRun,
+  activeRewatchSessionId,
+  activeRewatchSessionIdForEpisode,
+  deriveSimklRewatchRuns,
+  isRewatchRunCardItem,
+  isRunningRewatchSession,
+  isSimklRewatchPlanEligible,
+  simklRewatchOutcome,
+  markContinuesRunningRewatch,
+  mergeOptimisticRewatchRuns,
+  mergeRewatchSessions,
+  rewatchedCatalogueEpisodesOf,
+  rewatchRunMatches,
+  rewatchSessionHolds,
+  runningRewatchSessionsOf,
+  shouldLoadSimklPlanForRewatches,
+  shouldRecordSimklRewatchOnMark,
+  simklHistoryWrites,
+  SIMKL_REWATCH_SESSION_READ_DELAYS_MS
+} from "./simklRewatchMode.js";
+import { invalidateLibraryBadgeIndex } from "../../core/tracking/libraryBadgeIndex.js";
 
 const STORE_KEY = "simklSyncState";
-const SNAPSHOT_SCHEMA_VERSION = 3;
+const SNAPSHOT_SCHEMA_VERSION = 4;
 const AUTOMATIC_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 // Keep the initial import identical to Android's current sync contract. The
 // schema bump forces existing Smart TV snapshots to fetch the richer episode
@@ -16,18 +42,32 @@ const BOOTSTRAP_QUERY =
 const EXTENDED_QUERY =
   "extended=full_anime_seasons&episode_watched_at=yes&episode_tvdb_id=yes&include_all_episodes=yes&language=en";
 const STATUS_DEFINITIONS = [
-  { status: "watching", key: "simkl:status:watching", title: "Watching", types: ["series"] },
+  {
+    status: "watching",
+    key: "simkl:status:watching",
+    title: "Watching",
+    titleKey: "library_status_watching",
+    types: ["series"]
+  },
   {
     status: "plantowatch",
     key: "simkl:status:plantowatch",
     title: "Plan to Watch",
+    titleKey: "library_status_plan_to_watch",
     types: ["movie", "series"]
   },
-  { status: "hold", key: "simkl:status:hold", title: "On Hold", types: ["series"] },
+  {
+    status: "hold",
+    key: "simkl:status:hold",
+    title: "On Hold",
+    titleKey: "library_status_on_hold",
+    types: ["series"]
+  },
   {
     status: "completed",
     key: "simkl:status:completed",
     title: "Completed",
+    titleKey: "library_status_completed",
     types: ["movie", "series"],
     membershipDestination: false
   },
@@ -35,12 +75,82 @@ const STATUS_DEFINITIONS = [
     status: "dropped",
     key: "simkl:status:dropped",
     title: "Dropped",
+    titleKey: "library_status_dropped",
     types: ["movie", "series"]
   }
 ];
 
 let refreshInFlight = null;
 const refreshStatusByProfile = new Map();
+const refreshFailedByProfile = new Map();
+const optimisticRewatchRunsByProfile = new Map();
+const optimisticRewatchTimersByProfile = new Map();
+const rewatchChangeListeners = new Set();
+const OPTIMISTIC_REWATCH_TTL_MS = 30_000;
+const REWATCH_ADOPTION_DELAYS = SIMKL_REWATCH_SESSION_READ_DELAYS_MS;
+
+function optimisticRewatchMap(profileId = activeProfileId()) {
+  const key = String(profileId || "1");
+  let map = optimisticRewatchRunsByProfile.get(key);
+  if (!map) {
+    map = new Map();
+    optimisticRewatchRunsByProfile.set(key, map);
+  }
+  return map;
+}
+
+function optimisticRewatchList(profileId = activeProfileId()) {
+  return Array.from(optimisticRewatchMap(profileId).values());
+}
+
+function notifyRewatchChange(profileId, detail = {}) {
+  const pid = String(profileId || "1");
+  rewatchChangeListeners.forEach((listener) => {
+    try {
+      listener({ profileId: pid, ...detail });
+    } catch (_) {}
+  });
+}
+
+function clearOptimisticRewatchTimer(profileId, contentId = null) {
+  const key = String(profileId || "1");
+  const timers = optimisticRewatchTimersByProfile.get(key);
+  if (!timers) return;
+  if (contentId == null) {
+    timers.forEach((timer) => clearTimeout(timer));
+    optimisticRewatchTimersByProfile.delete(key);
+    return;
+  }
+  const runKey = String(contentId || "").toLowerCase();
+  const timer = timers.get(runKey);
+  if (timer) clearTimeout(timer);
+  timers.delete(runKey);
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function rewatchCloseIds(media = {}, run = {}) {
+  const source = media?.ids && typeof media.ids === "object" ? media.ids : {};
+  const ids = {};
+  Object.entries(source).forEach(([key, value]) => {
+    if (value == null || value === "") return;
+    const cleanKey = key === "simkl_id" ? "simkl" : key === "tmdb_id" ? "tmdb" : key;
+    ids[cleanKey] = /^\d+$/.test(String(value)) && cleanKey !== "imdb" ? Number(value) : value;
+  });
+  if (!Object.keys(ids).length) {
+    const id = String(run?.contentId || "");
+    const match = id.match(/^(simkl|tmdb|tvdb|mal|kitsu|anidb|anilist):(\d+)$/i);
+    if (match) {
+      const key = match[1].toLowerCase();
+      ids[key] = key === "imdb" ? match[2] : Number(match[2]);
+    } else if (/^tt\d+$/i.test(id)) {
+      ids.imdb = id;
+    }
+  }
+  return ids;
+}
 
 function activeProfileId() {
   return String(ProfileManager.getActiveProfileId() || "1");
@@ -48,6 +158,10 @@ function activeProfileId() {
 
 function setRefreshStatus(profileId, status) {
   refreshStatusByProfile.set(String(profileId || "1"), status);
+}
+
+function setRefreshFailed(profileId, failed) {
+  refreshFailedByProfile.set(String(profileId || "1"), Boolean(failed));
 }
 
 function snapshotHasLoadedProgress(snapshot) {
@@ -62,16 +176,64 @@ function emptySnapshot() {
     activities: null,
     entries: [],
     playback: [],
+    rewatchRuns: [],
+    rewatchSessions: [],
+    rewatchSessionsComplete: false,
     lastSyncedAt: 0,
     lastCheckedAt: 0
   };
 }
 
+// Snapshot reads happen on every scrobble and library render. Memoize the
+// parsed envelope on the exact stored string so unchanged reads skip the parse;
+// any write changes the string and invalidates it.
+let envelopeCacheRaw = null;
+let envelopeCacheValue = null;
+// Projecting the full Simkl snapshot walks every watched episode and every
+// playback session. Resume lookups call this on every detail open, so reuse
+// the projection while the stored envelope is unchanged and rebuild it as soon
+// as the snapshot raw string changes. Entries are keyed by profile id.
+const progressProjectionCache = new Map();
+
+function readEnvelopeRaw() {
+  try {
+    return localStorage.getItem(STORE_KEY);
+  } catch (_) {
+    return undefined;
+  }
+}
+
 function readEnvelope() {
-  const stored = LocalStore.get(STORE_KEY, null);
-  return stored && typeof stored === "object" && stored.profiles
-    ? stored
-    : { version: 1, profiles: {} };
+  const raw = readEnvelopeRaw();
+  if (raw !== undefined && raw === envelopeCacheRaw && envelopeCacheValue) {
+    return envelopeCacheValue;
+  }
+
+  let stored = null;
+  if (raw === undefined) {
+    stored = LocalStore.get(STORE_KEY, null);
+  } else if (raw !== null) {
+    try {
+      stored = JSON.parse(raw);
+    } catch (_) {
+      stored = null;
+    }
+  }
+
+  const envelope =
+    stored && typeof stored === "object" && stored.profiles ? stored : { version: 1, profiles: {} };
+  if (raw !== undefined) {
+    envelopeCacheRaw = raw;
+    envelopeCacheValue = envelope;
+  }
+  return envelope;
+}
+
+function writeEnvelope(envelope) {
+  LocalStore.set(STORE_KEY, envelope);
+  envelopeCacheRaw = null;
+  envelopeCacheValue = null;
+  progressProjectionCache.clear();
 }
 
 function getSnapshot(profileId = activeProfileId()) {
@@ -89,14 +251,16 @@ function getSnapshot(profileId = activeProfileId()) {
 function saveSnapshot(snapshot, profileId = activeProfileId()) {
   const envelope = readEnvelope();
   envelope.profiles[String(profileId)] = snapshot;
-  LocalStore.set(STORE_KEY, envelope);
+  writeEnvelope(envelope);
+  invalidateLibraryBadgeIndex(profileId);
   return snapshot;
 }
 
 function clearSnapshot(profileId = activeProfileId()) {
   const envelope = readEnvelope();
   delete envelope.profiles[String(profileId)];
-  LocalStore.set(STORE_KEY, envelope);
+  writeEnvelope(envelope);
+  invalidateLibraryBadgeIndex(profileId);
 }
 
 function mediaForEntry(entry = {}) {
@@ -200,14 +364,70 @@ async function fetchAllItems(path, profileId) {
   return payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
 }
 
+const REWATCH_QUERY =
+  "extended=full_anime_seasons&episode_tvdb_id=yes&allow_rewatch=yes&episode_watched_at=yes&language=en";
+
+async function fetchRewatchSessions(profileId, dateFrom = null) {
+  const entries = [];
+  for (const type of ["shows", "anime"]) {
+    const query = `${REWATCH_QUERY}${dateFrom ? `&date_from=${encodeURIComponent(dateFrom)}` : ""}`;
+    const payload = await fetchAllItems(`/sync/all-items/${type}?${query}`, profileId);
+    entries.push(...flattenAllItems(payload).filter((entry) => entry.mediaType === type));
+  }
+  return entries;
+}
+
+function hasRewatchActivityChanged(before, after) {
+  if (!before) return true;
+  return (
+    JSON.stringify(before?.tv_shows || {}) !== JSON.stringify(after?.tv_shows || {}) ||
+    JSON.stringify(before?.anime || {}) !== JSON.stringify(after?.anime || {})
+  );
+}
+
+async function readRewatch(current, profileId) {
+  const settings = TraktSettingsStore.get();
+  const mode = settings.simklRewatchMode || SimklRewatchMode.OFF;
+  const accountType = SimklAuthService.getCurrentAuthState().accountType;
+  if (mode === SimklRewatchMode.OFF || !isSimklRewatchPlanEligible(accountType)) {
+    const knownFinal = mode === SimklRewatchMode.OFF || accountType != null;
+    return knownFinal
+      ? { runs: [], sessions: [], sessionsComplete: false }
+      : {
+          runs: current?.rewatchRuns || [],
+          sessions: current?.rewatchSessions || [],
+          sessionsComplete: Boolean(current?.rewatchSessionsComplete)
+        };
+  }
+  const dateFrom = current?.rewatchSessionsComplete ? current.watermark || null : null;
+  try {
+    const read = await fetchRewatchSessions(profileId, dateFrom);
+    const sessions = dateFrom
+      ? mergeRewatchSessions(read, current?.rewatchSessions || [])
+      : mergeRewatchSessions(read, []);
+    return {
+      runs: deriveSimklRewatchRuns(sessions, true),
+      sessions,
+      sessionsComplete: true
+    };
+  } catch (_) {
+    return {
+      runs: current?.rewatchRuns || [],
+      sessions: current?.rewatchSessions || [],
+      sessionsComplete: Boolean(current?.rewatchSessionsComplete)
+    };
+  }
+}
+
 async function initialSync(profileId) {
+  const { payload: activities } = await simklRequest("/sync/activities", { profileId });
   const entries = [];
   for (const type of ["shows", "movies", "anime"]) {
     const payload = await fetchAllItems(`/sync/all-items/${type}?${BOOTSTRAP_QUERY}`, profileId);
     entries.push(...flattenAllItems(payload).filter((entry) => entry.mediaType === type));
   }
   const { payload: playback } = await simklRequest("/sync/playback", { profileId });
-  const { payload: activities } = await simklRequest("/sync/activities", { profileId });
+  const rewatch = await readRewatch(null, profileId);
   const now = Date.now();
   return {
     schemaVersion: SNAPSHOT_SCHEMA_VERSION,
@@ -220,6 +440,9 @@ async function initialSync(profileId) {
       ).values()
     ),
     playback: Array.isArray(playback) ? playback : [],
+    rewatchRuns: rewatch.runs,
+    rewatchSessions: rewatch.sessions,
+    rewatchSessionsComplete: rewatch.sessionsComplete,
     lastSyncedAt: now,
     lastCheckedAt: now
   };
@@ -230,7 +453,14 @@ async function incrementalSync(current, profileId) {
   if (activities?.settings?.all && activities.settings.all !== current.activities?.settings?.all) {
     await SimklAuthService.fetchUserSettings(profileId).catch(() => null);
   }
-  if (activities?.all && activities.all === current.watermark) {
+  const settings = TraktSettingsStore.get();
+  const mode = settings.simklRewatchMode || SimklRewatchMode.OFF;
+  const accountType = SimklAuthService.getCurrentAuthState().accountType;
+  const needsRewatchRead =
+    !current.rewatchSessionsComplete &&
+    mode !== SimklRewatchMode.OFF &&
+    isSimklRewatchPlanEligible(accountType);
+  if (activities?.all && activities.all === current.watermark && !needsRewatchRead) {
     return { ...current, activities, lastCheckedAt: Date.now() };
   }
   if (!current.watermark) return initialSync(profileId);
@@ -262,13 +492,27 @@ async function incrementalSync(current, profileId) {
     const result = await simklRequest("/sync/playback", { profileId });
     playback = Array.isArray(result.payload) ? result.payload : [];
   }
+  const rewatch =
+    needsRewatchRead ||
+    !current.rewatchSessionsComplete ||
+    hasRewatchActivityChanged(current.activities, activities)
+      ? await readRewatch(current, profileId)
+      : {
+          runs: current.rewatchRuns || [],
+          sessions: current.rewatchSessions || [],
+          sessionsComplete: Boolean(current.rewatchSessionsComplete)
+        };
   const now = Date.now();
   return {
     ...current,
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
     watermark: activities?.all || current.watermark,
     activities: activities || current.activities,
     entries,
     playback,
+    rewatchRuns: rewatch.runs,
+    rewatchSessions: rewatch.sessions,
+    rewatchSessionsComplete: rewatch.sessionsComplete,
     lastSyncedAt: now,
     lastCheckedAt: now
   };
@@ -353,6 +597,12 @@ function toLibraryEntry(entry, snapshot) {
     imdbId: idValue(media.ids, "imdb"),
     tmdbId: Number(idValue(media.ids, "tmdb")) || null,
     simklId: Number(simklId(media.ids)) || null,
+    tvdbId: Number(idValue(media.ids, "tvdb")) || null,
+    malId: Number(idValue(media.ids, "mal")) || null,
+    kitsuId: Number(idValue(media.ids, "kitsu")) || null,
+    anilistId: Number(idValue(media.ids, "anilist")) || null,
+    anidbId: Number(idValue(media.ids, "anidb")) || null,
+    externalIds: media.ids || null,
     year: media.year == null ? null : Number(media.year),
     trackingProviderId: "simkl"
   };
@@ -369,6 +619,45 @@ export function aliasesForMedia(media = {}, mediaType = "shows") {
     aliases.add((key === "imdb" ? value : `${key}:${value}`).toLowerCase());
   }
   return aliases;
+}
+
+// Android SimklSnapshotProjection.showIdSiblings: every alias of an entry
+// points at the other aliases of the same franchise, which lets the calendar
+// collapse seasons that Simkl serves as separate entries.
+export function buildSimklSiblings(snapshot = {}) {
+  const groups = new Map();
+  (Array.isArray(snapshot.entries) ? snapshot.entries : []).forEach((entry) => {
+    const media = mediaForEntry(entry);
+    if (!media) return;
+    const aliases = Array.from(aliasesForMedia(media, entry.mediaType));
+    if (aliases.length <= 1) return;
+    const group = new Set();
+    for (const alias of aliases) {
+      const existing = groups.get(alias);
+      if (!existing) continue;
+      existing.forEach((value) => group.add(value));
+    }
+    aliases.forEach((alias) => group.add(alias));
+    aliases.forEach((alias) => groups.set(alias, group));
+  });
+  const siblings = {};
+  groups.forEach((group, alias) => {
+    if (group.size <= 1) return;
+    siblings[alias] = Array.from(group).filter((value) => value !== alias);
+  });
+  return siblings;
+}
+
+export function isSimklDroppedForContent(snapshot = {}, contentId = "") {
+  const candidate = String(contentId || "")
+    .trim()
+    .toLowerCase();
+  if (!candidate) return false;
+  return (Array.isArray(snapshot.entries) ? snapshot.entries : []).some((entry) => {
+    if (!["hold", "dropped"].includes(entry.status)) return false;
+    const media = mediaForEntry(entry);
+    return Boolean(media && aliasesForMedia(media, entry.mediaType).has(candidate));
+  });
 }
 
 /**
@@ -478,7 +767,7 @@ function isMovieItem(item = {}, fallbackEntry = null) {
   );
 }
 
-function historyMutationBody(item, fallbackEntry, includeWatchedAt) {
+function historyMutationBody(item, fallbackEntry, includeWatchedAt, rewatch = {}) {
   const animeVideo = String(item.videoId || "").match(/^(mal|anidb|anilist|kitsu):(\d+):(\d+)/i);
   const media = animeVideo
     ? {
@@ -487,9 +776,22 @@ function historyMutationBody(item, fallbackEntry, includeWatchedAt) {
         ids: { [animeVideo[1].toLowerCase()]: Number(animeVideo[2]) }
       }
     : mutationMedia(item, fallbackEntry);
+  const rewatchFields = {
+    ...(rewatch.isRewatch ? { is_rewatch: true } : {}),
+    ...(rewatch.rewatchId != null ? { rewatch_id: Number(rewatch.rewatchId) } : {})
+  };
   const watchedAt = includeWatchedAt ? new Date(item.watchedAt || Date.now()).toISOString() : null;
   if (isMovieItem(item, fallbackEntry)) {
-    return { movies: [{ ...media, ...(watchedAt ? { watched_at: watchedAt } : {}) }], shows: [] };
+    return {
+      movies: [
+        {
+          ...media,
+          ...(watchedAt ? { watched_at: watchedAt } : {}),
+          ...(includeWatchedAt ? rewatchFields : {})
+        }
+      ],
+      shows: []
+    };
   }
   const season = animeVideo ? null : item.season == null ? null : Number(item.season);
   const episode = animeVideo
@@ -522,8 +824,8 @@ function historyMutationBody(item, fallbackEntry, includeWatchedAt) {
     movies: [],
     shows: [
       season == null
-        ? { ...media, episodes: [episodeValue] }
-        : { ...media, seasons: [{ number: season, episodes: [episodeValue] }] }
+        ? { ...media, episodes: [episodeValue], ...rewatchFields }
+        : { ...media, seasons: [{ number: season, episodes: [episodeValue] }], ...rewatchFields }
     ]
   };
 }
@@ -619,7 +921,8 @@ function progressFromPlayback(session, snapshot) {
     tmdbId: Number(idValue(media.ids, "tmdb")) || null,
     source: "simkl_playback",
     updatedAt: parseDate(session.paused_at || session.watched_at, snapshot.lastSyncedAt),
-    positionMs: durationMs ? Math.round((durationMs * progress) / 100) : 0,
+    // Simkl keeps only a percentage: the player seeks to it on the stream's own duration.
+    positionMs: 0,
     durationMs,
     progressPercent: progress,
     profileId: activeProfileId(),
@@ -630,6 +933,7 @@ function progressFromPlayback(session, snapshot) {
     episodeTitle: episode.title || null,
     poster: posterUrl(media),
     simklPlaybackId: session.id == null ? null : Number(session.id),
+    isProviderPlaybackPosition: true,
     trackingProviderId: "simkl"
   };
 }
@@ -721,7 +1025,23 @@ function watchedProjection(snapshot) {
   return { items, historyItems, watchedShowSeedItems };
 }
 
+function watchedProgressKey(contentId, season, episode) {
+  return `${String(contentId || "").toLowerCase()}\u0000${season ?? ""}\u0000${episode ?? ""}`;
+}
+
 function reconciledPlaybackProgress(snapshot, watchedItems) {
+  // Index the latest watched timestamp per content/season/episode once so a
+  // large history does not scan every watched item for each playback session.
+  const latestWatchedAtByKey = new Map();
+  for (const watched of watchedItems) {
+    const watchedAt = Number(watched.watchedAt || 0);
+    if (Number.isNaN(watchedAt)) continue;
+    const key = watchedProgressKey(watched.contentId, watched.season, watched.episode);
+    const current = latestWatchedAtByKey.get(key);
+    if (current === undefined || watchedAt > current) {
+      latestWatchedAtByKey.set(key, watchedAt);
+    }
+  }
   return (snapshot.playback || [])
     .map((session) => progressFromPlayback(session, snapshot))
     .filter(Boolean)
@@ -734,15 +1054,100 @@ function reconciledPlaybackProgress(snapshot, watchedItems) {
           return false;
         }
       }
-      return !watchedItems.some(
-        (watched) =>
-          String(watched.contentId || "").toLowerCase() ===
-            String(progress.contentId || "").toLowerCase() &&
-          (watched.season ?? null) === (progress.season ?? null) &&
-          (watched.episode ?? null) === (progress.episode ?? null) &&
-          Number(watched.watchedAt || 0) >= Number(progress.updatedAt || 0)
+      const watchedAt = latestWatchedAtByKey.get(
+        watchedProgressKey(progress.contentId, progress.season, progress.episode)
       );
+      return watchedAt === undefined || !(watchedAt >= Number(progress.updatedAt || 0));
     });
+}
+
+function cachedSnapshotProjection(profileId = activeProfileId()) {
+  const key = String(profileId || "1");
+  const raw = readEnvelopeRaw();
+  // canonicalContentId depends on the anime id preference, which lives in the settings store.
+  const settingsRevision = LocalStore.revision("traktSettings");
+  const cached = progressProjectionCache.get(key);
+  if (
+    raw !== undefined &&
+    cached &&
+    cached.raw === raw &&
+    cached.settingsRevision === settingsRevision
+  ) {
+    return cached;
+  }
+  const snapshot = getSnapshot(profileId);
+  const watched = watchedProjection(snapshot);
+  const entry = {
+    raw,
+    settingsRevision: LocalStore.revision("traktSettings"),
+    watchedItems: watched.items,
+    progress: {
+      historyItems: watched.historyItems,
+      playbackItems: reconciledPlaybackProgress(snapshot, watched.items),
+      watchedShowSeedItems: watched.watchedShowSeedItems
+    }
+  };
+  if (raw !== undefined) {
+    progressProjectionCache.set(key, entry);
+  }
+  return entry;
+}
+
+function cachedWatchedProjection() {
+  return cachedSnapshotProjection().watchedItems;
+}
+
+function cachedProgressProjection() {
+  return cachedSnapshotProjection().progress;
+}
+
+// Android SimklSyncSnapshot.ratingEntry: the library entry of the same kind (movie or show).
+function ratingEntry(snapshot, item = {}) {
+  const movie = ["movie", "film"].includes(String(item.itemType || item.type || "").toLowerCase());
+  const candidates = [item.itemId, item.id, item.contentId, item.imdbId && String(item.imdbId)]
+    .filter(Boolean)
+    .map((value) => String(value).toLowerCase());
+  return (snapshot.entries || []).find((entry) => {
+    if ((entryMediaType(entry) === "movie") !== movie) return false;
+    const media = mediaForEntry(entry);
+    return (
+      Boolean(media) &&
+      candidates.some((candidate) => aliasesForMedia(media, entry.mediaType).has(candidate))
+    );
+  });
+}
+
+// Android buildSimklRatingBody.
+export function simklRatingBody(item, entry, rating) {
+  const movie = ["movie", "film"].includes(String(item.itemType || item.type || "").toLowerCase());
+  const bucket =
+    entry?.mediaType === "anime"
+      ? rating == null
+        ? "shows"
+        : "anime"
+      : entry?.mediaType === "movies" || (!entry && movie)
+        ? "movies"
+        : "shows";
+  const media = mutationMedia(item, entry);
+  const row = {
+    ...(rating == null ? {} : { rating }),
+    ...(String(media.title || "").trim() ? { title: media.title } : {}),
+    ...(media.year != null && Number.isFinite(Number(media.year))
+      ? { year: Number(media.year) }
+      : {}),
+    ...(Object.keys(media.ids || {}).length ? { ids: media.ids } : {})
+  };
+  return { [bucket]: [row] };
+}
+
+// Android simklNotFoundCount.
+export function simklNotFoundCount(payload) {
+  const notFound = payload?.not_found;
+  if (!notFound || typeof notFound !== "object") return 0;
+  return Object.values(notFound).reduce(
+    (sum, value) => sum + (Array.isArray(value) ? value.length : 0),
+    0
+  );
 }
 
 export const SimklSyncService = {
@@ -752,8 +1157,13 @@ export const SimklSyncService = {
 
   hasLoadedRemoteProgress(profileId = activeProfileId()) {
     const snapshot = getSnapshot(profileId);
-    const status = refreshStatusByProfile.get(String(profileId || "1"));
+    const key = String(profileId || "1");
+    const status = refreshStatusByProfile.get(key);
     if (status === "error") {
+      return false;
+    }
+    // A retry after a failure stays unloaded until it actually succeeds.
+    if (status === "loading" && refreshFailedByProfile.get(key) === true) {
       return false;
     }
     return snapshotHasLoadedProgress(snapshot);
@@ -763,10 +1173,20 @@ export const SimklSyncService = {
     return isTrackedAsWatching(getSnapshot(profileId), contentId);
   },
 
+  isDroppedOrOnHold(contentId, profileId = activeProfileId()) {
+    return isSimklDroppedForContent(getSnapshot(profileId), contentId);
+  },
+
+  async getShowIdSiblings(profileId = activeProfileId()) {
+    await this.refresh().catch(() => false);
+    return buildSimklSiblings(getSnapshot(profileId));
+  },
+
   async refresh({ force = false } = {}) {
     const profileId = activeProfileId();
     const profileVersion = ProfileManager.getProfileDataVersion(profileId);
     if (!SimklAuthService.isAuthenticated()) {
+      setRefreshFailed(profileId, true);
       setRefreshStatus(profileId, "error");
       return false;
     }
@@ -780,6 +1200,15 @@ export const SimklSyncService = {
     ) {
       setRefreshStatus(profileId, snapshotHasLoadedProgress(current) ? "loaded" : "error");
       return false;
+    }
+    const settingsNow = TraktSettingsStore.get();
+    if (
+      shouldLoadSimklPlanForRewatches(
+        settingsNow.simklRewatchMode || SimklRewatchMode.OFF,
+        SimklAuthService.getCurrentAuthState()
+      )
+    ) {
+      await SimklAuthService.ensurePlanLoaded(profileId).catch(() => null);
     }
     if (
       refreshInFlight?.profileId === profileId &&
@@ -799,10 +1228,12 @@ export const SimklSyncService = {
         )
           return false;
         saveSnapshot({ ...snapshot, schemaVersion: SNAPSHOT_SCHEMA_VERSION }, profileId);
+        setRefreshFailed(profileId, false);
         setRefreshStatus(profileId, "loaded");
         return true;
       })
       .catch((error) => {
+        setRefreshFailed(profileId, true);
         if (activeProfileId() === profileId) {
           setRefreshStatus(profileId, "error");
         }
@@ -818,6 +1249,7 @@ export const SimklSyncService = {
   clearCurrentProfile() {
     const profileId = activeProfileId();
     clearSnapshot(profileId);
+    setRefreshFailed(profileId, false);
     setRefreshStatus(profileId, "loaded");
   },
 
@@ -826,6 +1258,8 @@ export const SimklSyncService = {
     return STATUS_DEFINITIONS.map((definition) => ({
       key: definition.key,
       title: definition.title,
+      titleKey: definition.titleKey,
+      status: definition.status,
       type: definition.status === "plantowatch" ? "watchlist" : "status",
       trackingProviderId: "simkl",
       selectionGroup: "simkl:status",
@@ -897,24 +1331,510 @@ export const SimklSyncService = {
     return true;
   },
 
-  async markWatched(item) {
-    return this.markWatchedBatch([item]);
+  async markWatched(item, options = {}) {
+    return this.markWatchedBatch([item], options);
   },
 
-  async markWatchedBatch(items = []) {
+  async markWatchedBatch(items = [], options = {}) {
     const candidates = (Array.isArray(items) ? items : []).filter((item) => item?.contentId);
     if (!candidates.length) {
       return;
     }
     const profileId = activeProfileId();
+    if (candidates.length > 1) {
+      await this.refresh().catch(() => false);
+      if (activeProfileId() !== profileId) return;
+    }
     const snapshot = getSnapshot(profileId);
+    const settings = TraktSettingsStore.get();
+    const mode = settings.simklRewatchMode || SimklRewatchMode.OFF;
+    const accountType = SimklAuthService.getCurrentAuthState().accountType;
+    const marks = candidates.map((item) => {
+      const entry = findEntry(snapshot, item);
+      const explicitRewatch = Boolean(item.explicitRewatch || options.explicitRewatch);
+      const wasWatched = this.priorWatchForMark(snapshot, item).wasWatched;
+      const repeatViewing =
+        wasWatched ||
+        markContinuesRunningRewatch(snapshot, {
+          ...item,
+          contentType: item.contentType,
+          episode: item.episode == null ? null : { season: item.season, number: item.episode }
+        });
+      const isRewatch = shouldRecordSimklRewatchOnMark({
+        mode,
+        accountType,
+        isRepeatViewing: repeatViewing,
+        explicitRewatch
+      });
+      const rewatchId = isRewatch
+        ? activeRewatchSessionId(
+            snapshot.rewatchSessions || [],
+            {
+              ids: this.externalIds(item, entry),
+              episode: item.episode == null ? null : { season: item.season, number: item.episode }
+            },
+            snapshot.entries || []
+          )
+        : null;
+      return { item, entry, wasWatched, isRewatch, rewatchId };
+    });
+    const prepared = simklHistoryWrites(marks);
     const body = mergeSimklHistoryBodies(
-      candidates.map((item) => historyMutationBody(item, findEntry(snapshot, item), true))
+      prepared.map(({ item, entry, isRewatch, rewatchId }) =>
+        historyMutationBody(item, entry, true, { isRewatch, rewatchId })
+      )
     );
     if (!body.movies.length && !body.shows.length) {
       return;
     }
-    await simklRequest("/sync/history", {
+    const recordedRewatch = prepared.filter(({ isRewatch }) => isRewatch);
+    const recordRewatch = recordedRewatch.length > 0;
+    const path = `/sync/history${recordRewatch ? "?allow_rewatch=yes" : ""}`;
+    const { payload } = await simklRequest(path, {
+      method: "POST",
+      body,
+      profileId
+    });
+    snapshot.lastCheckedAt = 0;
+    saveSnapshot(snapshot, profileId);
+    const outcome = simklRewatchOutcome(payload);
+    // Simkl answers 200 for a repeat it did not book, so only a booked one is shown.
+    if (recordRewatch && outcome === "recorded") {
+      recordedRewatch.forEach(({ item, entry }) => {
+        this.applyOptimisticRewatchMark(item, entry, profileId);
+      });
+      const pinnedRewatchIds = recordedRewatch
+        .map(({ rewatchId }) => rewatchId)
+        .filter((value) => value != null);
+      this.scheduleRewatchAdoption(profileId, (sessions) => {
+        const modeNow = TraktSettingsStore.get().simklRewatchMode || SimklRewatchMode.OFF;
+        if (modeNow === SimklRewatchMode.OFF) return true;
+        const holds = recordedRewatch.some(({ item }) => {
+          const current = getSnapshot(profileId);
+          const contentId = this.resolveRewatchContentId(current, item);
+          if (!contentId) return false;
+          const season = item.season == null ? null : Number(item.season);
+          const episode = item.episode == null ? null : Number(item.episode);
+          if (episode == null) return runningRewatchSessionsOf(sessions, contentId).length > 0;
+          return rewatchSessionHolds(sessions, contentId, season, episode);
+        });
+        if (holds) return true;
+        return (
+          pinnedRewatchIds.length > 0 &&
+          pinnedRewatchIds.every(
+            (id) =>
+              !sessions.some(
+                (session) =>
+                  Number(session.rewatch_id) === Number(id) && isRunningRewatchSession(session)
+              )
+          )
+        );
+      });
+    }
+    return outcome;
+  },
+
+  subscribe(listener) {
+    if (typeof listener !== "function") return () => {};
+    rewatchChangeListeners.add(listener);
+    return () => rewatchChangeListeners.delete(listener);
+  },
+
+  getAccountRewatchRuns(profileId = activeProfileId()) {
+    return getSnapshot(profileId).rewatchRuns || [];
+  },
+
+  getOptimisticRewatchRuns(profileId = activeProfileId()) {
+    return optimisticRewatchList(profileId);
+  },
+
+  setOptimisticRewatchRun(run, profileId = activeProfileId()) {
+    if (!run?.contentId) return;
+    const key = String(profileId || "1");
+    const runKey = String(run.contentId).toLowerCase();
+    const map = optimisticRewatchMap(key);
+    map.set(runKey, { ...run });
+    let timers = optimisticRewatchTimersByProfile.get(key);
+    if (!timers) {
+      timers = new Map();
+      optimisticRewatchTimersByProfile.set(key, timers);
+    }
+    const existingTimer = timers.get(runKey);
+    if (existingTimer) clearTimeout(existingTimer);
+    const stored = map.get(runKey);
+    timers.set(
+      runKey,
+      setTimeout(() => {
+        if (optimisticRewatchMap(key).get(runKey) !== stored) return;
+        optimisticRewatchMap(key).delete(runKey);
+        optimisticRewatchTimersByProfile.get(key)?.delete(runKey);
+        notifyRewatchChange(key, { type: "optimistic-cleared", run: stored });
+      }, OPTIMISTIC_REWATCH_TTL_MS)
+    );
+    notifyRewatchChange(key, { type: "optimistic", run: stored });
+  },
+
+  clearOptimisticRewatchRun(profileId = activeProfileId(), contentId = null) {
+    const key = String(profileId || "1");
+    const map = optimisticRewatchMap(key);
+    let removed = false;
+    if (contentId == null) {
+      removed = map.size > 0;
+      map.clear();
+      clearOptimisticRewatchTimer(key, null);
+    } else {
+      const runKey = String(contentId).toLowerCase();
+      removed = map.delete(runKey);
+      clearOptimisticRewatchTimer(key, runKey);
+    }
+    if (removed) notifyRewatchChange(key, { type: "optimistic-cleared" });
+  },
+
+  applyOptimisticRewatchMark(item = {}, entry = null, profileId = activeProfileId()) {
+    const snapshot = getSnapshot(profileId);
+    const contentId = this.resolveRewatchContentId(snapshot, item);
+    if (!contentId) return;
+    const season = item.season == null ? 0 : Number(item.season);
+    const episode = item.episode == null ? NaN : Number(item.episode);
+    if (!Number.isFinite(season) || season < 0 || !Number.isFinite(episode) || episode <= 0) {
+      return;
+    }
+    const ids = this.externalIds(item, entry);
+    const matchKeys = new Set([contentId, String(item.contentId || "").trim()].filter(Boolean));
+    Object.entries(ids).forEach(([key, value]) => {
+      if (value == null || value === "") return;
+      matchKeys.add(`${key}:${value}`);
+      if (key === "imdb") matchKeys.add(String(value));
+    });
+    const existing = this.getRewatchRuns(profileId).find(
+      (run) =>
+        rewatchRunMatches(run, contentId) ||
+        [...matchKeys].some((key) => rewatchRunMatches(run, key))
+    );
+    const markedAt = Date.now();
+    if (existing) {
+      const currentSeason = Number(existing.seasonNumber || 0);
+      const currentEpisode = Number(existing.episodeNumber || 0);
+      if (season > currentSeason || (season === currentSeason && episode > currentEpisode)) {
+        this.setOptimisticRewatchRun(
+          {
+            ...existing,
+            seasonNumber: season,
+            episodeNumber: episode,
+            markedAtEpochMs: markedAt
+          },
+          profileId
+        );
+      } else if (season === currentSeason && episode === currentEpisode) {
+        this.setOptimisticRewatchRun(
+          {
+            ...existing,
+            markedAtEpochMs: Math.max(Number(existing.markedAtEpochMs || 0), markedAt)
+          },
+          profileId
+        );
+      }
+      return;
+    }
+    this.setOptimisticRewatchRun(
+      {
+        contentId,
+        matchKeys: Array.from(matchKeys),
+        seasonNumber: season,
+        episodeNumber: episode,
+        markedAtEpochMs: markedAt
+      },
+      profileId
+    );
+  },
+
+  async refreshRewatchSessions(settled = null, profileId = activeProfileId()) {
+    const delays = REWATCH_ADOPTION_DELAYS;
+    let lastSessions = null;
+    for (const waitMs of delays) {
+      await delay(waitMs);
+      if (activeProfileId() !== profileId) {
+        return { sessions: lastSessions, settled: false };
+      }
+      const current = getSnapshot(profileId);
+      const dateFrom = current.rewatchSessionsComplete ? current.watermark || null : null;
+      const read = await fetchRewatchSessions(profileId, dateFrom).catch(() => null);
+      if (!read) continue;
+      const sessions = dateFrom
+        ? mergeRewatchSessions(read, current.rewatchSessions || [])
+        : mergeRewatchSessions(read, []);
+      lastSessions = sessions;
+      if (!settled || settled(sessions)) {
+        this.adoptRewatchSessions(sessions, profileId);
+        return { sessions, settled: true };
+      }
+    }
+    const full = await fetchRewatchSessions(profileId, null).catch(() => null);
+    if (full) {
+      const sessions = mergeRewatchSessions(full, []);
+      lastSessions = sessions;
+      const complete = !settled || settled(sessions);
+      this.adoptRewatchSessions(sessions, profileId);
+      return { sessions, settled: complete };
+    }
+    if (lastSessions) this.adoptRewatchSessions(lastSessions, profileId);
+    return { sessions: lastSessions, settled: false };
+  },
+
+  adoptRewatchSessions(sessions = [], profileId = activeProfileId()) {
+    if (activeProfileId() !== profileId) return;
+    const current = getSnapshot(profileId);
+    const mode = TraktSettingsStore.get().simklRewatchMode || SimklRewatchMode.OFF;
+    const runs = deriveSimklRewatchRuns(sessions, mode !== SimklRewatchMode.OFF);
+    const map = optimisticRewatchMap(profileId);
+    map.forEach((optimisticRun, key) => {
+      if (accountCaughtUpWithOptimisticRun(runs, optimisticRun)) {
+        map.delete(key);
+        clearOptimisticRewatchTimer(profileId, key);
+      }
+    });
+    const next = {
+      ...current,
+      rewatchSessions: sessions,
+      rewatchRuns: runs,
+      rewatchSessionsComplete: true
+    };
+    saveSnapshot(next, profileId);
+    notifyRewatchChange(profileId, { type: "adopted", runs });
+  },
+
+  scheduleRewatchAdoption(profileId = activeProfileId(), settled = null) {
+    void this.refreshRewatchSessions(settled, profileId).catch((error) => {
+      console.warn("Simkl rewatch session refresh failed", error);
+    });
+  },
+
+  refreshRewatchRuns() {
+    const profileId = activeProfileId();
+    const snapshot = getSnapshot(profileId);
+    if (!snapshot.rewatchSessions?.length) return [];
+    const mode = TraktSettingsStore.get().simklRewatchMode || SimklRewatchMode.OFF;
+    const runs = deriveSimklRewatchRuns(snapshot.rewatchSessions, mode !== SimklRewatchMode.OFF);
+    if (mode === SimklRewatchMode.OFF) this.clearOptimisticRewatchRun(profileId);
+    snapshot.rewatchRuns = runs;
+    saveSnapshot(snapshot, profileId);
+    notifyRewatchChange(profileId, { type: "runs", runs });
+    return runs;
+  },
+
+  getRewatchRuns(profileId = activeProfileId()) {
+    const mode = TraktSettingsStore.get().simklRewatchMode || SimklRewatchMode.OFF;
+    const accountRuns = getSnapshot(profileId).rewatchRuns || [];
+    if (mode === SimklRewatchMode.OFF) return accountRuns;
+    return mergeOptimisticRewatchRuns(accountRuns, optimisticRewatchList(profileId));
+  },
+
+  runningRewatchForItem(item = {}, profileId = activeProfileId()) {
+    const snapshot = getSnapshot(profileId);
+    const keys = new Set([String(item?.contentId || "").trim()].filter(Boolean));
+    const resolved = this.resolveRewatchContentId(snapshot, item);
+    if (resolved) keys.add(resolved);
+    const effectiveRun = this.getRewatchRuns(profileId).find((run) =>
+      [...keys].some((key) => rewatchRunMatches(run, key))
+    );
+    if (!effectiveRun || !isRewatchRunCardItem(item, effectiveRun)) return null;
+    const accountRun =
+      (snapshot.rewatchRuns || []).find(
+        (run) =>
+          [...keys].some((key) => rewatchRunMatches(run, key)) ||
+          rewatchRunMatches(run, effectiveRun.contentId)
+      ) || effectiveRun;
+    const sessions = runningRewatchSessionsOf(
+      snapshot.rewatchSessions || [],
+      accountRun.contentId
+    ).filter((session) => session.rewatch_id != null);
+    if (!sessions.length) return null;
+    return { run: accountRun, effectiveRun, sessions };
+  },
+
+  async closeRunningRewatch(contentId, profileId = activeProfileId()) {
+    const snapshot = getSnapshot(profileId);
+    const key = String(contentId || "").trim();
+    if (!key) return false;
+    const effectiveRun = this.getRewatchRuns(profileId).find((run) => rewatchRunMatches(run, key));
+    const accountRun =
+      (snapshot.rewatchRuns || []).find(
+        (run) =>
+          rewatchRunMatches(run, key) ||
+          (effectiveRun && rewatchRunMatches(run, effectiveRun.contentId))
+      ) || effectiveRun;
+    if (!accountRun) return false;
+    const sessions = runningRewatchSessionsOf(
+      snapshot.rewatchSessions || [],
+      accountRun.contentId
+    ).filter((session) => session.rewatch_id != null);
+    if (!sessions.length) return false;
+    let closedAll = true;
+    const closedIds = new Set();
+    for (const session of sessions) {
+      const media = mediaForEntry(session) || {};
+      const ids = rewatchCloseIds(media, accountRun);
+      let closed = false;
+      try {
+        await simklRequest("/sync/history?allow_rewatch=yes", {
+          method: "POST",
+          profileId,
+          body: {
+            shows: [
+              {
+                ...(String(media.title || "").trim() ? { title: media.title } : {}),
+                ...(media.year != null && Number.isFinite(Number(media.year))
+                  ? { year: Number(media.year) }
+                  : {}),
+                ids,
+                is_rewatch: true,
+                rewatch_id: Number(session.rewatch_id),
+                rewatch_status: "closed"
+              }
+            ]
+          }
+        });
+        closed = true;
+      } catch (_) {
+        closed = false;
+      }
+      if (closed) closedIds.add(Number(session.rewatch_id));
+      else closedAll = false;
+    }
+    if (!closedAll) return false;
+    this.clearOptimisticRewatchRun(profileId, accountRun.contentId);
+    if (effectiveRun && effectiveRun.contentId !== accountRun.contentId) {
+      this.clearOptimisticRewatchRun(profileId, effectiveRun.contentId);
+    }
+    this.scheduleRewatchAdoption(
+      profileId,
+      (sessionsNow) =>
+        !(sessionsNow || []).some(
+          (session) => isRunningRewatchSession(session) && closedIds.has(Number(session.rewatch_id))
+        )
+    );
+    return true;
+  },
+
+  resolveRewatchContentId(snapshot, item = {}) {
+    const entry = findEntry(snapshot, item);
+    if (entry) {
+      const media = mediaForEntry(entry);
+      if (media) {
+        const id = canonicalContentId(media, entry.mediaType || "shows");
+        if (id) return id;
+      }
+    }
+    const ids = this.externalIds(item, entry);
+    return canonicalContentId(
+      { title: item.title || item.name || undefined, year: item.year, ids },
+      isMovieItem(item, entry) ? "movies" : "shows"
+    );
+  },
+
+  rewatchedEpisodesForItem(item = {}, profileId = activeProfileId()) {
+    const snapshot = getSnapshot(profileId);
+    const contentId = this.resolveRewatchContentId(snapshot, item);
+    const episodes = contentId
+      ? rewatchedCatalogueEpisodesOf(snapshot.rewatchSessions || [], contentId)
+      : new Set();
+    if (contentId) {
+      const optimistic = optimisticRewatchList(profileId).find((run) =>
+        rewatchRunMatches(run, contentId)
+      );
+      if (
+        optimistic &&
+        Number(optimistic.seasonNumber) > 0 &&
+        Number(optimistic.episodeNumber) > 0
+      ) {
+        episodes.add(`${Number(optimistic.seasonNumber)}:${Number(optimistic.episodeNumber)}`);
+      }
+    }
+    return { contentId, episodes };
+  },
+
+  activeRewatchRunForItem(item = {}, profileId = activeProfileId()) {
+    const snapshot = getSnapshot(profileId);
+    const contentId = this.resolveRewatchContentId(snapshot, item);
+    if (!contentId) return null;
+    const entry = findEntry(snapshot, item);
+    const keys = new Set([contentId]);
+    const ids = this.externalIds(item, entry);
+    Object.entries(ids).forEach(([key, value]) => {
+      if (value == null || value === "") return;
+      keys.add(`${key}:${value}`);
+      if (key === "imdb") keys.add(String(value));
+    });
+    return (
+      this.getRewatchRuns(profileId).find(
+        (run) =>
+          rewatchRunMatches(run, contentId) ||
+          [...keys].some((key) => (run.matchKeys || []).includes(key))
+      ) || null
+    );
+  },
+
+  /** Android priorWatchForMark: what the snapshot knew about this item before the mark. */
+  priorWatchForMark(snapshot = {}, item = {}) {
+    const entry = findEntry(snapshot, item);
+    const isMovie = isMovieItem(item, entry) || (entry && entry.mediaType === "movies");
+    if (isMovie) {
+      const watched = Boolean(entry && (entry.last_watched_at || entry.status === "completed"));
+      const watchedAt = entry?.last_watched_at ? Date.parse(entry.last_watched_at) : null;
+      return {
+        wasWatched: watched,
+        watchedAtEpochMs: Number.isFinite(watchedAt) ? watchedAt : null
+      };
+    }
+    const season = item.season == null ? null : Number(item.season);
+    const episode = item.episode == null ? null : Number(item.episode);
+    let wasWatched = false;
+    let latest = null;
+    (entry?.seasons || []).forEach((seasonRow) => {
+      (seasonRow?.episodes || []).forEach((episodeRow) => {
+        if (!episodeRow?.watched_at) return;
+        const mapping = episodeRow.tvdb;
+        const mappedSeason =
+          mapping && mapping.season != null && Number(mapping.episode) > 0
+            ? Number(mapping.season)
+            : Number(seasonRow.number || 0);
+        const mappedEpisode =
+          mapping && mapping.season != null && Number(mapping.episode) > 0
+            ? Number(mapping.episode)
+            : Number(episodeRow.number || 0);
+        if ((season == null || mappedSeason === season) && mappedEpisode === episode) {
+          wasWatched = true;
+          const time = Date.parse(episodeRow.watched_at);
+          if (Number.isFinite(time) && (latest == null || time > latest)) latest = time;
+        }
+      });
+    });
+    return { wasWatched, watchedAtEpochMs: latest };
+  },
+
+  async markRewatched(item) {
+    return this.markWatchedBatch([item], { explicitRewatch: true });
+  },
+
+  async unmarkRewatched(item) {
+    const profileId = activeProfileId();
+    const snapshot = getSnapshot(profileId);
+    const entry = findEntry(snapshot, item);
+    const ids = this.externalIds(item, entry);
+    const media = {
+      ids,
+      episode: item.episode == null ? null : { season: item.season, number: item.episode }
+    };
+    const rewatchId = activeRewatchSessionIdForEpisode(
+      snapshot.rewatchSessions || [],
+      media,
+      item.season == null ? null : Number(item.season),
+      Number(item.episode || 0),
+      snapshot.entries || []
+    );
+    if (rewatchId == null) return this.unmarkWatched(item);
+    const body = historyMutationBody(item, entry, false, { isRewatch: false, rewatchId });
+    await simklRequest("/sync/history/remove", {
       method: "POST",
       body,
       profileId
@@ -938,18 +1858,51 @@ export const SimklSyncService = {
 
   async getProgressSnapshot() {
     await this.refresh().catch(() => false);
-    const snapshot = getSnapshot();
-    const watched = watchedProjection(snapshot);
-    return {
-      historyItems: watched.historyItems,
-      playbackItems: reconciledPlaybackProgress(snapshot, watched.items),
-      watchedShowSeedItems: watched.watchedShowSeedItems
-    };
+    return cachedProgressProjection();
   },
 
   async getWatchedItems() {
     await this.refresh().catch(() => false);
-    return watchedProjection(getSnapshot()).items;
+    return cachedWatchedProjection().slice();
+  },
+
+  /** Android SimklRatings.supports: a whole title (not an episode) with an id Simkl can match. */
+  supportsRating(item = {}) {
+    return item.episode == null && Object.keys(externalIds(item)).length > 0;
+  },
+
+  /** Android SimklRatings.rating. */
+  userRating(item = {}) {
+    const value = ratingEntry(getSnapshot(), item)?.user_rating;
+    return value == null || !Number.isFinite(Number(value)) ? null : Number(value);
+  },
+
+  /** Android SimklRatings.rate: true when Simkl found the title and took the rating. */
+  async rate(item = {}, rating = null) {
+    const profileId = activeProfileId();
+    const snapshot = getSnapshot(profileId);
+    const entry = ratingEntry(snapshot, item);
+    const { payload } = await simklRequest(
+      rating == null ? "/sync/ratings/remove" : "/sync/ratings",
+      {
+        method: "POST",
+        body: simklRatingBody(item, entry, rating),
+        profileId
+      }
+    );
+    if (simklNotFoundCount(payload) > 0) return false;
+    if (activeProfileId() !== profileId) return true;
+    const current = getSnapshot(profileId);
+    const target = ratingEntry(current, item);
+    if (target) {
+      target.user_rating = rating;
+      target.user_rated_at = rating == null ? null : new Date().toISOString();
+      saveSnapshot(current, profileId);
+    } else {
+      // Android commitRating: no entry yet (a new title joins the lists), so refresh.
+      void this.refresh({ force: true }).catch(() => false);
+    }
+    return true;
   },
 
   findEntry,

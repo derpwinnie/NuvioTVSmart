@@ -1,162 +1,58 @@
-import { Router } from "../../navigation/routerState.js";
 import { isWatchPartySectionVisible } from "./settingsWatchPartySection.js";
-
-import { ScreenUtils } from "../../navigation/screen.js";
-
-import { addonRepository } from "../../../data/repository/addonRepository.js";
-
-import { LocalStore } from "../../../core/storage/localStore.js";
 
 import { SessionStore } from "../../../core/storage/sessionStore.js";
 
-import { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
-
-import { HomeCatalogStore } from "../../../data/local/homeCatalogStore.js";
-
-import { accentColorForTheme, ThemeStore } from "../../../data/local/themeStore.js";
-
-import { MemberAccessRepository } from "../../../data/remote/supabase/memberAccessRepository.js";
-
-import { ThemeManager } from "../../theme/themeManager.js";
-
-import { ThemeColors } from "../../theme/themeColors.js";
-
-import { availableThemeIds, resolveThemeName } from "../../theme/themeAccess.js";
-
-import { renderMemberBrandWordmark } from "../../components/memberBrandWordmark.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import {
-  SUBTITLE_VERTICAL_OFFSET_DEFAULT,
-  SUBTITLE_VERTICAL_OFFSET_MAX,
-  SUBTITLE_VERTICAL_OFFSET_MIN,
-  normalizeSubtitleVerticalOffset
-} from "../../../core/player/subtitleVerticalOffset.js";
-
-import {
-  SUBTITLE_TEXT_OPACITY_MAX,
-  SUBTITLE_TEXT_OPACITY_MIN,
-  SUBTITLE_TEXT_OPACITY_STEP,
-  normalizeSubtitleTextOpacity
-} from "../../../core/player/subtitleTextOpacity.js";
-
-import { TorrentSettingsStore } from "../../../data/local/torrentSettingsStore.js";
-
-import { LayoutPreferences } from "../../../data/local/layoutPreferences.js";
-
-import { ExperienceModeStore } from "../../../data/local/experienceModeStore.js";
-
-import { MdbListSettingsStore } from "../../../data/local/mdbListSettingsStore.js";
-
-import { AnimeSkipSettingsStore } from "../../../data/local/animeSkipSettingsStore.js";
-
-import {
-  DEBRID_SETTINGS_DEFAULTS,
-  DEBRID_SORT_PROFILES,
-  DEBRID_STREAM_AUDIO_CHANNELS,
-  DEBRID_STREAM_AUDIO_TAGS,
-  DEBRID_STREAM_ENCODES,
-  DEBRID_STREAM_LANGUAGES,
-  DEBRID_STREAM_QUALITIES,
-  DEBRID_STREAM_RESOLUTIONS,
-  DEBRID_STREAM_VISUAL_TAGS,
-  DEFAULT_STREAM_PREFERENCES,
-  normalizeDebridStreamPreferences,
-  DebridSettingsStore
-} from "../../../data/local/debridSettingsStore.js";
-
-import { StreamBadgeSettingsStore } from "../../../data/local/streamBadgeSettingsStore.js";
-
-import { DebridApi } from "../../../data/remote/api/debridApi.js";
-
-import { DEBRID_AUTH_METHODS, DebridProviders } from "../../../core/debrid/debridProviders.js";
-
-import { DEBRID_DEVICE_AUTH_STATUS, DebridDeviceAuthService } from "../../../core/debrid/debridDeviceAuthService.js";
-
 import { ProfileManager } from "../../../core/profile/profileManager.js";
 
-import { AuthManager } from "../../../core/auth/authManager.js";
-
 import { SupabaseApi } from "../../../data/remote/supabase/supabaseApi.js";
-
-import { Platform } from "../../../platform/index.js";
-
-import { TizenCapabilities } from "../../../platform/tizen/tizenCapabilities.js";
-
-import { isFastHorizontalNavigationEnabled } from "../../../platform/sharedKeys.js";
-
-import { CW_DISPLAY_SNAPSHOT_KEY, CW_ENRICHMENT_CACHE_KEY } from "../home/homeConstants.js";
-
-import { I18n } from "../../../i18n/index.js";
-
-import { isContentRtl } from "../../../core/util/contentTextDirection.js";
-
-import { PluginManager } from "../../../core/player/pluginManager.js";
-
-import { QrCodeGenerator } from "../../../core/qr/qrCodeGenerator.js";
-
-import { TraktAuthService } from "../../../data/repository/traktAuthService.js";
-
-import { mdbListRepository } from "../../../data/repository/mdbListRepository.js";
-
-import {
-  getStreamBadgePreviewSections,
-  normalizeStreamBadgeChipColor,
-  STREAM_BADGE_IMPORT_LIMIT
-} from "../../../core/streams/streamBadgeRules.js";
-
-import {
-  TRAKT_CONTINUE_WATCHING_DAYS_CAP_ALL,
-  TraktLibrarySourceMode,
-  TraktSettingsStore,
-  WatchProgressSource
-} from "../../../data/local/traktSettingsStore.js";
-
-import {
-  activateLegacySidebarAction,
-  bindRootSidebarEvents,
-  getRootSidebarNodes,
-  getRootSidebarSelectedNode,
-  getSidebarProfileState,
-  isModernSidebarBlurAvailable,
-  isSelectedSidebarAction,
-  isRootSidebarNode,
-  renderRootSidebar,
-  setModernSidebarExpanded,
-  setLegacySidebarExpanded
-} from "../../components/sidebarNavigation.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { getLatestAppUpdate } from "../../../core/update/appUpdateService.js";
-
-import { showAppUpdatePrompt } from "../../components/appUpdatePrompt.js";
 
 import { getScrollMax, getScrollPosition } from "./settingsScreenHelpers-07-normalize-tmdb-language-code.js";
 import { SECTION_META } from "./settingsScreenHelpers-03-clamp-subtitle-text-opacity.js";
 import { arePluginsSupported } from "./settingsScreenHelpers-04-row-icons.js";
 
-export function updateSettingsScrollIndicators(container) {
+function toggleIndicatorState(frame, container, backward, forward) {
+  if (container._settingsCanScrollBackward !== backward) {
+    container._settingsCanScrollBackward = backward;
+    frame.classList.toggle("can-scroll-backward", backward);
+  }
+  if (container._settingsCanScrollForward !== forward) {
+    container._settingsCanScrollForward = forward;
+    frame.classList.toggle("can-scroll-forward", forward);
+  }
+}
+
+function settingsIndicatorFrame(container) {
+  // Only the scroll containers that own an indicator may update it. Nested
+  // scrollers (group card fill, supporters list, dialogs) must not drive the
+  // outer content frame, or their metrics would hide the wrong chevrons.
+  if (container.classList?.contains("settings-content")) {
+    return container.closest?.(".settings-content-frame") || null;
+  }
+  if (container.classList?.contains("settings-trakt-scroll-area")) {
+    return container.closest?.(".settings-trakt-scroll-frame") || null;
+  }
+  if (container.classList?.contains("settings-theme-row")) {
+    return container.closest?.(".settings-horizontal-scroll-frame") || null;
+  }
+  return null;
+}
+
+export function updateSettingsScrollIndicators(container, metrics = null) {
   if (!container) {
     return;
   }
 
-  const verticalFrame = container.closest?.(".settings-content-frame, .settings-trakt-scroll-frame");
-  if (verticalFrame && (container.classList?.contains("settings-content") || container.classList?.contains("settings-trakt-scroll-area"))) {
-    const maxScroll = getScrollMax(container, "y");
-    const scrollTop = getScrollPosition(container, "y");
-    verticalFrame.classList.toggle("can-scroll-backward", scrollTop > 1);
-    verticalFrame.classList.toggle("can-scroll-forward", maxScroll > 1 && scrollTop < maxScroll - 1);
+  const frame = settingsIndicatorFrame(container);
+  if (!frame) {
+    return;
   }
 
-  const horizontalFrame = container.closest?.(".settings-horizontal-scroll-frame");
-  if (horizontalFrame && container.classList?.contains("settings-theme-row")) {
-    const maxScroll = getScrollMax(container, "x");
-    const scrollLeft = getScrollPosition(container, "x");
-    horizontalFrame.classList.toggle("can-scroll-backward", scrollLeft > 1);
-    horizontalFrame.classList.toggle("can-scroll-forward", maxScroll > 1 && scrollLeft < maxScroll - 1);
-  }
+  container._settingsIndicatorFrame = frame;
+  const horizontal = container.classList.contains("settings-theme-row");
+  const axis = horizontal ? "x" : "y";
+  const maxScroll = Number.isFinite(metrics?.maxScroll) ? metrics.maxScroll : getScrollMax(container, axis);
+  const position = Number.isFinite(metrics?.position) ? metrics.position : getScrollPosition(container, axis);
+  toggleIndicatorState(frame, container, position > 1, maxScroll > 1 && position < maxScroll - 1);
 }
 
 export function updateSettingsScrollIndicatorsSoon(container) {
@@ -174,9 +70,18 @@ export function bindSettingsScrollIndicators(root) {
   root.querySelectorAll?.(".settings-content, .settings-theme-row, .settings-trakt-scroll-area").forEach((container) => {
     if (!container.settingsScrollIndicatorBound) {
       container.settingsScrollIndicatorBound = true;
-      container.addEventListener("scroll", () => updateSettingsScrollIndicators(container), {
-        passive: true
-      });
+      container.addEventListener(
+        "scroll",
+        () => {
+          if (container._settingsSpringActiveY || container._settingsSpringActiveX) {
+            return;
+          }
+          updateSettingsScrollIndicators(container);
+        },
+        {
+          passive: true
+        }
+      );
     }
     updateSettingsScrollIndicatorsSoon(container);
   });
@@ -285,17 +190,11 @@ export async function fetchAccountSyncOverview() {
 
 export function getVisibleSections(model) {
   const isPrimaryProfileActive = String(model?.activeProfileId || "1") === "1";
-  const isEssential = model?.experience?.mode === "ESSENTIAL";
   return SECTION_META.filter((section) => {
     if (section.hideFromNav) {
       return false;
     }
     if (section.id === "plugins" && !arePluginsSupported()) {
-      return false;
-    }
-    // Android keeps Fusion/stream presentation controls inside the advanced
-    // part of Layout, which is not exposed in Essential mode.
-    if (isEssential && section.id === "streams") {
       return false;
     }
     if (section.id === "account" || section.id === "profiles") {

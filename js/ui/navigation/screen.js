@@ -1,9 +1,4 @@
-import {
-  focusRouteEntry,
-  focusWithoutScroll,
-  revealVidaaDirectionalFocus,
-  scheduleVidaaViewportRestore
-} from "./vidaaFocus.js";
+import { focusWithoutScroll } from "./focusWithoutScroll.js";
 
 export const ScreenUtils = {
   // Micro-fade for fast-path TVs: returns the full enter class on capable
@@ -15,9 +10,6 @@ export const ScreenUtils = {
       return "";
     }
     return this.shouldSkipRouteEnter(host) ? " tizen-fade-enter" : fullClass;
-  },
-  isTizenFastPath(host = null) {
-    return this.shouldSkipRouteEnter(host);
   },
   shouldSkipRouteEnter(host = null) {
     try {
@@ -45,7 +37,6 @@ export const ScreenUtils = {
     if (container.style.display !== "block") {
       container.style.display = "block";
     }
-    scheduleVidaaViewportRestore();
   },
 
   hide(container) {
@@ -84,7 +75,7 @@ export const ScreenUtils = {
       return;
     }
     first.classList.add("focused");
-    focusRouteEntry(first);
+    first.focus();
   },
 
   moveFocus(container, direction, selector = ".focusable") {
@@ -92,7 +83,7 @@ export const ScreenUtils = {
       return;
     }
     const list = Array.from(container?.querySelectorAll(selector) || []);
-    const current = container?.querySelector(`${selector}.focused`);
+    const current = list.find((node) => node.classList.contains("focused")) || null;
     if (!list.length || !current) {
       return;
     }
@@ -123,7 +114,7 @@ export const ScreenUtils = {
       return;
     }
 
-    const current = container?.querySelector(`${selector}.focused`) || list[0];
+    const current = list.find((node) => node.classList.contains("focused")) || list[0];
     if (!current.classList.contains("focused")) {
       list.forEach((node) => node.classList.remove("focused"));
       current.classList.add("focused");
@@ -224,7 +215,6 @@ export const ScreenUtils = {
     current.classList.remove("focused");
     target.classList.add("focused");
     focusWithoutScroll(target);
-    revealVidaaDirectionalFocus(target);
   },
 
   handleDpadNavigation(event, container, selector = ".focusable") {

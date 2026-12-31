@@ -25,6 +25,17 @@ const entry = (id, type, language, codec, ietf = "") =>
       ...(ietf ? [element("22b59d", ietf)] : [])
     ])
   );
+const namedEntry = (id, type, language, codec, name) =>
+  element(
+    "ae",
+    Buffer.concat([
+      number("d7", id),
+      number("83", type),
+      element("86", codec),
+      element("536e", name),
+      element("22b59c", language)
+    ])
+  );
 const video = entry(1, 1, null, "V_MPEGH/ISO/HEVC");
 const czech = entry(2, 2, "cze", "A_EAC3");
 const english = entry(3, 2, "eng", "A_EAC3");
@@ -98,6 +109,26 @@ assert.deepEqual(
   parseMatroskaTracks(fixture([czech, czech])),
   [],
   "duplicate track IDs are rejected"
+);
+const latin1Tracks = parseMatroskaTracks(
+  fixture([
+    namedEntry(1, 2, "hun", "A_AC3", Buffer.from("Magyar 5.1")),
+    namedEntry(
+      2,
+      17,
+      "hun",
+      "S_TEXT/UTF8",
+      Buffer.from([...Buffer.from("Magyar "), 0xe9, ...Buffer.from("s")])
+    )
+  ])
+);
+assert.deepEqual(
+  latin1Tracks.map(({ id, type, name, language }) => ({ id, type, name, language })),
+  [
+    { id: 1, type: "audio", name: "Magyar 5.1", language: "hun" },
+    { id: 2, type: "subtitle", name: "Magyar \uFFFDs", language: "hun" }
+  ],
+  "a non-UTF-8 track name is replaced like Android, not fatal for the whole list"
 );
 for (let end = 0; end < bytes.length; end += 1) {
   assert.deepEqual(parseMatroskaTracks(bytes.subarray(0, end)), [], `truncated header at ${end}`);
@@ -541,6 +572,57 @@ assert.deepEqual(
   tracks,
   "read the second chunk when Tracks follows a large attachment"
 );
+
+// ASS styles can make the indexed Tracks element itself outgrow one chunk (#2492).
+const fetchIndexedTracks = async (stylesLength, tail = null) => {
+  const styles = element("ec", Buffer.alloc(10000));
+  const payload = Buffer.concat([
+    video,
+    czech,
+    ...Array.from({ length: Math.ceil(stylesLength / styles.length) }, () => styles),
+    entry(3, 17, "eng", "S_TEXT/ASS")
+  ]);
+  const size = Buffer.alloc(8);
+  size.writeUInt32BE(payload.length, 4);
+  size[0] = 1;
+  const largeTracks = Buffer.concat([Buffer.from("1654ae6b", "hex"), size, payload]);
+  ranges = [];
+  globalThis.fetch = async (_url, options) => {
+    ranges.push(options.headers.Range);
+    if (ranges.length === 1) return reply(indexedHeader);
+    if (ranges.length === 3 && tail) return tail;
+    const [, from, to] = /bytes=(\d+)-(\d+)/.exec(options.headers.Range);
+    return reply(
+      largeTracks.subarray(from - absoluteTracks, to - absoluteTracks + 1),
+      206,
+      `bytes ${from}-${to}/5000000`
+    );
+  };
+  const result = await fetchMatroskaTracks("https://example.test/large-tracks.mkv");
+  return { result, end: absoluteTracks + largeTracks.length - 1 };
+};
+const largeTracks = await fetchIndexedTracks(512 * 1024);
+assert.deepEqual(
+  largeTracks.result.map(({ id, type, codec }) => ({ id, type, codec })),
+  [
+    { id: 2, type: "audio", codec: "A_EAC3" },
+    { id: 3, type: "subtitle", codec: "S_TEXT/ASS" }
+  ],
+  "read an indexed Tracks element larger than the first chunk to its end"
+);
+assert.deepEqual(
+  ranges,
+  [
+    "bytes=0-65535",
+    `bytes=${absoluteTracks}-${absoluteTracks + 65535}`,
+    `bytes=${absoluteTracks + 65536}-${largeTracks.end}`
+  ],
+  "request only the missing part of the element"
+);
+assert.deepEqual((await fetchIndexedTracks(1024 * 1024)).result, []);
+assert.equal(ranges.length, 2, "an element over the safety limit is not downloaded");
+assert.deepEqual((await fetchIndexedTracks(512 * 1024, reply(bytes, 200))).result, []);
+assert.equal(ranges.length, 3, "a full-file response is never consumed for the rest");
 globalThis.fetch = originalFetch;
 console.log(
   "Indexed MKV Tracks: bounded offset, Cluster bypass, bad range and invalid target checks passed"
@@ -550,6 +632,7 @@ const { createPlayerScreenMethods11 } =
   await import("../js/ui/screens/player/playerScreenMethods-11-release-current-engine-fs-stream-best-effort.js");
 const gateScreen = {
   ...createPlayerScreenMethods11(),
+  getCurrentStreamCandidate: () => null,
   getTrackProbeUrl: () => "https://example.test/gate.mkv",
   isCurrentSourceAdaptiveManifest: () => false
 };

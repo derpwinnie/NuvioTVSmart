@@ -1,5 +1,4 @@
 import { stopMdbListAuthorization } from "./settingsMdbListAccount.js";
-/* eslint-disable no-unused-vars */
 import * as internals from "./settingsScreenContext.js";
 
 export function createSettingsScreenMethods15() {
@@ -14,6 +13,10 @@ export function createSettingsScreenMethods15() {
       this.mediaServersView = null;
       this.mediaServerError = null;
       this.stopTrackingWork?.();
+      this.networkSpeedTestAbortController?.abort?.();
+      this.networkSpeedTestAbortController = null;
+      this.streamSpeedTestAbortController?.abort?.();
+      this.streamSpeedTestAbortController = null;
       this.isMounted = false;
       this.settingsMountToken = (this.settingsMountToken || 0) + 1;
       this.memberAccessUnsubscribe?.();
@@ -51,8 +54,17 @@ export function createSettingsScreenMethods15() {
       this.appearanceThemeFocusKey = null;
       this.integrationView = "hub";
       this.expandedSections = {};
+      this.usenetTune?.cleanup?.();
+      this.usenetTune = null;
+      this.usenetStatsUnsubscribe?.();
+      this.usenetStatsUnsubscribe = null;
+      if (this.__usenetStatsRefreshTimer) {
+        clearTimeout(this.__usenetStatsRefreshTimer);
+        this.__usenetStatsRefreshTimer = null;
+      }
       this.optionDialog = null;
       this.textDialog = null;
+      this.mdbReorderSession = null;
       this.dialogFocusIndex = 0;
       this.sidebarExpanded = false;
       this.pillIconOnly = false;

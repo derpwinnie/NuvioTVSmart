@@ -1,11 +1,14 @@
+import { ARTWORK_BASE_MARKUP, ARTWORK_EDGE_MARKUP } from "../../components/artworkBackground.js";
+import { detailBackgroundClass } from "./detailArtworkBackground.js";
 import { hasWatchProgressStarted, isWatchProgressCompleted } from "../../../domain/model/watchProgress.js";
-import { detailShuffleSettings } from "./detailEpisodeShuffle.js";
-/* eslint-disable no-unused-vars */
+import { canShuffleDetailEpisodes, detailShuffleSettings } from "./detailEpisodeShuffle.js";
 import * as internals from "./metaDetailsScreenContext.js";
 
 export function createMetaDetailsScreenMethods07() {
   const {
     ScreenUtils,
+    getReleasedMainEpisodes,
+    isSeriesType,
     LayoutPreferences,
     showStandardDetailRatings,
     formatHeroRuntime,
@@ -105,7 +108,7 @@ export function createMetaDetailsScreenMethods07() {
         playLabel: nextEpisodeLabel,
         creditLine,
         creditPrefix,
-        showWatchedButton: false
+        showWatchedButton: isSeriesType(meta.type || this.params?.itemType) && getReleasedMainEpisodes(meta).length > 0
       });
     },
     getSeriesHeroPlayLabel() {
@@ -117,6 +120,10 @@ export function createMetaDetailsScreenMethods07() {
         return season >= 0 && episode > 0
           ? t("detail.resumeEpisodeShort", { season, episode }, "Resume S{{season}}E{{episode}}")
           : t("detail.resume", {}, "Resume");
+      }
+      if (this.nextEpisodeToWatch && !this.watchedEpisodeKeys?.size) {
+        const { season, episode } = this.nextEpisodeToWatch;
+        return `${t("detail.play", {}, "Play")} S${season} E${episode}`;
       }
       return this.nextEpisodeToWatch
         ? t(
@@ -144,13 +151,15 @@ export function createMetaDetailsScreenMethods07() {
       if (!this.isTrailerPlaying) {
         return "";
       }
-      const mode = this.trailerPlaybackMode === "autoplay" ? "autoplay" : "manual";
-      return ` detail-trailer-active detail-trailer-${mode}${this.trailerVisualReady ? " detail-trailer-ready" : ""}`;
+      const mode = ["autoplay", "background"].includes(this.trailerPlaybackMode) ? this.trailerPlaybackMode : "manual";
+      // "active" is the full-screen trailer that hides the page; a background trailer only replaces the backdrop.
+      return `${mode === "background" ? "" : " detail-trailer-active"} detail-trailer-${mode}${this.trailerVisualReady ? " detail-trailer-ready" : ""}`;
     },
     renderSeriesLayout(meta) {
       const backdrop = resolveDetailBackdropUrl(meta);
       const heroMarkup = this.renderSeriesHeroMarkup(meta);
       const detailDirectionClass = isRtlDetailLocale() ? " detail-rtl" : "";
+      const artworkClass = detailBackgroundClass();
       if (!this.selectedRatingSeason || !this.seriesRatingsBySeason?.[this.selectedRatingSeason]) {
         this.selectedRatingSeason = this.selectedSeason || this.episodes?.[0]?.season || 1;
       }
@@ -158,12 +167,14 @@ export function createMetaDetailsScreenMethods07() {
       const commentsMarkup = this.renderStandaloneCommentsSection();
       const companyMarkup = this.renderCompanySections(meta);
 
+      const safeBackdrop = backdrop ? escapeAttribute(backdrop.replace(/'/g, "%27")) : "";
       this.container.innerHTML = `
-          <div class="series-detail-shell${detailDirectionClass}${this.getTrailerShellStateClasses()}">
-            <div class="series-detail-backdrop" data-backdrop-url="${escapeAttribute(backdrop || "")}"${backdrop ? ` style="background-image:url('${backdrop.replace(/'/g, "%27")}')"` : ""}></div>
+          <div class="series-detail-shell${detailDirectionClass}${artworkClass}${this.getTrailerShellStateClasses()}">
+            ${artworkClass ? ARTWORK_BASE_MARKUP : ""}
+            <div class="series-detail-backdrop" data-backdrop-url="${escapeAttribute(backdrop || "")}"${safeBackdrop ? ` style="background-image:url('${safeBackdrop}')"` : ""}></div>
             <div class="detail-trailer-layer"></div>
             <div class="detail-trailer-loading-spinner" aria-hidden="true">${renderLoadingIndicator({ className: "player-loading-spinner-ring" })}</div>
-            <div class="series-detail-vignette"></div>
+            <div class="series-detail-vignette">${artworkClass ? ARTWORK_EDGE_MARKUP : ""}</div>
             <div class="detail-bottom-shadow"></div>
 
             <div class="series-detail-content">
@@ -214,11 +225,13 @@ export function createMetaDetailsScreenMethods07() {
       this.updateRenderedDetailSections(this.meta);
     },
     renderHeroSection({ meta, playLabel, creditLine = "", creditPrefix = "", showWatchedButton = false }) {
+      const shuffleSettings = LayoutPreferences.get().randomEpisodeEnabled ? detailShuffleSettings(this) : null;
+      const showShuffleButton = Boolean(shuffleSettings && canShuffleDetailEpisodes(this, shuffleSettings));
       const heroTitle = meta.name || "Untitled";
       const heroDescription = meta.description || t("detail.noDescription", {}, "No description.");
       const logoOrTitle = meta.logo
-        ? `<img src="${meta.logo}" class="series-detail-logo" alt="${escapeHtml(meta.name || "logo")}" decoding="async" fetchpriority="high" />`
-        : `<h1 class="series-detail-title" dir="${contentTextDirection(heroTitle)}">${escapeHtml(heroTitle)}</h1>`;
+        ? `<img src="${escapeAttribute(meta.logo)}" class="series-detail-logo" alt="${escapeHtml(meta.name || "logo")}" decoding="async" fetchpriority="high" />`
+        : `<h1 class="series-detail-title">${escapeHtml(heroTitle)}</h1>`;
       const externalRatings = this.renderExternalRatingsRow(meta);
       const trailerSource = this.trailerSource || resolveTrailerSource(meta);
       const hasTrailerCandidate = Boolean(trailerSource);
@@ -246,12 +259,13 @@ export function createMetaDetailsScreenMethods07() {
                   <span class="series-btn-icon">${renderPlayGlyph()}</span>
                   <span>${escapeHtml(playLabel)}</span>
                 </button>
-                ${LayoutPreferences.get().randomEpisodeEnabled && ["series", "tv"].includes(String(this.params?.itemType || meta.type).toLowerCase()) ? `<button class="series-secondary-btn focusable" data-action="shuffleEpisodes" aria-label="${escapeAttribute(t("random_episode_title"))}">${escapeHtml(t(detailShuffleSettings(this).enabled ? (detailShuffleSettings(this).includeWatched ? "shuffle_enabled_all" : "shuffle_enabled_unwatched") : "random_episode_title"))}</button>` : ""}
+                ${showShuffleButton ? `<button class="series-secondary-btn focusable" data-action="shuffleEpisodes" aria-label="${escapeAttribute(t("random_episode_title"))}">${escapeHtml(t(shuffleSettings.enabled ? (shuffleSettings.includeWatched ? "shuffle_enabled_all" : "shuffle_enabled_unwatched") : "random_episode_title"))}</button>` : ""}
                 ${this.getActiveResumeProgress() ? `<button class="series-secondary-btn focusable" data-action="playFromBeginning">${escapeHtml(t("detail.playFromBeginning", {}, "Play from Beginning"))}</button>` : ""}
                 <button class="series-circle-btn focusable${this.isSavedInLibrary ? " is-library-selected" : ""}" data-action="toggleLibrary">
                   ${renderLibraryGlyph(this.isSavedInLibrary)}
                 </button>
                 ${showWatchedButton ? `<button class="series-circle-btn focusable${this.isMarkedWatched ? " is-selected" : ""}" data-action="toggleWatched" aria-label="${escapeAttribute(this.isMarkedWatched ? t("common.markUnwatched", {}, "Mark Unwatched") : t("common.markWatched", {}, "Mark Watched"))}">${renderWatchedGlyph(this.isMarkedWatched)}</button>` : ""}
+                ${this.renderRatingButton()}
                 ${trailerButton}
               </div>
               ${this.renderResumeIndicator()}

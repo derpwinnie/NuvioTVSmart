@@ -1,5 +1,6 @@
-import { access, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -7,6 +8,11 @@ import { readAppMetadata, syncVersionFiles } from "./appMetadata.mjs";
 import { compatibilityPolicy } from "./compatibilityPolicy.mjs";
 import { runWebOsToolsBinary } from "./aresCli.mjs";
 import { pruneCssFileForPlatform } from "./pruneCssForPlatform.mjs";
+import { buildWebOsUiPlaneBootScript, buildWebOsUiPlaneCss } from "./webosUiPlaneCss.mjs";
+
+const { prepatchWebOsMediaRuntimeCode } = createRequire(import.meta.url)(
+  "../services/webos/src/serverHost.js"
+);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -18,7 +24,7 @@ const appStageDir = path.join(stagingDir, "app");
 const serviceStageDir = path.join(stagingDir, "space.nuvio.webos.service");
 const pluginServiceStageDir = path.join(stagingDir, "space.nuvio.webos.plugin.service");
 
-const appName = "Nuvio TV";
+const appName = "Nuvio";
 // LG recommends uploading two packages: 1920x1080 for UHD models and 1280x720
 // for Full HD models, whose graphics canvas stops at 1280x720.
 const DEFAULT_RESOLUTION = "1920x1080";
@@ -32,9 +38,17 @@ const webOsRuntimeScriptPath = "assets/libs/webOSTV.js";
 async function assertDistExists() {
   try {
     await access(path.join(distDir, "app.bundle.js"), fsConstants.R_OK);
+    await access(path.join(distDir, "app.bundle.legacy.js"), fsConstants.R_OK);
+    await access(path.join(distDir, "core-js.legacy.bundle.js"), fsConstants.R_OK);
     await access(path.join(distDir, "appinfo.json"), fsConstants.R_OK);
   } catch {
     throw new Error(`Build output not found at ${distDir}. Run "npm run build" first.`);
+  }
+  const chunkEntries = await readdir(path.join(distDir, "chunks")).catch(() => []);
+  if (!chunkEntries.some((name) => name.endsWith(".js"))) {
+    throw new Error(
+      `Route chunks not found in ${path.join(distDir, "chunks")}. Run "npm run build" first.`
+    );
   }
 }
 
@@ -147,35 +161,38 @@ async function resolveWebOsScriptPath(targetDir) {
   return webOsRuntimeScriptPath;
 }
 
-function buildWebOsIndexHtml({ webOsScriptPath = "" } = {}) {
+function buildWebOsIndexHtml({ resolution, webOsScriptPath = "" } = {}) {
   const webOsScriptTag = webOsScriptPath ? `  <script src="${webOsScriptPath}"></script>\n` : "";
   const compatibilityOptions = JSON.stringify({
     platform: "webos",
     minVersion: Number.parseInt(compatibilityPolicy.webOsRequiredVersion, 10),
-    minChrome: compatibilityPolicy.webOsChromiumVersion,
-    requiredLabel: `LG webOS ${compatibilityPolicy.webOsRequiredVersion}+ · Chromium ${compatibilityPolicy.webOsChromiumVersion}+ (${compatibilityPolicy.webOsSupportYear}+)`
+    minChrome: compatibilityPolicy.legacyChromiumVersion,
+    requiredLabel: `LG webOS ${compatibilityPolicy.webOsRequiredVersion}+ · Chromium ${compatibilityPolicy.legacyChromiumVersion}+ (${compatibilityPolicy.webOsSupportYear}+)`
   });
 
   return `<!DOCTYPE html>
-<html lang="en" class="no-flex-gap no-css-math no-backdrop-filter no-aspect-ratio">
+<html lang="en" class="no-flex-gap no-css-grid no-css-math no-backdrop-filter no-aspect-ratio">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="X-UA-Compatible" content="IE=edge" />
   <title>${appName}</title>
+  <link rel="preload" as="image" href="assets/brand/ic_splash_logo.webp" />
+  <script src="assets/runtime/webos-timezone-shim.js"></script>
   <script src="assets/runtime/legacy-features.js"></script>
-  <link rel="stylesheet" href="css/bundle.css" />
+  <script>
+    ${buildWebOsUiPlaneBootScript()}
+  </script>
 </head>
 <body>
   <script src="boot-guard.js"></script>
-  <script src="core-js.bundle.js" onerror="window.NuvioBootGuard &amp;&amp; window.NuvioBootGuard.scriptFailed(this.src)"></script>
-  <script>window.__NUVIO_PLATFORM__ = "webos";</script>
+  <script>window.NuvioBootGuard.writeCoreJsScript(false);</script>
+  <script>window.__NUVIO_PLATFORM__ = "webos"; window.__NUVIO_WEBOS_RESOLUTION__ = ${JSON.stringify(resolution)};</script>
   <script>window.__NUVIO_WEBOS_PLUGIN_SERVICE_ENABLED__ = true; window.__NUVIO_WEBOS_PLUGIN_SERVICE_ID__ = "${webOsPluginServiceId}";</script>
   <script src="nuvio.env.js"></script>
-  <script src="assets/libs/qrcode-generator.js"></script>
 ${webOsScriptTag}  <script>
     window.NuvioBootGuard.runCompatibilityGate(${compatibilityOptions}, function startNuvioApp() {
-      window.NuvioBootGuard.loadScript("app.bundle.js");
+      window.NuvioBootGuard.loadScript(window.NuvioBootGuard.resolveAppBundle());
     });
   </script>
 </body>
@@ -186,7 +203,27 @@ ${webOsScriptTag}  <script>
 async function stageApp(resolution) {
   const { version } = await readAppMetadata();
   await cp(distDir, appStageDir, { recursive: true });
-  await pruneCssFileForPlatform(path.join(appStageDir, "css", "bundle.css"), "webos");
+  // libass is only used on Samsung TVs so far.
+  await rm(path.join(appStageDir, "assets", "libs", "jassub"), { recursive: true });
+  // Only Chromium 56 to 65 plays the intro from the JPEG sheets, and no webOS ships it.
+  const brandDir = path.join(appStageDir, "assets", "brand");
+  for (const name of await readdir(brandDir)) {
+    if (/^splash\w*\.jpg$/.test(name)) await rm(path.join(brandDir, name));
+  }
+  // The mirrored stylesheet of right-to-left languages gets the same variants.
+  for (const suffix of ["", "-rtl"]) {
+    const bundleCssPath = path.join(appStageDir, "css", `bundle${suffix}.css`);
+    const planeCssPath = path.join(appStageDir, "css", `bundle-plane${suffix}.css`);
+    await pruneCssFileForPlatform(bundleCssPath, "webos");
+    await writeFile(
+      planeCssPath,
+      await buildWebOsUiPlaneCss(await readFile(bundleCssPath, "utf8"), {
+        from: bundleCssPath,
+        to: planeCssPath
+      }),
+      "utf8"
+    );
+  }
 
   const appInfoPath = path.join(appStageDir, "appinfo.json");
   const appInfo = JSON.parse(await readFile(appInfoPath, "utf8"));
@@ -231,7 +268,7 @@ async function stageApp(resolution) {
   const webOsScriptPath = await resolveWebOsScriptPath(appStageDir);
   await writeFile(
     path.join(appStageDir, "index.html"),
-    buildWebOsIndexHtml({ webOsScriptPath }),
+    buildWebOsIndexHtml({ resolution, webOsScriptPath }),
     "utf8"
   );
 }
@@ -262,21 +299,38 @@ async function stageService() {
       `${JSON.stringify(servicesManifest, null, 2)}\n`,
       "utf8"
     ),
+    readFile(path.join(webOsServiceSourceDir, "runtime", "media-http.cjs"), "utf8").then((code) =>
+      writeFile(
+        path.join(serviceStageDir, "runtime", "media-http.cjs"),
+        prepatchWebOsMediaRuntimeCode(code, "media-http.cjs"),
+        "utf8"
+      )
+    ),
     cp(
-      path.join(webOsServiceSourceDir, "runtime", "media-http.cjs"),
-      path.join(serviceStageDir, "runtime", "media-http.cjs")
-    )
+      path.join(rootDir, "services", "tizen", "runtime", "usenet-provider-tune.cjs"),
+      path.join(serviceStageDir, "runtime", "usenet-provider-tune.cjs")
+    ),
+    cp(path.join(rootDir, "services", "plugin-ca.pem"), path.join(serviceStageDir, "plugin-ca.pem"))
   ]);
 
   await build({
     entryPoints: [path.join(webOsServiceSourceDir, "src", "index.js")],
-    outfile: path.join(serviceStageDir, "src", "index.js"),
+    outfile: path.join(serviceStageDir, "src", "media-service.js"),
     bundle: true,
     platform: "node",
     format: "cjs",
     target: [`node${compatibilityPolicy.webOsServiceNodeVersion}`],
     external: ["webos-service"],
     logLevel: "silent"
+  });
+  await build({
+    entryPoints: [path.join(webOsServiceSourceDir, "src", "entry.js")],
+    outfile: path.join(serviceStageDir, "src", "index.js"),
+    platform: "node",
+    bundle: true,
+    format: "cjs",
+    target: ["es5"],
+    external: ["webos-service", "./media-service.js"]
   });
 }
 
@@ -301,13 +355,19 @@ async function stagePluginService() {
     )
   ]);
 
+  // The bundled HTTP client resolves its legacy TLS roots relative to __dirname.
+  await cp(
+    path.join(rootDir, "services", "plugin-ca.pem"),
+    path.join(pluginServiceStageDir, "src", "plugin-ca.pem")
+  );
+
   await build({
     entryPoints: [path.join(webOsPluginServiceSourceDir, "src", "index.js")],
     outfile: path.join(pluginServiceStageDir, "src", "index.js"),
     bundle: true,
     platform: "node",
     format: "cjs",
-    target: [`node${compatibilityPolicy.webOsServiceNodeVersion}`],
+    target: ["es5"],
     external: ["webos-service"],
     logLevel: "silent"
   });

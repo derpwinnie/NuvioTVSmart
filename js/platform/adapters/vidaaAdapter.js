@@ -1,51 +1,10 @@
 import { isBackEvent, normalizeKeyEvent } from "../sharedKeys.js";
-import { getVidaaGlyphSupport, startVidaaGlyphSupport } from "../vidaa/vidaaGlyphSupport.js";
 import {
   installVidaaKeyboardFix,
   isVidaaTextInputEditingActive,
   handleVidaaTextInputKey,
   getVidaaTextInputKeyCode
 } from "../vidaa/vidaaKeyboard.js";
-
-// Preserve the optional HTTP-domain compatibility call without registering
-// unrelated services at startup. A completed call does not prove TV permission.
-export function registerVidaaHttpMediaDomain(url, root = globalThis) {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" || typeof root.Hisense_AddInsecureDomain !== "function") {
-      return;
-    }
-    root.Hisense_AddInsecureDomain(parsed.hostname);
-  } catch (_) {
-    // Missing permissions or unsupported firmware must not abort playback.
-  }
-}
-
-// Match the installed TV app canvas; navigation scrolls inside each screen.
-function applyVidaaViewport() {
-  const documentRef = globalThis.document;
-  if (!documentRef?.head) return;
-
-  let viewport = documentRef.querySelector("meta[name='viewport']");
-  if (!viewport) {
-    viewport = documentRef.createElement("meta");
-    viewport.name = "viewport";
-    documentRef.head.appendChild(viewport);
-  }
-
-  viewport.setAttribute(
-    "content",
-    "width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
-  );
-  documentRef.documentElement?.classList?.add("vidaa-tv");
-  documentRef.body?.classList?.add("vidaa-tv");
-
-  try {
-    globalThis.dispatchEvent?.(new Event("resize"));
-  } catch (_) {
-    // Ignore resize dispatch failure
-  }
-}
 
 // VIDAA's official WebApp mapping is VK_BACK_SPACE = 8. The remaining
 // values are compatibility fallbacks seen in hosted-browser/TV firmware paths
@@ -54,18 +13,21 @@ const VIDAA_BACK_CODES = [8, 461, 10009, 27];
 
 export const vidaaAdapter = {
   name: "vidaa",
-  nativeTextInput: true,
-  isNativeTextInputEditingActive: isVidaaTextInputEditingActive,
   handleTextInputKey: handleVidaaTextInputKey,
 
   init() {
-    applyVidaaViewport();
+    globalThis.document?.documentElement?.classList?.add("vidaa-tv");
     installVidaaKeyboardFix();
-    // No emoji/symbol font on VIDAA: check what draws, load ours if needed.
-    void startVidaaGlyphSupport();
   },
 
   exitApp() {
+    if (
+      globalThis.location?.pathname === "/smart/index.html" &&
+      globalThis.__NUVIO_VIDAA_PREVIEW__
+    ) {
+      globalThis.location.replace("/");
+      return;
+    }
     try {
       if (typeof globalThis.Hisense_Exit === "function") {
         globalThis.Hisense_Exit();
@@ -109,6 +71,10 @@ export const vidaaAdapter = {
       normalized.originalKeyCode = normalized.keyCode;
     }
     normalized.isBack = this.isBackEvent(event);
+    if (normalized.keyCode === 463) {
+      normalized.keyName = "MediaPlayPause";
+      normalized.keyCode = 10252;
+    }
     // Route channel seek shortcuts through Nuvio's normal media controls.
     // The adapter must not manipulate a video behind an open menu or dialog.
     if (normalized.keyCode === 427 || normalized.keyCode === 428) {
@@ -135,8 +101,7 @@ export const vidaaAdapter = {
       dashJs: Boolean(globalThis.dashjs?.MediaPlayer),
       nativeVideo: true,
       webosAvplay: false,
-      tizenAvplay: false,
-      glyphs: getVidaaGlyphSupport()
+      tizenAvplay: false
     };
   },
 
@@ -146,9 +111,5 @@ export const vidaaAdapter = {
       videoElement.setAttribute("playsinline", "true");
       videoElement.setAttribute("webkit-playsinline", "true");
     } catch (_) {}
-  },
-
-  prepareMediaRequest(url) {
-    registerVidaaHttpMediaDomain(url);
   }
 };

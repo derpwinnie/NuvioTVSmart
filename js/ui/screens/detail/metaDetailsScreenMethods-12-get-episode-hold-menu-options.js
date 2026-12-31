@@ -1,10 +1,40 @@
+import { ListPickerDialog } from "../../components/listPickerDialog.js";
 import { getPosterListPickerOptions } from "../../components/posterOptionsMenu.js";
-/* eslint-disable no-unused-vars */
+import { TrackingRatings } from "../../../core/tracking/trackingRatings.js";
+import { membershipHasSavedItemForSource } from "../../../core/tracking/trackingLibraryMembership.js";
+import { formatRating } from "../../components/ratingDialog.js";
+import { SimklSyncService } from "../../../data/repository/simklSyncService.js";
+import { SimklAuthService } from "../../../data/repository/simklAuthService.js";
+import { episodeOptionsOverlay } from "../../components/episodeOptionsOverlay.js";
 import * as internals from "./metaDetailsScreenContext.js";
+import { seasonDisplayName } from "./seasonNavigation.js";
 
 export function createMetaDetailsScreenMethods12() {
-  const { libraryRepository, NuvioDialog, isWatchProgressInProgress, t, resolveMetaImdbId, resolveMetaTmdbId, resolveMetaTraktId } =
-    internals;
+  const {
+    libraryRepository,
+    NuvioDialog,
+    isWatchProgressInProgress,
+    t,
+    resolveMetaImdbId,
+    resolveMetaTmdbId,
+    resolveMetaTraktId,
+    resolveEpisodeImdbRating
+  } = internals;
+  const simklRewatchInfo = (screen, episode) => {
+    if (!SimklAuthService.isAuthenticated()) return { active: false, rewatched: false };
+    const item = {
+      contentId: screen.params?.itemId || screen.meta?.id || "",
+      contentType: "series",
+      title: screen.meta?.name || screen.params?.fallbackTitle || "",
+      imdbId: resolveMetaImdbId(screen.meta, screen.params),
+      tmdbId: resolveMetaTmdbId(screen.meta, screen.params)
+    };
+    const info = SimklSyncService.rewatchedEpisodesForItem(item);
+    return {
+      active: Boolean(SimklSyncService.activeRewatchRunForItem(item)),
+      rewatched: info.episodes.has(`${Number(episode.season || 0)}:${Number(episode.episode || 0)}`)
+    };
+  };
 
   return {
     getEpisodeHoldMenuOptions() {
@@ -14,22 +44,43 @@ export function createMetaDetailsScreenMethods12() {
       }
       const watched = this.isEpisodeMarkedWatched(episode);
       const seasonFullyWatched = this.isSeasonFullyWatched(episode.season);
-      const options = [
-        {
+      const rewatch = simklRewatchInfo(this, episode);
+      const options = [];
+      if (watched && rewatch.active) {
+        options.push({
+          action: rewatch.rewatched ? "unmarkRewatched" : "markRewatched",
+          label: rewatch.rewatched
+            ? t("episodes_mark_not_rewatched", {}, "Mark as not rewatched")
+            : t("episodes_mark_rewatched", {}, "Mark as rewatched")
+        });
+      }
+      if (!rewatch.rewatched) {
+        options.push({
           action: "toggleWatched",
           label: watched ? t("episodes_mark_unwatched", {}, "Mark as unwatched") : t("episodes_mark_watched", {}, "Mark as watched")
-        },
-        {
-          action: seasonFullyWatched ? "markSeasonUnwatched" : "markSeasonWatched",
-          label: seasonFullyWatched
-            ? t("episodes_mark_season_unwatched", {}, "Mark season as unwatched")
-            : t("episodes_mark_season_watched", {}, "Mark season as watched")
-        }
-      ];
+        });
+      }
+      options.push({
+        action: seasonFullyWatched ? "markSeasonUnwatched" : "markSeasonWatched",
+        label: seasonFullyWatched
+          ? t("episodes_mark_season_unwatched", {}, "Mark season as unwatched")
+          : t("episodes_mark_season_watched", {}, "Mark season as watched")
+      });
       if (this.getPreviousEpisodes(episode).length > 0) {
         options.push({
           action: "markPreviousWatched",
           label: t("episodes_mark_previous_watched", {}, "Mark previous episodes as watched")
+        });
+      }
+      // Android EpisodeOptionsOverlay: Rate episode / Rated N/10, before Play.
+      const ratingState = TrackingRatings.current(this.episodeRatingMedia(episode));
+      if (ratingState.provider) {
+        options.push({
+          action: "rateEpisode",
+          label:
+            ratingState.rating != null
+              ? t("rating_rated", [formatRating(ratingState.rating)], `Rated ${formatRating(ratingState.rating)}/10`)
+              : t("rating_rate_episode", {}, "Rate episode")
         });
       }
       const progress = this.getEpisodeMenuProgress(episode);
@@ -82,6 +133,7 @@ export function createMetaDetailsScreenMethods12() {
         title: this.meta?.name || this.params?.fallbackTitle || this.params?.itemId || "Untitled",
         poster: this.meta?.poster || null,
         background: this.meta?.background || this.meta?.landscapePoster || null,
+        logo: this.meta?.logo || null,
         description: this.meta?.description || "",
         releaseInfo: this.meta?.releaseInfo || "",
         imdbRating: this.meta?.imdbRating == null ? null : Number(this.meta.imdbRating),
@@ -94,14 +146,15 @@ export function createMetaDetailsScreenMethods12() {
       if (!item.itemId) {
         return false;
       }
-      const snapshot = await libraryRepository.getMembershipSnapshot(item).catch((error) => {
+      const sourceMode = await libraryRepository.getSourceMode().catch(() => "local");
+      const snapshot = await libraryRepository.getMembershipSnapshot(item, { sourceMode }).catch((error) => {
         console.warn("Detail library membership refresh failed", error);
         return null;
       });
       if (token !== this.detailLoadToken || mutationToken !== (this.libraryMembershipMutationToken || 0) || !this.container || !snapshot) {
         return false;
       }
-      const isSavedInLibrary = Object.values(snapshot.listMembership || {}).some(Boolean);
+      const isSavedInLibrary = membershipHasSavedItemForSource(snapshot.listMembership || {}, sourceMode);
       if (this.isSavedInLibrary === isSavedInLibrary) {
         return true;
       }
@@ -147,19 +200,27 @@ export function createMetaDetailsScreenMethods12() {
         preserveVerticalScroll: Boolean(descriptor.preserveVerticalScroll)
       });
     },
-    mountEpisodeHoldDialog() {
+    // reopened: back from the rating panel, where OK is not held down, so no Enter to swallow.
+    mountEpisodeHoldDialog({ focusIndex = 0, reopened = false } = {}) {
       const episode = this.getEpisodeHoldMenuEpisode();
       if (!episode) {
         return false;
       }
       const options = this.getEpisodeHoldMenuOptions();
       const focusRestore = this.getEpisodeFocusDescriptor(episode.id);
+      const rating = Number(resolveEpisodeImdbRating(episode, this.seriesRatingsBySeason));
+      const overlayRating = Number.isFinite(rating) && rating > 0 ? `${t("cd_imdb", {}, "IMDb")} ${rating.toFixed(1)}` : "";
+      const overlayTitle = episode.title || this.meta?.name || this.params?.fallbackTitle || this.params?.itemId || "Untitled";
       this.destroyDetailHoldDialog();
       this.detailHoldDialog = new NuvioDialog({
-        title: this.meta?.name || this.params?.fallbackTitle || this.params?.itemId || "Untitled",
-        subtitle: [`S${Number(episode.season || 0)}E${Number(episode.episode || 0)}`, episode.title || ""].filter(Boolean).join(" - "),
-        widthVw: 37.5,
-        suppressEnterUntilKeyUp: true,
+        ...episodeOptionsOverlay(episode, {
+          title: overlayTitle,
+          watched: Boolean(this.isEpisodeMarkedWatched(episode))
+        }),
+        suppressEnterUntilKeyUp: !reopened,
+        overlayRating,
+        onOverlayHorizontal: (step) => this.navigateEpisodeHoldMenu(step),
+        initialFocusIndex: focusIndex,
         buttons: options.map((option, index) => ({
           label: option.label,
           key: option.action,
@@ -179,6 +240,21 @@ export function createMetaDetailsScreenMethods12() {
       }).mount(document.body);
       return true;
     },
+    navigateEpisodeHoldMenu(step) {
+      const episode = this.getEpisodeHoldMenuEpisode();
+      if (!episode) return false;
+      const episodes = this.getSeasonEpisodes(episode.season);
+      const index = episodes.findIndex((entry) => String(entry?.id || "") === String(episode.id || ""));
+      const next = index >= 0 ? episodes[index + step] : null;
+      if (!next) return false;
+      const optionIndex = Number(this.episodeHoldMenu?.optionIndex || 0);
+      this.episodeHoldMenu = {
+        videoId: String(next.id || ""),
+        optionIndex,
+        episode: { ...next }
+      };
+      return this.mountEpisodeHoldDialog({ focusIndex: optionIndex, reopened: true });
+    },
     mountSeasonHoldDialog() {
       const season = this.getSeasonHoldMenuSeason();
       if (season == null) {
@@ -187,7 +263,9 @@ export function createMetaDetailsScreenMethods12() {
       const focusRestore = { selector: `.series-season-btn[data-season="${season}"]` };
       this.destroyDetailHoldDialog();
       this.detailHoldDialog = new NuvioDialog({
-        title: season === 0 ? t("episodes_specials", {}, "Specials") : t("detail.seasonLabel", { season }, "Season {{season}}"),
+        title:
+          seasonDisplayName(this.episodes, season) ??
+          (season === 0 ? t("episodes_specials", {}, "Specials") : t("detail.seasonLabel", { season }, "Season {{season}}")),
         subtitle: t("episodes_season_actions", {}, "Season actions"),
         widthVw: 37.5,
         suppressEnterUntilKeyUp: true,
@@ -268,24 +346,12 @@ export function createMetaDetailsScreenMethods12() {
       }
       const focusRestore = { selector: ".series-detail-actions [data-action='toggleLibrary']" };
       this.destroyDetailHoldDialog();
-      this.detailHoldDialog = new NuvioDialog({
+      this.detailHoldDialog = new ListPickerDialog({
         title: this.meta?.name || this.params?.fallbackTitle || "Untitled",
-        subtitle: t("detail_lists_subtitle", {}, "Choose which lists should include this title"),
         error: this.libraryListMenu.error || null,
-        widthVw: 52,
+        options: this.getLibraryListMenuOptions(),
         suppressEnterUntilKeyUp: true,
-        buttons: this.getLibraryListMenuOptions().map((option) => ({
-          label: option.label,
-          key: option.action,
-          selected: option.selected,
-          className: option.className,
-          checkPlacement: option.checkPlacement,
-          onAction: () => {
-            void this.activateHeroOptionsMenu(option.action);
-          }
-        })),
-        panelClassName: "poster-list-picker-dialog-panel",
-        actionsClassName: "poster-list-picker-actions",
+        onAction: (action) => void this.activateHeroOptionsMenu(action),
         onDismiss: () => {
           this.detailHoldDialog = null;
           this.libraryListMenu = null;

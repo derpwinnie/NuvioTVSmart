@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods69() {
@@ -65,14 +64,11 @@ export function createPlayerScreenMethods69() {
         if (this.subtitleFocusedRail === "language") {
           this.subtitleLanguageRailIndex = index;
           this.subtitleFocusedLanguageKey = this.getSubtitleLanguageRailItems()[index]?.key || SUBTITLE_LANGUAGE_OFF_KEY;
-          this.syncSubtitleOptionIndexForFocusedLanguage();
+          this.syncSubtitleOptionIndexForFocusedLanguage(this.subtitleFocusedLanguageKey);
         } else if (this.subtitleFocusedRail === "options") {
+          const displayLanguageKey = this.getSubtitleDisplayLanguageKey();
           this.subtitleOptionRailIndex = index;
-          this.rememberSubtitleOptionFocus(
-            this.getSelectedSubtitleLanguageKey(),
-            this.getSubtitleOptionsForLanguage(this.getSelectedSubtitleLanguageKey()),
-            index
-          );
+          this.rememberSubtitleOptionFocus(displayLanguageKey, this.getSubtitleOptionsForLanguage(displayLanguageKey), index);
         } else {
           this.subtitleStyleRailIndex = index;
           this.subtitleStyleControlSide =
@@ -170,21 +166,16 @@ export function createPlayerScreenMethods69() {
       return true;
     },
     onPointerSurfaceActivate(target) {
-      if (
-        !target ||
-        this.isExternalFrameMode() ||
-        this.isDialogOpen() ||
-        this.isStartupErrorVisible() ||
-        this.isPostPlayVisible() ||
-        this.controlsVisible
-      ) {
+      if (!target || this.isExternalFrameMode() || this.isDialogOpen() || this.isStartupErrorVisible() || this.isPostPlayVisible()) {
         return false;
       }
       const video = this.container?.querySelector?.("#videoPlayer");
       if (!video || (target !== video && target?.closest?.("#videoPlayer") !== video)) {
         return false;
       }
-      this.setControlsVisible(true, { focus: true });
+      // Android TV maps Select on the video surface to Play/Pause even before the
+      // controls are shown, and togglePause() reveals them. Match that for the pointer.
+      this.togglePause();
       return true;
     },
     onPointerFocus(target) {

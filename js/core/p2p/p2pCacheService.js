@@ -1,5 +1,7 @@
 import { Platform } from "../../platform/index.js";
+import { TizenCapabilities } from "../../platform/tizen/tizenCapabilities.js";
 import { TizenEngineFsService } from "../../platform/tizen/tizenEngineFsService.js";
+import { VegaTorrentService } from "./vegaTorrentService.js";
 import { requestWebOsCompanionService } from "../../platform/webos/webosCompanionService.js";
 
 const REQUEST_TIMEOUT_MS = 4000;
@@ -91,17 +93,18 @@ export function formatByteSize(value) {
 
 export const P2pCacheService = {
   /**
-   * Reads the live EngineFS cache state. The webOS runtime ships with caching
-   * disabled, so the UI keeps its cache rows disabled on that platform.
+   * Reads the live EngineFS cache state. Tizen < 5.0 (no EngineFS P2P) and the
+   * webOS runtime ship without cache controls, so keep them disabled there.
    */
   supportsCacheControls() {
-    return Platform.isTizen();
+    return VegaTorrentService.isAvailable() || TizenCapabilities.canUseP2p();
   },
 
   async getState() {
     if (!this.supportsCacheControls()) {
       return { supported: false, available: false };
     }
+    if (VegaTorrentService.isAvailable()) return VegaTorrentService.cacheState();
     let baseUrl = "";
     try {
       baseUrl = await resolveBaseUrl();
@@ -132,6 +135,8 @@ export const P2pCacheService = {
   },
 
   async setCacheSize(bytes) {
+    // Vega applies the stored size when the next torrent opens.
+    if (VegaTorrentService.isAvailable()) return true;
     const baseUrl = await resolveBaseUrl();
     if (!baseUrl) {
       return false;
@@ -144,6 +149,7 @@ export const P2pCacheService = {
   },
 
   async clearCache() {
+    if (VegaTorrentService.isAvailable()) return VegaTorrentService.clearCache();
     const baseUrl = await resolveBaseUrl();
     if (!baseUrl) {
       return { cleared: false, reclaimedBytes: 0 };

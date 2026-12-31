@@ -1,6 +1,7 @@
 import * as internals from "./homeScreenContext.js";
 import { isModernTvProfile } from "../../../platform/tvPerformancePolicy.js";
 import { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
+import { restoreHomeTrackScrollLeft } from "./homeRowWindow.js";
 
 function markCameraScrollActive(container) {
   if (!container || !isModernTvProfile(getTvRuntimePerformanceProfile())) return;
@@ -11,17 +12,38 @@ function clearCameraScrollActive(container) {
   container?.classList?.remove?.("is-camera-scrolling");
 }
 
+function getContainerMaxScroll(container, axis) {
+  return axis === "y"
+    ? Math.max(0, Number(container.scrollHeight || 0) - Number(container.clientHeight || 0))
+    : Math.max(0, Number(container.scrollWidth || 0) - Number(container.clientWidth || 0));
+}
+
+// First step of a scroll that starts inside an animation frame (startInFrame),
+// so the row already moves in the frame that paints the new focus.
+const SCROLL_FRAME_MS = 1000 / 60;
+// A longer frame is a stall, not motion: painting a new focus can take over
+// 100 ms on a 2018 Tizen set, longer than the whole tween. It counts as one frame.
+const SCROLL_STALL_MS = 50;
+
 export function createHomeScreenMethods02() {
-  const {
-    MODERN_HOME_CONSTANTS,
-    findHomeFocusIdentityMatch,
-    MODERN_CAMERA_PAN_EASING,
-    animateVidaaFocusScroll,
-    VIDAA_FOCUS_SCROLL_DURATION_MS,
-    settleVidaaHomeReturnFocus
-  } = internals;
+  const { MODERN_HOME_CONSTANTS, findHomeFocusIdentityMatch } = internals;
 
   return {
+    restoreTrackScrollStates(trackStates) {
+      const tracksByKey = new Map();
+      this.getNavigationTrackNodes().forEach((track) => {
+        const key = String(track.dataset.trackRowKey || "");
+        if (!tracksByKey.has(key)) {
+          tracksByKey.set(key, track);
+        }
+      });
+      Object.entries(trackStates || {}).forEach(([rowKey, scrollLeft]) => {
+        const track = tracksByKey.get(rowKey);
+        if (track) {
+          restoreHomeTrackScrollLeft(track, scrollLeft);
+        }
+      });
+    },
     restoreModernFocusState(focusState) {
       if (this.homeHoldFocusLocked || !focusState || this.layoutMode !== "modern") {
         return false;
@@ -32,12 +54,7 @@ export function createHomeScreenMethods02() {
         return false;
       }
 
-      Object.entries(focusState.trackStates || {}).forEach(([rowKey, scrollLeft]) => {
-        const track = this.getNavigationTrackNodes().find((node) => String(node.dataset.trackRowKey || "") === String(rowKey || ""));
-        if (track) {
-          track.scrollLeft = Number(scrollLeft || 0);
-        }
-      });
+      this.restoreTrackScrollStates(focusState.trackStates);
 
       const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
       viewport.scrollTop = Math.max(0, Math.min(maxScrollTop, Number(focusState.mainScrollTop || 0)));
@@ -55,10 +72,7 @@ export function createHomeScreenMethods02() {
         return false;
       }
 
-      this.setFocusedNode(target, { suppressDelegatedFocus: this.isVidaaHomeRuntime() && this.isRestoringFocusFromBack });
-      if (this.isVidaaHomeRuntime() && this.isRestoringFocusFromBack) {
-        settleVidaaHomeReturnFocus(this, target, viewport);
-      }
+      this.setFocusedNode(target);
       this.syncFocusedCollectionCardState();
       this.lastMainFocus = target;
       this.rememberMainRowFocus(target);
@@ -81,12 +95,7 @@ export function createHomeScreenMethods02() {
         return false;
       }
 
-      Object.entries(focusState.trackStates || {}).forEach(([rowKey, scrollLeft]) => {
-        const track = this.getNavigationTrackNodes().find((node) => String(node.dataset.trackRowKey || "") === String(rowKey || ""));
-        if (track) {
-          track.scrollLeft = Number(scrollLeft || 0);
-        }
-      });
+      this.restoreTrackScrollStates(focusState.trackStates);
 
       const maxScrollTop = Math.max(0, main.scrollHeight - main.clientHeight);
       main.scrollTop = Math.max(0, Math.min(maxScrollTop, Number(focusState.mainScrollTop || 0)));
@@ -111,10 +120,7 @@ export function createHomeScreenMethods02() {
         return false;
       }
 
-      this.setFocusedNode(target, { suppressDelegatedFocus: this.isVidaaHomeRuntime() && this.isRestoringFocusFromBack });
-      if (this.isVidaaHomeRuntime() && this.isRestoringFocusFromBack) {
-        settleVidaaHomeReturnFocus(this, target, main);
-      }
+      this.setFocusedNode(target);
       this.syncFocusedCollectionCardState();
       this.lastMainFocus = target;
       this.rememberMainRowFocus(target);
@@ -144,6 +150,33 @@ export function createHomeScreenMethods02() {
       this.scheduleFocusedPosterFlow(target);
       return true;
     },
+    trackScrollContainer(container) {
+      if (!container) {
+        return;
+      }
+      this.activeScrollAnimationContainers ||= new Set();
+      this.activeScrollAnimationContainers.add(container);
+    },
+    untrackScrollContainerIfIdle(container) {
+      if (!container || !this.activeScrollAnimationContainers) {
+        return;
+      }
+      const tweenState = this.scrollAnimations?.get?.(container);
+      const springState = this.springScrollAnimations?.get?.(container);
+      const hasTween = Boolean(tweenState?.x || tweenState?.y);
+      const hasSpring = Boolean(springState?.x?.raf || springState?.y?.raf);
+      if (!hasTween && !hasSpring) {
+        this.activeScrollAnimationContainers.delete(container);
+      }
+    },
+    cancelAllScrollAnimations() {
+      const containers = Array.from(this.activeScrollAnimationContainers || []);
+      containers.forEach((container) => {
+        this.cancelScrollAnimation(container, "x");
+        this.cancelScrollAnimation(container, "y");
+      });
+      this.activeScrollAnimationContainers?.clear?.();
+    },
     cancelScrollAnimation(container, axis = "x") {
       const map = this.scrollAnimations || (this.scrollAnimations = new WeakMap());
       const state = map.get(container);
@@ -163,21 +196,11 @@ export function createHomeScreenMethods02() {
       const stillAnimating = Boolean((state?.[otherKey] && state[otherKey] !== null) || springState?.[otherKey]?.raf);
       if (!stillAnimating) {
         clearCameraScrollActive(container);
+        this.activeScrollAnimationContainers?.delete?.(container);
       }
     },
     animateScroll(container, axis, targetValue, duration = 150, options = {}) {
       if (!container) {
-        return;
-      }
-      if (this.isVidaaHomeRuntime()) {
-        if (axis === "y") {
-          this.modernCameraFollowLastVerticalContainer = container;
-        } else {
-          this.modernCameraFollowLastHorizontalContainer = container;
-        }
-        animateVidaaFocusScroll(this, container, axis, targetValue, {
-          duration: Number(duration) > 0 ? VIDAA_FOCUS_SCROLL_DURATION_MS : 0
-        });
         return;
       }
       if (options?.mode === "spring") {
@@ -185,25 +208,25 @@ export function createHomeScreenMethods02() {
         return;
       }
       const property = axis === "y" ? "scrollTop" : "scrollLeft";
-      const max =
-        axis === "y"
-          ? Math.max(0, container.scrollHeight - container.clientHeight)
-          : Math.max(0, container.scrollWidth - container.clientWidth);
+      const max = getContainerMaxScroll(container, axis);
       const nextValue = Math.max(0, Math.min(max, Math.round(targetValue)));
       const key = axis === "y" ? "y" : "x";
-      if (this.shouldUseImmediateFocusScroll()) {
-        // Camera-follow callers must honor the same immediate policy as focus moves.
-        this.cancelScrollAnimation(container, axis);
-        container[property] = nextValue;
-        return;
-      }
+      const constrainedTween = this.shouldUseImmediateFocusScroll();
       const startValue = Number(container[property] || 0);
       if (Math.abs(startValue - nextValue) <= 1) {
+        this.cancelScrollAnimation(container, axis);
         container[property] = nextValue;
+        if (axis === "y") {
+          this.onHomeViewportVerticalScrollFrame?.(container, nextValue);
+        }
         return;
       }
       const prefersReducedMotion = globalThis?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-      const effectiveDuration = Math.max(0, Number(duration || 0));
+      // Constrained TVs cannot sustain the full spring on either axis, but
+      // still move smoothly with a short bounded tween (#2089, #2271).
+      const effectiveDuration = constrainedTween
+        ? Math.max(Number(duration || 0), MODERN_HOME_CONSTANTS.constrainedScrollDurationMs)
+        : Math.max(0, Number(duration || 0));
       const springMap = this.springScrollAnimations || (this.springScrollAnimations = new WeakMap());
       const springState = springMap.get(container);
       if (springState?.[key]?.raf) {
@@ -212,7 +235,11 @@ export function createHomeScreenMethods02() {
         springMap.set(container, springState);
       }
       if (prefersReducedMotion || effectiveDuration <= 0) {
+        this.cancelScrollAnimation(container, axis);
         container[property] = nextValue;
+        if (axis === "y") {
+          this.onHomeViewportVerticalScrollFrame?.(container, nextValue);
+        }
         return;
       }
 
@@ -224,21 +251,48 @@ export function createHomeScreenMethods02() {
         cancelAnimationFrame(existing[key]);
       }
 
-      const startTime = performance.now();
+      let elapsedMs = 0;
+      let lastTime = null;
+      let lastWrittenPosition = Math.round(startValue);
       const tick = (now) => {
-        const progress = Math.min(1, (now - startTime) / effectiveDuration);
-        container[property] = Math.round(startValue + (nextValue - startValue) * easing(progress));
+        if (container.isConnected === false) {
+          existing[key] = null;
+          map.set(container, existing);
+          this.untrackScrollContainerIfIdle?.(container);
+          clearCameraScrollActive(container);
+          return;
+        }
+        // Frame timestamps can precede the call that started the tween, so
+        // counting from that call first moved the row backwards (#2633).
+        const frameMs = lastTime === null ? SCROLL_FRAME_MS : Math.max(0, now - lastTime);
+        elapsedMs += frameMs > SCROLL_STALL_MS ? SCROLL_FRAME_MS : frameMs;
+        lastTime = now;
+        const progress = Math.min(1, elapsedMs / effectiveDuration);
+        const nextRounded = Math.round(startValue + (nextValue - startValue) * easing(progress));
+        if (nextRounded !== lastWrittenPosition) {
+          container[property] = nextRounded;
+          lastWrittenPosition = nextRounded;
+          if (axis === "y") {
+            this.onHomeViewportVerticalScrollFrame?.(container, nextRounded);
+          }
+        }
         if (progress < 1) {
           existing[key] = requestAnimationFrame(tick);
           map.set(container, existing);
         } else {
           existing[key] = null;
           map.set(container, existing);
+          this.untrackScrollContainerIfIdle?.(container);
           clearCameraScrollActive(container);
         }
       };
 
       markCameraScrollActive(container);
+      this.trackScrollContainer?.(container);
+      if (options?.startInFrame) {
+        tick(performance.now());
+        return;
+      }
       existing[key] = requestAnimationFrame(tick);
       map.set(container, existing);
     },
@@ -246,25 +300,24 @@ export function createHomeScreenMethods02() {
       if (!container) {
         return;
       }
-      if (this.isVidaaHomeRuntime()) {
-        animateVidaaFocusScroll(this, container, axis, targetValue, { duration: VIDAA_FOCUS_SCROLL_DURATION_MS });
-        return;
-      }
       const property = axis === "y" ? "scrollTop" : "scrollLeft";
-      const max =
-        axis === "y"
-          ? Math.max(0, container.scrollHeight - container.clientHeight)
-          : Math.max(0, container.scrollWidth - container.clientWidth);
+      const max = getContainerMaxScroll(container, axis);
       const nextValue = Math.max(0, Math.min(max, Math.round(targetValue)));
       const key = axis === "y" ? "y" : "x";
       if (this.shouldUseImmediateFocusScroll()) {
         this.cancelScrollAnimation(container, axis);
-        container[property] = nextValue;
+        this.animateScroll(container, axis, nextValue, MODERN_HOME_CONSTANTS.constrainedScrollDurationMs, {
+          startInFrame: options?.startInFrame
+        });
         return;
       }
       const prefersReducedMotion = globalThis?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
       if (prefersReducedMotion) {
+        this.cancelScrollAnimation(container, axis);
         container[property] = nextValue;
+        if (axis === "y") {
+          this.onHomeViewportVerticalScrollFrame?.(container, nextValue);
+        }
         return;
       }
 
@@ -276,56 +329,93 @@ export function createHomeScreenMethods02() {
         tweenMap.set(container, tweenState);
       }
 
+      const isTvRuntime = Boolean(getTvRuntimePerformanceProfile()?.isTvRuntime);
+      const useFastTvSpring = isTvRuntime && options?.stiffness == null;
       const springMap = this.springScrollAnimations || (this.springScrollAnimations = new WeakMap());
       const existing = springMap.get(container) || {};
       const active = existing[key];
       if (active) {
         active.target = nextValue;
-        active.stiffness = Number(options?.stiffness ?? active.stiffness ?? MODERN_HOME_CONSTANTS.springScrollStiffness);
-        active.dampingRatio = Number(options?.dampingRatio ?? active.dampingRatio ?? MODERN_HOME_CONSTANTS.springScrollDampingRatio);
-        active.precision = Number(options?.precision ?? active.precision ?? 0.5);
-        active.velocityEpsilon = Number(options?.velocityEpsilon ?? active.velocityEpsilon ?? 0.5);
+        active.stiffness = Number(
+          options?.stiffness ?? (useFastTvSpring ? 1100 : (active.stiffness ?? MODERN_HOME_CONSTANTS.springScrollStiffness))
+        );
+        active.dampingRatio = Number(
+          options?.dampingRatio ?? (useFastTvSpring ? 1.0 : (active.dampingRatio ?? MODERN_HOME_CONSTANTS.springScrollDampingRatio))
+        );
+        active.precision = Number(options?.precision ?? (useFastTvSpring ? 2 : (active.precision ?? 1)));
+        active.velocityEpsilon = Number(options?.velocityEpsilon ?? (useFastTvSpring ? 55 : (active.velocityEpsilon ?? 12)));
         active.damping = 2 * active.dampingRatio * Math.sqrt(active.stiffness);
+        if (Math.abs(nextValue - active.position) > 1) {
+          markCameraScrollActive(container);
+        }
         springMap.set(container, existing);
         return;
       }
 
-      const stiffness = Number(options?.stiffness ?? MODERN_HOME_CONSTANTS.springScrollStiffness);
-      const dampingRatio = Number(options?.dampingRatio ?? MODERN_HOME_CONSTANTS.springScrollDampingRatio);
+      const stiffness = Number(options?.stiffness ?? (useFastTvSpring ? 1100 : MODERN_HOME_CONSTANTS.springScrollStiffness));
+      const dampingRatio = Number(options?.dampingRatio ?? (useFastTvSpring ? 1.0 : MODERN_HOME_CONSTANTS.springScrollDampingRatio));
+      const initialPosition = Number(container[property] || 0);
 
       const state = {
         target: nextValue,
-        position: Number(container[property] || 0),
+        position: initialPosition,
+        lastWrittenPosition: Math.round(initialPosition),
         velocity: 0,
         raf: null,
         lastTime: performance.now(),
         stiffness,
         dampingRatio,
         damping: 2 * dampingRatio * Math.sqrt(stiffness),
-        precision: Number(options?.precision ?? 0.5),
-        velocityEpsilon: Number(options?.velocityEpsilon ?? 0.5)
+        precision: Number(options?.precision ?? (useFastTvSpring ? 2 : 1)),
+        velocityEpsilon: Number(options?.velocityEpsilon ?? (useFastTvSpring ? 55 : 12))
       };
 
       const tick = (now) => {
-        const deltaSeconds = Math.min(0.034, Math.max(0.001, (now - state.lastTime) / 1000));
-        state.lastTime = now;
-        const displacement = state.position - Number(state.target || 0);
-        const acceleration = -state.stiffness * displacement - state.damping * state.velocity;
-        state.velocity += acceleration * deltaSeconds;
-        state.position += state.velocity * deltaSeconds;
-        container[property] = state.position;
-
-        // Reading scroll position after writing it can flush layout. It only
-        // affects settling once velocity is low enough; keep that check first.
-        if (
-          Math.abs(state.velocity) <= state.velocityEpsilon &&
-          Math.abs(Number(state.target || 0) - Number(container[property] || 0)) <= state.precision
-        ) {
-          container[property] = state.target;
+        if (container.isConnected === false) {
           existing[key] = null;
           springMap.set(container, existing);
+          this.untrackScrollContainerIfIdle?.(container);
           clearCameraScrollActive(container);
           return;
+        }
+        const deltaSeconds = Math.min(0.034, Math.max(0.001, (now - state.lastTime) / 1000));
+        state.lastTime = now;
+        const targetPos = Number(state.target || 0);
+        // Sub-step integration so high-stiffness TV springs stay critically
+        // damped with zero overshoot even on 34 ms frame drops.
+        const subSteps = Math.max(1, Math.ceil(deltaSeconds / 0.004));
+        const stepSeconds = deltaSeconds / subSteps;
+        for (let step = 0; step < subSteps; step += 1) {
+          const displacement = state.position - targetPos;
+          const acceleration = -state.stiffness * displacement - state.damping * state.velocity;
+          state.velocity += acceleration * stepSeconds;
+          state.position += state.velocity * stepSeconds;
+        }
+        const nextRounded = Math.round(state.position);
+
+        // Settle purely in JS math so we never read scrollTop/scrollHeight
+        // inside rAF after IntersectionObserver unparks an incoming row.
+        if (Math.abs(state.velocity) <= state.velocityEpsilon && Math.abs(targetPos - nextRounded) <= state.precision) {
+          if (state.lastWrittenPosition !== targetPos) {
+            container[property] = targetPos;
+            state.lastWrittenPosition = targetPos;
+          }
+          if (axis === "y") {
+            this.onHomeViewportVerticalScrollFrame?.(container, targetPos);
+          }
+          existing[key] = null;
+          springMap.set(container, existing);
+          this.untrackScrollContainerIfIdle?.(container);
+          clearCameraScrollActive(container);
+          return;
+        }
+
+        if (nextRounded !== state.lastWrittenPosition) {
+          container[property] = nextRounded;
+          state.lastWrittenPosition = nextRounded;
+          if (axis === "y") {
+            this.onHomeViewportVerticalScrollFrame?.(container, nextRounded);
+          }
         }
 
         state.raf = requestAnimationFrame(tick);
@@ -333,13 +423,18 @@ export function createHomeScreenMethods02() {
         springMap.set(container, existing);
       };
 
-      markCameraScrollActive(container);
+      if (Math.abs(nextValue - initialPosition) > 1) {
+        markCameraScrollActive(container);
+      }
+      this.trackScrollContainer?.(container);
+      if (options?.startInFrame) {
+        state.lastTime -= SCROLL_FRAME_MS;
+        tick(state.lastTime + SCROLL_FRAME_MS);
+        return;
+      }
       state.raf = requestAnimationFrame(tick);
       existing[key] = state;
       springMap.set(container, existing);
-    },
-    getModernCameraPanEasing() {
-      return MODERN_CAMERA_PAN_EASING;
     },
     shouldUseDelayedModernCameraFollow(target, _direction = null) {
       return false;
@@ -351,14 +446,6 @@ export function createHomeScreenMethods02() {
       }
       const state = this.modernCameraFollowState || null;
       if (stopAnimations) {
-        if (this.isVidaaHomeRuntime()) {
-          for (const frameKey of ["_trackHorizRaf", "_mainVertRaf", "_mainClassicVertRaf"]) {
-            if (this[frameKey]) {
-              cancelAnimationFrame(this[frameKey]);
-              this[frameKey] = null;
-            }
-          }
-        }
         const horizontalContainers = [state?.horizontal?.container, this.modernCameraFollowLastHorizontalContainer];
         const verticalContainers = [state?.vertical?.container, this.modernCameraFollowLastVerticalContainer];
         horizontalContainers.forEach((container) => {

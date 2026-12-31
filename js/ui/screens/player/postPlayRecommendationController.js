@@ -8,13 +8,12 @@ import {
 import { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
 import {
   DEFAULT_POST_PLAY_MOVIE_THRESHOLD_PERCENT,
-  MAX_POST_PLAY_MOVIE_THRESHOLD_PERCENT,
-  MIN_POST_PLAY_MOVIE_THRESHOLD_PERCENT,
   PlayerSettingsStore,
   normalizePostPlayMovieThreshold
 } from "../../../data/local/playerSettingsStore.js";
 import { TmdbService } from "../../../core/tmdb/tmdbService.js";
 import { TmdbMetadataService } from "../../../core/tmdb/tmdbMetadataService.js";
+import { withResolvedTrailerSource } from "../../../core/media/trailerApi.js";
 import { isUnreleased } from "../../../core/util/releaseInfoUtils.js";
 import { showStandardDetailRatings } from "../../../core/util/imdbRatingVisibility.js";
 import { toTraktImageUrl } from "../../../core/trakt/traktImageUrl.js";
@@ -41,10 +40,6 @@ export const POST_PLAY_RECOMMENDATION_TRAILER_TIMEOUT_MS = 15_000;
 export const POST_PLAY_RECOMMENDATION_CANDIDATE_TIMEOUT_MS = 12_000;
 export const POST_PLAY_RECOMMENDATION_META_TIMEOUT_MS = 8_000;
 export const POST_PLAY_RECOMMENDATION_LOAD_TIMEOUT_MS = 10_000;
-export const POST_PLAY_RECOMMENDATION_MIN_MOVIE_THRESHOLD_PERCENT =
-  MIN_POST_PLAY_MOVIE_THRESHOLD_PERCENT;
-export const POST_PLAY_RECOMMENDATION_MAX_MOVIE_THRESHOLD_PERCENT =
-  MAX_POST_PLAY_MOVIE_THRESHOLD_PERCENT;
 export const POST_PLAY_RECOMMENDATION_DEFAULT_MOVIE_THRESHOLD_PERCENT =
   DEFAULT_POST_PLAY_MOVIE_THRESHOLD_PERCENT;
 
@@ -1649,7 +1644,19 @@ export class PostPlayRecommendationController {
       language: settings.language
     });
     const trailer = resolveTrailerAsset(candidates);
-    return { ytId: trailer.ytId, url: trailer.url };
+    if (!trailer.ytId) {
+      return { ytId: "", url: trailer.url };
+    }
+    const resolvedSource = await withResolvedTrailerSource(
+      { kind: "youtube", ytId: trailer.ytId },
+      {
+        title: String(recommendation.title || "").trim(),
+        year: String(recommendation.releaseInfo || "").match(/\b(19|20)\d{2}\b/)?.[0] || ""
+      }
+    );
+    return resolvedSource.kind === "video"
+      ? { ytId: "", url: resolvedSource.url }
+      : { ytId: trailer.ytId, url: "" };
   }
 
   async loadRecommendationDetails(index, recommendation, token = this.pipelineToken) {

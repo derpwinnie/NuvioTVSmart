@@ -14,7 +14,7 @@ its tests here, but the final pairing step can only be verified on a real TV.
 ## Quick start (no setup, no Node.js)
 
 1. Download the program for your computer from the
-   [VIDAA tile tool releases](../../../releases)
+   [VIDAA tile tool releases](../../../releases?q=vidaa-tile)
    (`nuvio-vidaa-tile-windows-x64.exe`, `-macos-arm64` for M-series Macs,
    `-macos-x64` for Intel Macs, `-linux-x64`).
 2. Double-click it (Linux: `chmod +x` it first). The dashboard opens in your
@@ -58,32 +58,33 @@ on macOS, `%APPDATA%\nuvio-vidaa\` on Windows), readable only by you.
 ## From source
 
 ```bash
-npm run vidaa:tile            # opens the local dashboard in your browser
+npm ci --prefix tools/vidaa-tile   # once
+node tools/vidaa-tile/cli.mjs      # opens the local dashboard in your browser
 ```
 
 Or use the CLI:
 
 ```bash
-npm run vidaa:tile -- import-sidee                # one-click setup
-npm run vidaa:tile -- discover
-npm run vidaa:tile -- pair 192.168.1.50          # enter the PIN the TV shows
-npm run vidaa:tile -- install 192.168.1.50        # uses the free hosted build
-npm run vidaa:tile -- install 192.168.1.50 https://your-host.example/   # or your own
-npm run vidaa:tile -- list 192.168.1.50
-npm run vidaa:tile -- remove 192.168.1.50 nuvio     # untested on real TVs
+node tools/vidaa-tile/cli.mjs import-sidee                # one-click setup
+node tools/vidaa-tile/cli.mjs discover
+node tools/vidaa-tile/cli.mjs pair 192.168.1.50          # enter the PIN the TV shows
+node tools/vidaa-tile/cli.mjs install 192.168.1.50        # uses the free hosted build
+node tools/vidaa-tile/cli.mjs install 192.168.1.50 https://your-host.example/   # or your own
+node tools/vidaa-tile/cli.mjs list 192.168.1.50
+node tools/vidaa-tile/cli.mjs remove 192.168.1.50 nuvio     # untested on real TVs
 ```
 
 APK route instead of `import-sidee`:
 
 ```bash
-npm run vidaa:tile -- import-apk /path/to/vidaa.apk
-npm run vidaa:tile -- set-secret --passphrase 'THE_PASSPHRASE' --constants constants.json
+node tools/vidaa-tile/cli.mjs import-apk /path/to/vidaa.apk
+node tools/vidaa-tile/cli.mjs set-secret --passphrase 'THE_PASSPHRASE' --constants constants.json
 ```
 
 `constants.json` is `{ "PATTERN": "...", "VALUE_SUFFIX": "...", "XOR_MASK":
 "<decimal>", "BRAND": "his", "OPERATION": "vidaacommon_001" }`.
 
-To build the single-file program yourself: `npm run vidaa:tile:build` (puts it
+To build the single-file program yourself: `npm ci && node scripts/build-vidaa-tile.mjs` (puts it
 in `dist/vidaa-tile/`, for the OS you run it on). CI builds all four via
 `.github/workflows/vidaa-tile-release.yml`; push a tag `vidaa-tile-vX.Y.Z` to
 publish a release.
@@ -93,7 +94,7 @@ publish a release.
 - Discovery listens for the TV's reply. If `firewalld` blocks it, allow the
   discovery port and retry; the tool never changes your firewall itself.
 - To drive the dashboard from your phone, start it with `--lan`
-  (`npm run vidaa:tile -- --lan`, or the program with `--lan`).
+  (`node tools/vidaa-tile/cli.mjs --lan`, or the program with `--lan`).
   It then binds your LAN and prints a link with an access key
   (`…/login?key=…`); open that link once to authorize the browser. The server
   swaps the key for an HttpOnly cookie and redirects to `/`, so the dashboard
@@ -112,19 +113,16 @@ free on GitHub Pages:
     https://derpwinnie.github.io/NuvioTVSmart/vidaa.html
 
 The dashboard and `install` use this address by default. It is rebuilt
-automatically on every push to `main`, so the tile always opens the latest
+automatically for every Nuvio release, so the tile always opens the latest
 version. Your PC is only needed once, to pair the TV and add the tile.
 
 Only if you want your own copy:
 
 - **Your own GitHub Pages** — fork the repo, enable Pages (Settings → Pages →
-  Source: GitHub Actions); `.github/workflows/pages.yml` then publishes it to
+  Source: GitHub Actions); `.github/workflows/vidaa.yml` then publishes it to
   `https://<you>.github.io/<repo>/vidaa.html`. Free for public repos.
-- **Docker** — `docker build -f Dockerfile.vidaa -t nuvio-vidaa .` then
-  `docker run --rm -p 8080:8080 nuvio-vidaa`, and put https in front for public
-  access. Runs as a non-root user and serves only the built `dist/`.
-- **Home network** — `npm run serve:vidaa` serves it on port 4173, but the tile
-  only works while that machine is on.
+- **Any static https host** — build it yourself (see the README) and upload
+  `dist/vidaa/`.
 
 ## Security
 
@@ -145,7 +143,7 @@ Only if you want your own copy:
 
 There is no TV in this project's setup, so the pairing step needs a tester.
 
-1. `npm run vidaa:tile -- --help` to confirm it runs.
+1. `node tools/vidaa-tile/cli.mjs --help` to confirm it runs.
 2. Do the one-time setup, then `discover`, `pair <host>`, and `install`.
 3. If something fails, re-run with `--diagnose` (planned) or copy the terminal
    output — tokens and the PIN are not needed to debug discovery/pairing shape.
@@ -159,7 +157,7 @@ after Sidee leaves you with **two** Nuvio tiles. To replace Sidee's tile
 instead, install with its id (CLI only; the dashboard always uses `nuvio`):
 
 ```bash
-npm run vidaa:tile -- install 192.168.1.50 --app-id nuviodebug
+node tools/vidaa-tile/cli.mjs install 192.168.1.50 --app-id nuviodebug
 ```
 
 `list <host>` shows the app ids of the tiles already on the TV. The default

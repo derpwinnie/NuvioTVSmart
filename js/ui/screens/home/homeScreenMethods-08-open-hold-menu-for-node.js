@@ -17,12 +17,12 @@ export function createHomeScreenMethods08() {
   } = internals;
 
   return {
-    openHoldMenuForNode(node) {
+    openHoldMenuForNode(node, fromPointer = false) {
       if (this.isContinueWatchingHoldTarget(node)) {
-        return this.openContinueWatchingMenu(node);
+        return this.openContinueWatchingMenu(node, fromPointer);
       }
       if (this.isPosterHoldTarget(node)) {
-        void this.openPosterHoldMenu(node);
+        void this.openPosterHoldMenu(node, fromPointer);
         return true;
       }
       return false;
@@ -63,7 +63,7 @@ export function createHomeScreenMethods08() {
         String(node.dataset.episode || "") === String(pending.episode || "")
       );
     },
-    startPendingContinueWatchingHold(node) {
+    startPendingContinueWatchingHold(node, fromPointer = false) {
       if (!this.isHomeHoldTarget(node)) {
         return false;
       }
@@ -89,15 +89,19 @@ export function createHomeScreenMethods08() {
       this.pendingContinueWatchingHoldTimer = setTimeout(() => {
         this.pendingContinueWatchingHoldTimer = null;
         const pending = this.pendingContinueWatchingHoldTarget;
-        if (!pending || Router.getCurrent() !== "home") {
+        if (!pending || Router.getCurrentScreen?.() !== this) {
           return;
         }
-        const current = this.container?.querySelector(".home-continue-card.focusable.focused, .home-poster-card.focusable.focused") || null;
+        let current = this.container?.querySelector(".home-continue-card.focusable.focused, .home-poster-card.focusable.focused") || null;
+        if (fromPointer && !this.hasPendingContinueWatchingHold(current)) {
+          // Pointer holds are tied to the pressed card, which may not be the focused one.
+          current = node;
+        }
         if (!this.hasPendingContinueWatchingHold(current)) {
           return;
         }
         pending.holdTriggered = true;
-        this.openHoldMenuForNode(current);
+        this.openHoldMenuForNode(current, fromPointer);
       }, CW_HOLD_DELAY_MS);
       return true;
     },
@@ -144,7 +148,7 @@ export function createHomeScreenMethods08() {
         this.pendingContinueWatchingEnterTimer = null;
         const pending = this.pendingContinueWatchingEnterTarget;
         this.pendingContinueWatchingEnterTarget = null;
-        if (!pending || Router.getCurrent() !== "home") {
+        if (!pending || Router.getCurrentScreen?.() !== this) {
           return;
         }
         const current = this.container?.querySelector(".home-continue-card.focusable.focused") || null;
@@ -206,6 +210,7 @@ export function createHomeScreenMethods08() {
         imdbId: normalized.imdbId || null,
         tmdbId: normalized.tmdbId || null,
         traktId: normalized.traktId || null,
+        contentLanguage: params.contentLanguage || normalized.originalLanguage || null,
         fallbackTitle: normalized.title || normalized.contentId || "Untitled",
         autoOpenContinueWatching: true,
         returnHomeOnBack: true,
@@ -217,6 +222,7 @@ export function createHomeScreenMethods08() {
         resumeVideoId: normalized.videoId || null,
         resumeSeason: normalized.season ?? null,
         resumeEpisode: normalized.episode ?? null,
+        resumeEpisodeTitle: params.episodeTitle,
         resumeStreamIdentity: params.resumeStreamIdentity || null
       });
       return true;
@@ -294,12 +300,19 @@ export function createHomeScreenMethods08() {
             imdbId: normalized.imdbId || null,
             tmdbId: normalized.tmdbId || null,
             traktId: normalized.traktId || null,
+            contentLanguage: normalized.originalLanguage || null,
             fallbackTitle: normalized.title || normalized.contentId || "Untitled",
             fromContinueWatching: true,
             returnHomeOnBack: true,
             resumeVideoId: normalized.videoId || null,
             resumeSeason: normalized.season ?? null,
             resumeEpisode: normalized.episode ?? null,
+            ...(normalized.isNextUp
+              ? {
+                  preferredSeason: normalized.season ?? null,
+                  preferredEpisode: normalized.episode ?? null
+                }
+              : {}),
             resumeStreamIdentity: normalized.streamIdentity || null
           })
       });
@@ -331,6 +344,7 @@ export function createHomeScreenMethods08() {
       this.nextUpProgressCandidates = Array.isArray(this.nextUpProgressCandidates)
         ? this.nextUpProgressCandidates.filter((entry) => !matchesItem(entry))
         : [];
+      this.olderNextUpItems = Array.isArray(this.olderNextUpItems) ? this.olderNextUpItems.filter((entry) => !matchesItem(entry)) : [];
       this.continueWatchingLoading = false;
       if (this.layoutMode === "modern") {
         this.heroItem = this.pickInitialHero();

@@ -1,11 +1,17 @@
+import { syncDetailArtworkBackground } from "./detailArtworkBackground.js";
 import { customPosterForItem, posterFallbackAttributes } from "../../../core/poster/customPoster.js";
+import { cardSizedTmdbBackdropUrl } from "../../../core/tmdb/tmdbImageUrl.js";
 import { focusWithoutScroll } from "../../navigation/focusWithoutScroll.js";
-/* eslint-disable no-unused-vars */
 import * as internals from "./metaDetailsScreenContext.js";
 import { watchedItemsRepository } from "../../../data/repository/watchedItemsRepository.js";
 import { watchedTitleStateRepository } from "../../../data/repository/watchedTitleStateRepository.js";
 import { posterItemFromNode } from "../../components/posterOptionsMenu.js";
-import { buildWatchedTitleIdSet, isTitleItemWatched, renderTitleWatchedBadge } from "../../components/watchedTitleBadge.js";
+import { buildWatchedTitleIdSet, renderTitleStatusBadge } from "../../components/watchedTitleBadge.js";
+import { detailCardDepthRingProperties } from "../../theme/cardDepthRing.js";
+
+function uiLayoutScale() {
+  return Number(globalThis.__NUVIO_WEBOS_UI_PLANE__?.scale) || 1;
+}
 
 // ATV CommentsSection.kt readerCommentStyle(), converted from sp to 2x px.
 export function commentReaderTextStyle(length = 0) {
@@ -38,6 +44,11 @@ export function formatCommentTimestamp(createdAt, updatedAt, locale = "en") {
     return "";
   }
 }
+
+// A failed company logo would otherwise become the transparent artwork
+// placeholder and leave a blank card. Show the company name instead, like
+// Android TV's CompanyLogosSection.
+const COMPANY_LOGO_ERROR_HANDLER = "var name=this.nextElementSibling;if(name){name.hidden=false;}this.remove();";
 
 export function createMetaDetailsScreenMethods16() {
   const {
@@ -81,6 +92,7 @@ export function createMetaDetailsScreenMethods16() {
         title: this.meta?.name || "",
         subtitle: t("hero_synopsis_dismiss_hint"),
         widthVw: 100,
+        usePlatformDefaultWidth: false,
         panelClassName: "detail-synopsis-dialog",
         content: () => text,
         onVerticalNavigate: (direction) => {
@@ -183,12 +195,12 @@ export function createMetaDetailsScreenMethods16() {
             <div class="detail-morelike-poster-wrap">
               ${
                 primaryImage
-                  ? `<img class="detail-morelike-poster-image"${posterFallbackAttributes(item, true)} src="${escapeHtml(primaryImage)}" alt="" loading="${detailImageLoadingMode()}" decoding="async"${fallbackImage ? ` data-fallback-src="${escapeHtml(fallbackImage)}"` : ""} onerror="var next=this.dataset.fallbackSrc||''; if(next && this.src !== next){ this.src = next; this.dataset.fallbackSrc=''; return; } this.hidden = true; var placeholder = this.nextElementSibling; if(placeholder){ placeholder.hidden = false; }" />`
+                  ? `<img class="detail-morelike-poster-image"${posterFallbackAttributes(item, true)} src="${escapeHtml(cardSizedTmdbBackdropUrl(primaryImage))}" alt="" loading="${detailImageLoadingMode()}" decoding="async"${fallbackImage ? ` data-fallback-src="${escapeHtml(fallbackImage)}"` : ""} onerror="var next=this.dataset.fallbackSrc||''; if(next && this.src !== next){ this.src = next; this.dataset.fallbackSrc=''; return; } this.hidden = true; var placeholder = this.nextElementSibling; if(placeholder){ placeholder.hidden = false; }" />`
                   : ""
               }
               <div class="detail-morelike-poster placeholder"${primaryImage ? " hidden" : ""}></div>
             </div>
-            <div class="detail-morelike-name">${escapeHtml(item.name || "Untitled")}</div>
+            <div class="detail-morelike-name" dir="${contentTextDirection(item.name)}">${escapeHtml(item.name || "Untitled")}</div>
             ${year ? `<div class="detail-morelike-type">${escapeHtml(year)}</div>` : ""}
           </article>
         `;
@@ -248,6 +260,7 @@ export function createMetaDetailsScreenMethods16() {
       this.commentOverlayDialog = new NuvioDialog({
         title: t("detail_comments_title", {}, "Comments"),
         widthVw: 100,
+        usePlatformDefaultWidth: false,
         panelClassName: "detail-comment-dialog",
         content: () => content,
         onKey: (key) => this.handleCommentOverlayKey(key),
@@ -438,9 +451,6 @@ export function createMetaDetailsScreenMethods16() {
       const cards = windowed.list.map((rawItem) => this.renderPreviewCard(rawItem, fallbackType)).join("");
       return `<div class="detail-morelike-track" data-scroll-key="${escapeHtml(railKey)}">${cards}</div>`;
     },
-    renderMoreLikeCards() {
-      return this.renderPreviewRail(this.moreLikeThisItems, this.params?.itemType || "movie");
-    },
     renderCompanyLogosSection(rawCompanies = [], title = "Studios", entityKind = "company") {
       const toLogo = (logo) => {
         const value = String(logo || "").trim();
@@ -476,7 +486,7 @@ export function createMetaDetailsScreenMethods16() {
                    data-company-key="${escapeHtml(`${entityKind}:${company.tmdbId || company.name || ""}`)}"
                    data-company-name="${escapeHtml(company.name || "")}"
                    aria-label="${escapeHtml(company.name || title || "Company")}">
-            ${company.logo ? `<img src="${company.logo}" alt="${escapeHtml(company.name || "Company")}" loading="lazy" decoding="async" />` : `<span>${escapeHtml(company.name || "")}</span>`}
+            ${company.logo ? `<img src="${escapeHtml(company.logo)}" alt="${escapeHtml(company.name || "Company")}" loading="lazy" decoding="async" onerror="${COMPANY_LOGO_ERROR_HANDLER}" />${company.name ? `<span hidden>${escapeHtml(company.name)}</span>` : ""}` : `<span>${escapeHtml(company.name || "")}</span>`}
           </article>
         `
         )
@@ -508,23 +518,40 @@ export function createMetaDetailsScreenMethods16() {
         if (!container.contains(card)) return;
         const wrap = card.querySelector(".detail-morelike-poster-wrap");
         if (!wrap || !items[index]) return;
-        const badge = wrap.querySelector(".title-watched-badge");
-        if (isTitleItemWatched(items[index], watchedTitleIds)) {
-          if (!badge) wrap.insertAdjacentHTML("beforeend", renderTitleWatchedBadge());
-        } else if (badge) {
-          wrap.removeChild(badge);
+        const badge = wrap.querySelector(".title-watched-badge, .title-library-badge");
+        const markup = renderTitleStatusBadge(items[index], watchedTitleIds);
+        if (!markup) {
+          badge?.remove();
+          return;
+        }
+        const wantedClass = markup.includes("title-library-badge") ? "title-library-badge" : "title-watched-badge";
+        if (!badge) {
+          wrap.insertAdjacentHTML("beforeend", markup);
+        } else if (!badge.classList.contains(wantedClass)) {
+          badge.remove();
+          wrap.insertAdjacentHTML("beforeend", markup);
         }
       });
     },
     bindDetailChrome() {
-      this.container
-        ?.querySelector(".series-detail-shell")
-        ?.style.setProperty(
+      const shell = this.container?.querySelector(".series-detail-shell");
+      if (shell) {
+        const prefs = LayoutPreferences.get();
+        shell.style.setProperty(
           "--detail-episode-radius",
-          `${Math.max(0, Number(LayoutPreferences.get().posterCardCornerRadiusDp ?? 12)) * 2}px`
+          `${Math.max(0, Number(prefs.posterCardCornerRadiusDp ?? 12)) * 2 * uiLayoutScale()}px`
         );
+        const rings = detailCardDepthRingProperties(prefs);
+        for (const name of Object.keys(rings)) {
+          shell.style.setProperty(name, rings[name]);
+        }
+      }
+      const syncArtwork = () =>
+        syncDetailArtworkBackground(this, this.container?.querySelector(".series-detail-backdrop")?.dataset.backdropUrl);
+      syncArtwork();
       const logo = this.container?.querySelector(".series-detail-logo");
       if (logo) {
+        if (!logo.complete) logo.addEventListener("load", syncArtwork, { once: true });
         logo.onerror = () => {
           const title = document.createElement("h1");
           title.className = "series-detail-title";
@@ -561,7 +588,11 @@ export function createMetaDetailsScreenMethods16() {
         if (this.isTrailerPlaying && this.trailerPlaybackMode === "autoplay") {
           this.stopTrailerPlayback({ restartAutoplay: false });
         }
-        shell.classList.toggle("detail-scrolled", content.scrollTop > 160);
+        const scrolledPastHero = content.scrollTop > 160;
+        if (this.trailerPlaybackMode === "background") {
+          this.setBackgroundTrailerPaused(scrolledPastHero && LayoutPreferences.get().trailerPauseOnScroll !== false);
+        }
+        shell.classList.toggle("detail-scrolled", scrolledPastHero);
       };
       content.addEventListener("scroll", this.detailScrollHandler, { passive: true });
       if (this.episodeTrackScrollNode && this.episodeTrackScrollHandler) {

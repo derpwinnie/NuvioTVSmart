@@ -1,4 +1,5 @@
 import { TMDB_API_KEY } from "../../config.js";
+import { prepareVegaPluginWorker } from "../../platform/vega/vegaPluginService.js";
 import { PluginServiceClient } from "../../platform/pluginServiceClient.js";
 import { PLUGIN_QUOTAS } from "./pluginPolicy.js";
 import { createPluginResourceGovernor, QUICKJS_BASE_WASM_BYTES } from "./pluginResourceGovernor.js";
@@ -71,7 +72,7 @@ function releaseWorker(worker, wasmBytes) {
   idleWorkers.push(entry);
 }
 
-function dropIdleWorkers() {
+function terminateIdleWorkers() {
   idleWorkers.splice(0).forEach((entry) => {
     clearTimeout(entry.timer);
     terminateWorker(entry.worker);
@@ -182,18 +183,6 @@ export const PluginRuntime = {
     return this.saveSources([...current, { ...source, urlTemplate: url, enabled: false }]);
   },
 
-  removeSource(sourceId) {
-    return this.saveSources(this.listSources().filter((source) => source.id !== sourceId));
-  },
-
-  setSourceEnabled(sourceId, enabled) {
-    return this.saveSources(
-      this.listSources().map((source) =>
-        source.id === sourceId ? { ...source, enabled: Boolean(enabled) } : source
-      )
-    );
-  },
-
   // URL-template sources are retained for migration and display only. They
   // deliberately have no execution path on Web TV.
   execute() {
@@ -271,6 +260,7 @@ export const PluginRuntime = {
 
     // bytes, not a compiled Module: Chromium 63 cannot post a WebAssembly.Module
     const quickJSWasm = await loadQuickJSMvpBytes();
+    if (globalThis.__NUVIO_PLATFORM__ === "vega") await prepareVegaPluginWorker();
     let worker;
     try {
       worker = acquireWorker();
@@ -460,12 +450,17 @@ export const PluginRuntime = {
     });
     activeCancellers.clear();
     activeWorkers.clear();
-    dropIdleWorkers();
+    terminateIdleWorkers();
     runtimeTestPromise = null;
   },
 
-  getActiveWorkerCount() {
-    return activeWorkers.size;
+  /**
+   * Release the warm workers but let running providers finish. Each idle one
+   * parks a compiled QuickJS runtime, megabytes of WASM memory that never
+   * shrinks, while playback is loading its own buffers.
+   */
+  dropIdleWorkers() {
+    terminateIdleWorkers();
   },
 
   // How many providers may run side by side now; never above the Android ceiling.

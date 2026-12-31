@@ -1,4 +1,4 @@
-> **Deprecated.** Prefer the tile tool: `npm run vidaa:tile` (see ../../docs/vidaa-tile.md). This DNS method needs root and often fails on newer firmware.
+> **Deprecated.** Prefer the tile tool: see [docs/vidaa-tile.md](../../docs/vidaa-tile.md). This DNS method needs root and often fails on newer firmware.
 
 # VIDAA helpers
 
@@ -8,7 +8,7 @@ For a home screen tile on newer firmware, also look at [Sidee](https://github.co
 
 ## 1. Bookmark it in the TV browser
 
-1. Serve the app from your computer (`npm run serve:vidaa`, see the main README) or from wherever you host it.
+1. Serve the app from your computer (any static web server on `dist/vidaa/`, see the main README) or from wherever you host it.
 2. On the TV, open the browser and go to that address, e.g. `http://<your-pc-ip>:4173/?wrapper=vidaa`.
 3. Add it to your bookmarks.
 

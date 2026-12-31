@@ -1,25 +1,91 @@
 import { MdbListSettingsStore } from "../../../data/local/mdbListSettingsStore.js";
+import {
+  isKnownUnrescalableHomeArtwork,
+  releaseHomeArtwork,
+  rescaleHomeArtwork,
+  shouldQueueRescale,
+  shouldRescaleHomeArtwork
+} from "../../images/tvPosterRescaler.js";
+import { getTvArtworkPixelRatio } from "../../../platform/tvRuntimePerformance.js";
 import * as internals from "./homeScreenContext.js";
+
+// The focused overlay is hydrated from several paths (focus change, poster
+// flow, route restore), and each one would start its own request. One entry per
+// <img> keeps the rescaled url's reference count matched to the single element
+// painting it.
+const focusGifRequests = new WeakMap();
 
 export function createHomeScreenMethods11() {
   const {
     Router,
-    Platform,
     TmdbSettingsStore,
     metaRepository,
     mdbListRepository,
     shouldPreserveHomeRuntimeText,
     firstNonEmpty,
     resolveImdbRating,
-    preloadHeroBackdrop,
-    preloadImageSource,
     parseRuntimeMinutes,
     normalizeCollectionFolderItem,
     withTimeout,
     fetchModernHeroTmdbEnrichment,
     buildHeroIdentity,
-    buildModernHeroPresentation
+    normalizeHomeRowItem,
+    shouldEnrichModernHero
   } = internals;
+
+  const fetchHeroImdbRating = (hero, itemId, itemType) =>
+    withTimeout(
+      MdbListSettingsStore.get().showOnHero
+        ? mdbListRepository.getRatingsForMeta(hero, itemId, itemType).then((result) => result?.ratings?.imdb ?? null)
+        : mdbListRepository.getImdbRatingForItem(itemId, itemType),
+      3500,
+      null
+    ).catch(() => null);
+
+  // Android merges the external meta first and TMDB on top.
+  const buildEnrichedHero = (sourceHero, meta, tmdbEnrichment, mdbImdbRating) => {
+    const enrichedImdb = meta ? resolveImdbRating(meta) : null;
+    const settings = TmdbSettingsStore.get();
+    const enrichedRuntime = parseRuntimeMinutes(meta?.runtimeMinutes ?? meta?.runtime);
+    const runtimePatch = {
+      ...(enrichedRuntime > 0 ? { runtimeMinutes: enrichedRuntime } : {}),
+      ...(shouldPreserveHomeRuntimeText(meta?.runtime) ? { runtime: meta.runtime } : {})
+    };
+    const tmdbRuntime = parseRuntimeMinutes(tmdbEnrichment?.runtimeMinutes ?? tmdbEnrichment?.runtime);
+    const tmdbPatch = tmdbEnrichment
+      ? {
+          ...(settings.useBasicInfo && tmdbEnrichment.localizedTitle ? { name: tmdbEnrichment.localizedTitle } : {}),
+          ...(settings.useBasicInfo && tmdbEnrichment.description ? { description: tmdbEnrichment.description } : {}),
+          ...(settings.useBasicInfo && Array.isArray(tmdbEnrichment.genres) && tmdbEnrichment.genres.length
+            ? { genres: tmdbEnrichment.genres }
+            : {}),
+          ...(settings.useArtwork && tmdbEnrichment.backdrop ? { background: tmdbEnrichment.backdrop } : {}),
+          ...(settings.useArtwork && tmdbEnrichment.logo ? { logo: tmdbEnrichment.logo } : {}),
+          ...(settings.useDetails && tmdbRuntime > 0 ? { runtimeMinutes: tmdbRuntime } : {}),
+          ...(settings.useDetails && tmdbEnrichment.ageRating ? { ageRating: tmdbEnrichment.ageRating } : {}),
+          ...(settings.useDetails && tmdbEnrichment.status ? { status: tmdbEnrichment.status } : {})
+        }
+      : {};
+    return {
+      ...sourceHero,
+      heroMetaEnriched: Boolean(meta || tmdbEnrichment),
+      heroMetaEnriching: false,
+      ...(mdbImdbRating != null ? { imdbRating: Number(mdbImdbRating) } : enrichedImdb != null ? { imdbRating: enrichedImdb } : {}),
+      ...(meta ? runtimePatch : {}),
+      ...(meta?.released ? { released: meta.released } : {}),
+      ...(meta?.releaseInfo ? { releaseInfo: meta.releaseInfo } : {}),
+      ...(Array.isArray(meta?.genres) && meta.genres.length ? { genres: meta.genres } : {}),
+      ...(meta?.localizedName ? { name: meta.localizedName } : {}),
+      ...(meta?.description ? { description: meta.description } : {}),
+      ...(meta?.logo ? { logo: meta.logo } : {}),
+      ...(meta?.background ? { background: meta.background } : {}),
+      ...(meta?.status ? { status: meta.status } : {}),
+      ...(meta?.ageRating ? { ageRating: meta.ageRating } : {}),
+      ...(meta?.language ? { language: meta.language } : {}),
+      ...(meta?.country ? { country: meta.country } : {}),
+      ...tmdbPatch
+    };
+  };
 
   return {
     async enrichCurrentHeroAsync(hero, focusToken = Number(this.heroFocusToken || 0), options = {}) {
@@ -30,7 +96,6 @@ export function createHomeScreenMethods11() {
       const itemType = String(hero.type || hero.apiType || "movie");
       const heroIdentity = buildHeroIdentity(hero);
       const deferCommit = Boolean(options?.deferCommit);
-      const isVidaa = Platform.isVidaa();
       const token = (this.heroEnrichmentToken = Number(this.heroEnrichmentToken || 0) + 1);
       const canCommitHero = () => {
         if (Number(this.heroEnrichmentToken) !== token) {
@@ -38,15 +103,6 @@ export function createHomeScreenMethods11() {
         }
         if (Number(this.heroFocusToken || 0) !== Number(focusToken || 0)) {
           return false;
-        }
-        if (isVidaa) {
-          if (Router.getCurrent() !== String(options?.routeName || "home")) {
-            return false;
-          }
-          const focusedHero = this.getNodeHeroSource(this.getCurrentFocusedNode());
-          if (buildHeroIdentity(focusedHero) !== heroIdentity) {
-            return false;
-          }
         }
         if (!deferCommit) {
           return String(this.heroItem?.id || "") === itemId;
@@ -57,17 +113,12 @@ export function createHomeScreenMethods11() {
         const focusedHero = this.getNodeHeroSource(this.getCurrentFocusedNode());
         return buildHeroIdentity(focusedHero) === heroIdentity;
       };
-      const commitHero = async (resolvedHero, { merge = false } = {}) => {
-        if (isVidaa && !(await this.waitForVidaaHomeLoadingIdle(canCommitHero))) {
-          return false;
-        }
-        if (deferCommit) {
-          const display = buildModernHeroPresentation(resolvedHero);
-          await Promise.all([preloadHeroBackdrop(display?.backdrop), preloadImageSource(display?.logo)]);
-        }
-        if (isVidaa && !(await this.waitForVidaaHomeLoadingIdle(canCommitHero))) {
-          return false;
-        }
+      let settledMdbImdbRating = null;
+      let mdbImdbRatingSettled = false;
+      let heroCommitStarted = false;
+      // The text shows as soon as the metadata settles: applyHeroToDom swaps the
+      // backdrop and the logo once each has loaded, like Android's AsyncImage.
+      const commitHero = (resolvedHero, { merge = false } = {}) => {
         if (!canCommitHero()) {
           return false;
         }
@@ -82,129 +133,120 @@ export function createHomeScreenMethods11() {
         this.applyHeroToDom();
         return true;
       };
-      if (isVidaa && (!(await this.waitForVidaaHomeLoadingIdle(canCommitHero)) || !canCommitHero())) {
-        return;
-      }
-      const mdbImdbRatingPromise = withTimeout(
-        MdbListSettingsStore.get().showOnHero
-          ? mdbListRepository.getRatingsForMeta(hero, itemId, itemType).then((result) => result?.ratings?.imdb ?? null)
-          : mdbListRepository.getImdbRatingForItem(itemId, itemType),
-        3500,
-        null
-      ).catch(() => null);
-      let metadataPromise = null;
-      let latestMetadataResult = null;
-      let latestTmdbEnrichment = null;
-      const commitFallbackHero = async () => {
+      const mdbImdbRatingPromise = fetchHeroImdbRating(hero, itemId, itemType);
+      // A slow rating request must not hold the artwork/meta commit: the hero
+      // paints as soon as TMDB/addon metadata resolves, and the rating is
+      // patched in afterwards.
+      void mdbImdbRatingPromise
+        .then((rating) => {
+          settledMdbImdbRating = rating == null ? null : Number(rating);
+          mdbImdbRatingSettled = true;
+          if (settledMdbImdbRating == null || !heroCommitStarted || !canCommitHero()) {
+            return null;
+          }
+          const currentHero = this.heroItem;
+          if (String(currentHero?.id || "") !== itemId || Number(currentHero.imdbRating) === settledMdbImdbRating) {
+            return null;
+          }
+          return commitHero({ ...currentHero, imdbRating: settledMdbImdbRating }, { merge: true });
+        })
+        .catch(() => {});
+      const commitFallbackHero = () => {
         if (!canCommitHero()) {
           return false;
         }
-        const mdbImdbRating = await mdbImdbRatingPromise;
-        if (!canCommitHero()) {
-          return false;
-        }
+        heroCommitStarted = true;
+        const mdbImdbRating = mdbImdbRatingSettled ? settledMdbImdbRating : null;
         const fallbackHero = {
           ...(deferCommit ? hero : this.heroItem),
           heroMetaEnriched: false,
           heroMetaEnriching: false,
           ...(mdbImdbRating != null ? { imdbRating: Number(mdbImdbRating) } : {})
         };
-        await commitHero(fallbackHero, { merge: mdbImdbRating != null });
-        return true;
+        return commitHero(fallbackHero, { merge: mdbImdbRating != null });
       };
-      const commitMetadataResult = async (result, { late = false, tmdbEnrichment = null } = {}) => {
+      const commitMetadataResult = (result, tmdbEnrichment = null) => {
         const meta = result?.status === "success" && result.data ? result.data : null;
         if ((!meta && !tmdbEnrichment) || !canCommitHero()) {
           return false;
         }
-        const enrichedImdb = meta ? resolveImdbRating(meta) : null;
-        const mdbImdbRating = await mdbImdbRatingPromise;
-        if (!canCommitHero()) {
-          return false;
-        }
-        const settings = TmdbSettingsStore.get();
+        heroCommitStarted = true;
+        const mdbImdbRating = mdbImdbRatingSettled ? settledMdbImdbRating : null;
         const sourceHero =
-          (late || tmdbEnrichment) && String(this.heroItem?.id || "") === itemId ? this.heroItem : deferCommit ? hero : this.heroItem;
-        const enrichedRuntime = parseRuntimeMinutes(meta?.runtimeMinutes ?? meta?.runtime);
-        const runtimePatch = {
-          ...(enrichedRuntime > 0 ? { runtimeMinutes: enrichedRuntime } : {}),
-          ...(shouldPreserveHomeRuntimeText(meta?.runtime) ? { runtime: meta.runtime } : {})
-        };
-        const tmdbRuntime = parseRuntimeMinutes(tmdbEnrichment?.runtimeMinutes ?? tmdbEnrichment?.runtime);
-        const tmdbPatch = tmdbEnrichment
-          ? {
-              ...(settings.useBasicInfo && tmdbEnrichment.localizedTitle ? { name: tmdbEnrichment.localizedTitle } : {}),
-              ...(settings.useBasicInfo && tmdbEnrichment.description ? { description: tmdbEnrichment.description } : {}),
-              ...(settings.useBasicInfo && Array.isArray(tmdbEnrichment.genres) && tmdbEnrichment.genres.length
-                ? { genres: tmdbEnrichment.genres }
-                : {}),
-              ...(settings.useArtwork && tmdbEnrichment.backdrop ? { background: tmdbEnrichment.backdrop } : {}),
-              ...(settings.useArtwork && tmdbEnrichment.logo ? { logo: tmdbEnrichment.logo } : {}),
-              ...(settings.useDetails && tmdbRuntime > 0 ? { runtimeMinutes: tmdbRuntime } : {}),
-              ...(settings.useDetails && tmdbEnrichment.ageRating ? { ageRating: tmdbEnrichment.ageRating } : {}),
-              ...(settings.useDetails && tmdbEnrichment.status ? { status: tmdbEnrichment.status } : {})
-            }
-          : {};
-        const mergedHero = {
-          ...sourceHero,
-          heroMetaEnriched: Boolean(meta || tmdbEnrichment),
-          heroMetaEnriching: false,
-          ...(mdbImdbRating != null ? { imdbRating: Number(mdbImdbRating) } : enrichedImdb != null ? { imdbRating: enrichedImdb } : {}),
-          ...(meta ? runtimePatch : {}),
-          ...(meta?.released ? { released: meta.released } : {}),
-          ...(meta?.releaseInfo ? { releaseInfo: meta.releaseInfo } : {}),
-          ...(Array.isArray(meta?.genres) && meta.genres.length ? { genres: meta.genres } : {}),
-          ...(meta?.description ? { description: meta.description } : {}),
-          ...(meta?.logo ? { logo: meta.logo } : {}),
-          ...(meta?.background ? { background: meta.background } : {}),
-          ...tmdbPatch
-        };
-        return commitHero(mergedHero, { merge: true });
+          tmdbEnrichment && String(this.heroItem?.id || "") === itemId ? this.heroItem : deferCommit ? hero : this.heroItem;
+        return commitHero(buildEnrichedHero(sourceHero, meta, tmdbEnrichment, mdbImdbRating), { merge: true });
       };
-      const tmdbPromise = fetchModernHeroTmdbEnrichment(hero, itemType).catch(() => null);
-      void tmdbPromise
-        .then((enrichment) => {
-          latestTmdbEnrichment = enrichment;
-          if (enrichment) {
-            return commitMetadataResult(latestMetadataResult, {
-              late: true,
-              tmdbEnrichment: enrichment
-            });
-          }
-          return null;
-        })
-        .catch(() => {});
-      try {
-        // Promise.race does not cancel the repository request. Keep it available
-        // so a slow but successful metadata response can still update this hero.
-        metadataPromise = metaRepository.getMetaFromAllAddons(itemType, itemId);
-        const result = await Promise.race([
-          metadataPromise,
-          new Promise((_, reject) => setTimeout(() => reject(new Error("hero-enrich-timeout")), 4000))
-        ]);
-        if (!canCommitHero()) {
-          return;
-        }
-        latestMetadataResult = result;
-        if (result?.status !== "success" || !result.data) {
-          await commitFallbackHero();
-          return;
-        }
-        await commitMetadataResult(result, { tmdbEnrichment: latestTmdbEnrichment });
-      } catch (error) {
-        await commitFallbackHero();
-        if (error?.message === "hero-enrich-timeout" && metadataPromise) {
-          void metadataPromise
-            .then((result) => {
-              latestMetadataResult = result;
-              return commitMetadataResult(result, {
-                late: true,
-                tmdbEnrichment: latestTmdbEnrichment
-              });
-            })
-            .catch(() => {});
-        }
+      // Android's focus pipeline awaits both the TMDB and external meta result
+      // before merging them (external base, TMDB on top) and publishing once.
+      // Publishing external metadata alone while TMDB is still pending reveals
+      // the raw/catalog-language hero, then swaps it for the localized one.
+      const [tmdbEnrichment, result] = await (options?.loadMetadata?.(hero) || this.fetchHeroMetadata(hero, itemType, { focused: true }));
+      if (!canCommitHero()) {
+        return;
       }
+      if (!tmdbEnrichment && (!result || result.status !== "success" || !result.data)) {
+        commitFallbackHero();
+        return;
+      }
+      commitMetadataResult(result, tmdbEnrichment);
+    },
+    // The addon may take longer for a title nobody is waiting for.
+    fetchHeroMetadata(hero, itemType, { focused = false, tmdb = true } = {}) {
+      const metadataPromise = metaRepository
+        .getMetaFromAllAddons(itemType, String(hero.id), hero.addonBaseUrl)
+        .then((result) => {
+          if (result?.status !== "source-sufficient") {
+            return result;
+          }
+          // Android keeps the list data when its own addon would answer, and
+          // still fetches the full details in the background for Details.
+          void metaRepository.getMetaFromAllAddons(itemType, String(hero.id)).catch(() => null);
+          return { status: "success", data: {} };
+        })
+        .catch(() => null);
+      return Promise.all([
+        tmdb ? fetchModernHeroTmdbEnrichment(hero, itemType) : null,
+        focused ? withTimeout(metadataPromise, 4000, null) : metadataPromise
+      ]);
+    },
+    // Android's preloadAdjacentItem: enrich the neighbour of the settled title so
+    // its details are already there when the focus reaches it. One title per
+    // settled focus: the next one, or the previous when the next is done.
+    async preloadAdjacentHero(node) {
+      if (node?.dataset?.rowIndex == null || node.dataset.itemIndex == null) {
+        return;
+      }
+      const rowIndex = Number(node.dataset.rowIndex);
+      const itemIndex = Number(node.dataset.itemIndex);
+      const readHero = (index) => {
+        const row = this.rows?.[rowIndex] || null;
+        return normalizeHomeRowItem(row, row?.result?.data?.items?.[index] || null);
+      };
+      const adjacentIndex = [itemIndex + 1, itemIndex - 1].find((index) => {
+        const candidate = readHero(index);
+        return Boolean(candidate?.id) && shouldEnrichModernHero(candidate);
+      });
+      if (adjacentIndex == null) {
+        return;
+      }
+      const hero = readHero(adjacentIndex);
+      const itemType = String(hero.type || hero.apiType || "movie");
+      const loadToken = this.homeLoadToken;
+      const [[tmdbEnrichment, result], mdbImdbRating] = await Promise.all([
+        this.fetchHeroMetadata(hero, itemType),
+        fetchHeroImdbRating(hero, hero.id, itemType)
+      ]);
+      const meta = result?.status === "success" && result.data ? result.data : null;
+      const latestHero = readHero(adjacentIndex);
+      if (
+        (!meta && !tmdbEnrichment) ||
+        this.homeLoadToken !== loadToken ||
+        buildHeroIdentity(latestHero) !== buildHeroIdentity(hero) ||
+        !shouldEnrichModernHero(latestHero)
+      ) {
+        return;
+      }
+      this.mergeHeroIntoCatalogState(hero.id, buildEnrichedHero(latestHero, meta, tmdbEnrichment, mdbImdbRating));
     },
     mergeHeroIntoCatalogState(itemId, mergedHero) {
       this.heroCandidates = (this.heroCandidates || []).map((item) => {
@@ -228,8 +270,9 @@ export function createHomeScreenMethods11() {
         };
       });
     },
-    isModernPosterNode(node) {
-      return this.layoutMode === "modern" && Boolean(node?.classList?.contains("home-poster-card"));
+    // Android expands focused posters in Modern and Classic (ContentCard); Grid never expands.
+    isExpandablePosterNode(node) {
+      return (this.layoutMode === "modern" || this.layoutMode === "classic") && Boolean(node?.classList?.contains("home-poster-card"));
     },
     resolveCollectionFolderTargetFromNode(node) {
       if (!(node instanceof HTMLElement)) {
@@ -279,30 +322,101 @@ export function createHomeScreenMethods11() {
       return Boolean(this.resolveCollectionFolderTargetFromNode(node));
     },
     shouldPreserveCollectionHeroMedia(node) {
-      if (Platform.isVidaa()) return false;
       if (!this.isCollectionFolderNode(node)) {
         return false;
       }
       return Boolean(firstNonEmpty(this.getNodeHeroSource(node)?.heroVideoUrl));
     },
     hydrateCollectionFocusGif(node, active = false) {
+      if (active && this?.activeCollectionFocusGifNode && this.activeCollectionFocusGifNode !== node) {
+        this.hydrateCollectionFocusGif?.(this.activeCollectionFocusGifNode, false);
+      }
       const gifNode = node?.querySelector?.(".home-poster-focus-gif") || null;
       if (!(gifNode instanceof HTMLImageElement)) {
+        if (!active && this && this.activeCollectionFocusGifNode === node) {
+          this.activeCollectionFocusGifNode = null;
+        }
         return;
       }
-      if (active && !Platform.isVidaa()) {
-        const src = String(gifNode.dataset.src || gifNode.getAttribute("src") || "").trim();
-        if (src && !gifNode.getAttribute("src")) {
-          gifNode.setAttribute("src", src);
+      if (active) {
+        if (this) {
+          this.activeCollectionFocusGifNode = node;
         }
-        node.classList.add("is-focus-gif-active");
+        const src = String(gifNode.dataset.src || gifNode.getAttribute("src") || "").trim();
+        if (!src) {
+          return;
+        }
+        if (gifNode.getAttribute("src")) {
+          node.classList.add("is-focus-gif-active");
+          return;
+        }
+        const pending = focusGifRequests.get(gifNode);
+        if (pending?.src === src) {
+          return;
+        }
+        // Android fades the overlay in once the bounded decode succeeds
+        // (`gifAlpha` on Coil `onSuccess`), so the class that starts the CSS
+        // fade goes on with the source that finally paints it.
+        const paint = (value) => {
+          gifNode.setAttribute("src", value);
+          node.classList.add("is-focus-gif-active");
+        };
+        // Android bounds every focus overlay decode to the card pixels
+        // (Coil `.size(requestWidthPx, requestHeightPx)`). An <img> always
+        // decodes at natural size, so a static high-resolution overlay costs
+        // the full bitmap even when the card paints a few hundred pixels.
+        // Animated assets are refused by the rescaler and paint immediately.
+        if (
+          shouldRescaleHomeArtwork() &&
+          shouldQueueRescale(src, { width: 1, height: 1, fit: "fill" }) &&
+          !isKnownUnrescalableHomeArtwork(src)
+        ) {
+          // `.home-collection-card .home-poster-focus-gif` is object-fit: fill
+          // in every layout, so the card box is exactly what Android decodes.
+          const rect = gifNode.getBoundingClientRect();
+          const ratio = getTvArtworkPixelRatio();
+          const width = Math.round(rect.width * ratio);
+          const height = Math.round(rect.height * ratio);
+          if (width > 0 && height > 0) {
+            const request = { src };
+            const isStale = () => !gifNode.isConnected || gifNode.dataset.src !== src || !node.classList.contains("focused");
+            focusGifRequests.set(gifNode, request);
+            rescaleHomeArtwork(src, { width, height, fit: "fill", priority: 0, isStale }).then((objectUrl) => {
+              if (focusGifRequests.get(gifNode) === request) {
+                focusGifRequests.delete(gifNode);
+              }
+              // The card blurred while the worker ran: hand the url back
+              // instead of decoding it into an overlay nobody sees.
+              if (!objectUrl) {
+                if (!isStale()) {
+                  paint(src);
+                }
+                return;
+              }
+              if (isStale()) {
+                releaseHomeArtwork(objectUrl);
+                return;
+              }
+              paint(objectUrl);
+            });
+            return;
+          }
+        }
+        paint(src);
         return;
       }
       node.classList.remove("is-focus-gif-active");
+      if (this && this.activeCollectionFocusGifNode === node) {
+        this.activeCollectionFocusGifNode = null;
+      }
       // Match Android's focused-only GIF lifecycle: hiding the overlay is not
       // enough on TV browsers because an <img> with src keeps decoding/animating.
       // Preserve data-src so the asset can be loaded again on the next focus.
+      const painted = String(gifNode.getAttribute("src") || "");
       gifNode.removeAttribute("src");
+      // A rescaled overlay paints a pooled blob url; keep its reference counted
+      // so the pool can reclaim the slot. Original urls are a no-op.
+      releaseHomeArtwork(painted);
     },
     syncFocusedCollectionCardState() {
       const focused = this.getCurrentFocusedNode();

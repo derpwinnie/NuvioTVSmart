@@ -1,5 +1,5 @@
-import { customPosterForItem, posterFallbackAttributes } from "../../../core/poster/customPoster.js";
-/* eslint-disable no-unused-vars */
+import { posterFallbackAttributes } from "../../../core/poster/customPoster.js";
+import { posterGridArtwork, renderPosterGridLogo } from "../../components/posterGrid.js";
 import * as internals from "./searchScreen.js";
 
 export function createSearchScreenMethods02() {
@@ -9,6 +9,7 @@ export function createSearchScreenMethods02() {
     I18n,
     contentTextDirection,
     isTitleItemWatched,
+    renderTitleStatusBadge,
     renderTitleWatchedBadge,
     filterReleasedItems,
     buildSearchScheduleIndices,
@@ -23,6 +24,7 @@ export function createSearchScreenMethods02() {
     getSearchDiscoverResultsPerRow,
     getSearchCatalogBatchSize,
     getSearchCatalogTimeoutMs,
+    SEARCH_ROW_PUBLISH_THROTTLE_MS,
     formatReleaseYear,
     withTimeout,
     buildRowStateKey
@@ -106,12 +108,7 @@ export function createSearchScreenMethods02() {
           const rawItems = entry.result?.data?.items || [];
           const items = this.layoutPrefs?.hideUnreleasedContent ? filterReleasedItems(rawItems) : rawItems;
           return {
-            title: formatCatalogRowTitle(
-              entry.catalogName,
-              entry.addonName,
-              entry.type,
-              this.layoutPrefs?.catalogTypeSuffixEnabled !== false
-            ),
+            title: formatCatalogRowTitle(entry.catalogName, entry.type, this.layoutPrefs?.catalogTypeSuffixEnabled !== false),
             subtitle: this.layoutPrefs?.catalogAddonNameEnabled !== false ? `from ${entry.addonName || "Addon"}` : "",
             type: entry.type,
             addonBaseUrl: entry.addonBaseUrl,
@@ -134,16 +131,22 @@ export function createSearchScreenMethods02() {
       this.activeSearchControllers = new Set();
       controllers?.forEach((controller) => controller.abort());
     },
-    async searchRows(query, { token = this.loadToken, onFirstResults = null } = {}) {
+    async searchRows(query, { token = this.loadToken, onRowsPublished = null } = {}) {
       const addons = await addonRepository.getInstalledAddons({ includeMediaServers: true });
       if (token !== this.loadToken) return [];
       const searchableCatalogs = buildSearchTargets(addons);
+      if (!searchableCatalogs.length) {
+        this.searchError = t("search_error_no_catalogs", {}, "No searchable catalogs found in installed addons");
+        return [];
+      }
       const scheduleIndices = buildSearchScheduleIndices(searchableCatalogs);
       const batchSize = getSearchCatalogBatchSize();
       const itemLimit = getSearchResultsPerRow();
       const responses = new Array(searchableCatalogs.length);
       let nextScheduleIndex = 0;
-      let publishedFirstResults = false;
+      let publishedRowCount = 0;
+      let publishTimer = null;
+      let hasAnswer = false;
       const runCatalogSearch = async (catalog) => {
         const controller = typeof AbortController === "function" ? new AbortController() : null;
         const controllers = (this.activeSearchControllers ||= new Set());
@@ -186,12 +189,7 @@ export function createSearchScreenMethods02() {
             const rawItems = result?.data?.items || [];
             const items = this.layoutPrefs?.hideUnreleasedContent ? filterReleasedItems(rawItems) : rawItems;
             return {
-              title: formatCatalogRowTitle(
-                catalog.catalogName,
-                catalog.addonName,
-                catalog.type,
-                this.layoutPrefs?.catalogTypeSuffixEnabled !== false
-              ),
+              title: formatCatalogRowTitle(catalog.catalogName, catalog.type, this.layoutPrefs?.catalogTypeSuffixEnabled !== false),
               subtitle: this.layoutPrefs?.catalogAddonNameEnabled !== false ? `from ${catalog.addonName || "Addon"}` : "",
               type: catalog.type,
               addonBaseUrl: catalog.addonBaseUrl,
@@ -210,14 +208,31 @@ export function createSearchScreenMethods02() {
           })
           .filter((row) => row.items.length);
 
-      const publishFirstResults = () => {
-        if (publishedFirstResults || token !== this.loadToken || typeof onFirstResults !== "function") {
+      const publishResults = () => {
+        if (publishTimer !== null) {
+          clearTimeout(publishTimer);
+          publishTimer = null;
+        }
+        if (token !== this.loadToken || typeof onRowsPublished !== "function") {
           return;
         }
         const rows = buildRows();
-        if (!rows.length) return;
-        publishedFirstResults = true;
-        onFirstResults(rows);
+        if (!rows.length || rows.length === publishedRowCount) return;
+        publishedRowCount = rows.length;
+        onRowsPublished(rows);
+      };
+
+      const schedulePublish = () => {
+        if (publishTimer !== null) return;
+        publishTimer = setTimeout(publishResults, SEARCH_ROW_PUBLISH_THROTTLE_MS);
+      };
+
+      const publishAfterCatalog = () => {
+        if (publishedRowCount === 0) {
+          publishResults();
+        } else {
+          schedulePublish();
+        }
       };
 
       const runWorker = async () => {
@@ -225,17 +240,35 @@ export function createSearchScreenMethods02() {
           const index = scheduleIndices[nextScheduleIndex];
           nextScheduleIndex += 1;
           if (typeof index !== "number") return;
-          responses[index] = await runCatalogSearch(searchableCatalogs[index]);
-          publishFirstResults();
+          const response = await runCatalogSearch(searchableCatalogs[index]);
+          responses[index] = response;
+          // Android keeps a catalog error only while no catalog has answered yet.
+          if (response.result?.status === "success") {
+            hasAnswer = true;
+          } else if (!hasAnswer && token === this.loadToken) {
+            const fix = t("error_state_fix_retry_soon", {}, "retry in a moment.");
+            this.searchError = `${t("error_state_generic_issue", {}, "Something went wrong.")}\n\n${t("error_state_possible_fix", [fix], "Possible fix: %1$s")}`;
+          }
+          publishAfterCatalog();
         }
       };
       const workerCount = Math.min(batchSize > 0 ? batchSize : searchableCatalogs.length, searchableCatalogs.length);
       await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
+      if (publishTimer !== null) {
+        clearTimeout(publishTimer);
+        publishTimer = null;
+      }
       return buildRows();
     },
     renderRows() {
       if (!Array.isArray(this.rows) || !this.rows.length) {
+        if (this.isSearchPending()) {
+          return this.renderSkeletonRows(2);
+        }
+        if (this.mode === "search" && this.searchError) {
+          return this.renderSearchError();
+        }
         if (this.mode === "search") {
           return `
               <div class="search-empty-state search-empty-state-results">
@@ -261,40 +294,88 @@ export function createSearchScreenMethods02() {
           `;
       }
 
-      return this.rows
-        .map((row, rowIndex) => {
-          const rowKey = row.stateKey || buildRowStateKey(row, rowIndex);
-          const seeAllLabel = t("action_see_all", {}, "See All");
-          const seeAllArrowClass = I18n.isRtl() ? " is-rtl" : "";
-          const seeAllItems = Array.isArray(row.initialItems) ? row.initialItems : row.items || [];
-          const hasEnoughForSeeAll = seeAllItems.length >= 15;
-          return `
-          <section class="search-results-row" data-row-key="${escapeHtml(rowKey)}">
-            <h3 class="search-results-title" dir="${contentTextDirection(row.title)}">${row.title}</h3>
-            ${row.subtitle ? `<div class="search-results-subtitle" dir="${contentTextDirection(row.subtitle)}">${row.subtitle}</div>` : ""}
+      const rowsHtml = this.rows.map((row, rowIndex) => renderRowHtml(this, row, rowIndex)).join("");
+      return this.isSearchPending() ? rowsHtml + this.renderSkeletonRows(1) : rowsHtml;
+    },
+    /** Android ErrorState: the text before the first colon is highlighted. */
+    renderSearchError() {
+      const message = this.searchError;
+      const labelEnd = Math.max(0, message.indexOf(":"));
+      return `
+          <div class="search-error-state">
+            <p><strong>${escapeHtml(message.slice(0, labelEnd))}</strong>${escapeHtml(message.slice(labelEnd))}</p>
+            <button class="search-error-retry focusable" type="button" data-action="retrySearch" data-row-key="search-error">
+              ${escapeHtml(t("action_retry", {}, "Retry"))}
+            </button>
+          </div>
+        `;
+    },
+    /** Android TV placeholder rows: blank titles and eight shimmering posters. */
+    renderSkeletonRows(count) {
+      const card = `
+                <div class="search-result-card">
+                  <div class="search-result-poster-wrap"></div>
+                  <div class="search-result-name">&nbsp;</div>
+                  <div class="search-result-date">&nbsp;</div>
+                </div>`;
+      return `
+          <section class="search-skeleton-row" aria-hidden="true">
+            <h3 class="search-results-title">&nbsp;</h3>
+            ${this.layoutPrefs?.catalogAddonNameEnabled !== false ? `<div class="search-results-subtitle">&nbsp;</div>` : ""}
+            <div class="search-results-track">${card.repeat(8)}
+            </div>
+          </section>
+        `.repeat(count);
+    },
+    renderRow(row = {}, rowIndex = 0) {
+      return renderRowHtml(this, row, rowIndex);
+    }
+  };
+  function renderRowHtml(screen, row = {}, rowIndex = 0) {
+    const rowKey = row.stateKey || buildRowStateKey(row, rowIndex);
+    const seeAllLabel = t("action_see_all", {}, "See All");
+    const seeAllArrowClass = I18n.isRtl() ? " is-rtl" : "";
+    const seeAllItems = Array.isArray(row.initialItems) ? row.initialItems : row.items || [];
+    const hasEnoughForSeeAll = seeAllItems.length >= 15;
+    return `
+          <section class="search-results-row" data-row-key="${escapeHtml(rowKey)}" data-results-query="${escapeHtml(screen.resultsQuery || "")}">
+            <h3 class="search-results-title" dir="${contentTextDirection(row.title)}">${escapeHtml(row.title || "")}</h3>
+            ${row.subtitle ? `<div class="search-results-subtitle" dir="${contentTextDirection(row.subtitle)}">${escapeHtml(row.subtitle)}</div>` : ""}
             <div class="search-results-track">
               ${(row.items || [])
-                .map((item) => customPosterForItem(item, "search"))
+                .map((item) => posterGridArtwork(item, "search", screen.layoutPrefs))
                 .map(
-                  (item) => `
-                <article class="search-result-card focusable"
+                  ({ item, forced, shapeClass, image, logo, overlayTitle }) => `
+                <article class="search-result-card focusable${shapeClass}"
                          data-action="openDetail"
-                         data-item-id="${item.id || ""}"
-                         data-item-type="${item.type || row.type || "movie"}"
-                         data-item-title="${item.name || "Untitled"}"
+                         data-item-id="${escapeHtml(item.id || "")}"
+                         data-item-type="${escapeHtml(item.type || row.type || "movie")}"
+                         data-item-title="${escapeHtml(item.name || "Untitled")}"
                          data-poster-src="${escapeHtml(item.poster || "")}"
                          data-backdrop-src="${escapeHtml(item.background || item.backdrop || item.landscapePoster || "")}"
+                         data-logo-src="${escapeHtml(item.logo || "")}"
                          data-addon-base-url="${escapeHtml(row.addonBaseUrl || item.addonBaseUrl || "")}"
                          data-addon-id="${escapeHtml(row.addonId || item.addonId || "")}"
                          data-addon-name="${escapeHtml(row.addonName || item.addonName || "")}"
                          data-catalog-type="${escapeHtml(row.type || item.catalogType || "")}"
                          data-row-key="${escapeHtml(rowKey)}">
                   <div class="search-result-poster-wrap">
-                    ${item.poster ? `<img class="search-result-poster" ${posterFallbackAttributes(item)} src="${item.poster}" alt="" loading="lazy" decoding="async" />` : `<div class="search-result-poster placeholder"></div>`}
-                    ${isTitleItemWatched(item, this.watchedTitleIds) ? renderTitleWatchedBadge() : ""}
+                    ${image ? `<img class="search-result-poster" ${posterFallbackAttributes(item, forced)} src="${escapeHtml(image)}" alt="" loading="lazy" decoding="async" />` : `<div class="search-result-poster placeholder"></div>`}
+                    ${renderPosterGridLogo(escapeHtml(logo), escapeHtml(overlayTitle))}
+                    ${
+                      typeof renderTitleStatusBadge === "function"
+                        ? renderTitleStatusBadge(item, screen.watchedTitleIds)
+                        : isTitleItemWatched(item, screen.watchedTitleIds)
+                          ? renderTitleWatchedBadge()
+                          : ""
+                    }
                   </div>
-                  <div class="search-result-name" dir="${contentTextDirection(item.name || "Untitled")}">${item.name || "Untitled"}</div>
-                  <div class="search-result-date">${formatReleaseYear(item)}</div>
+                  ${
+                    screen.layoutPrefs?.posterLabelsEnabled !== false
+                      ? `<div class="search-result-name" dir="${contentTextDirection(item.name || "Untitled")}">${escapeHtml(item.name || "Untitled")}</div>
+                  <div class="search-result-date">${escapeHtml(formatReleaseYear(item))}</div>`
+                      : ""
+                  }
                 </article>
               `
                 )
@@ -304,12 +385,12 @@ export function createSearchScreenMethods02() {
                   ? `
                 <article class="search-result-card search-seeall-card focusable"
                          data-action="openCatalogSeeAll"
-                         data-addon-base-url="${row.addonBaseUrl || ""}"
-                         data-addon-id="${row.addonId || ""}"
-                         data-addon-name="${row.addonName || ""}"
-                         data-catalog-id="${row.catalogId || ""}"
-                         data-catalog-name="${row.catalogName || ""}"
-                         data-catalog-type="${row.type || "movie"}"
+                         data-addon-base-url="${escapeHtml(row.addonBaseUrl || "")}"
+                         data-addon-id="${escapeHtml(row.addonId || "")}"
+                         data-addon-name="${escapeHtml(row.addonName || "")}"
+                         data-catalog-id="${escapeHtml(row.catalogId || "")}"
+                         data-catalog-name="${escapeHtml(row.catalogName || "")}"
+                         data-catalog-type="${escapeHtml(row.type || "movie")}"
                          data-row-index="${rowIndex}"
                          data-row-key="${escapeHtml(rowKey)}">
                   <div class="search-seeall-inner">
@@ -323,8 +404,5 @@ export function createSearchScreenMethods02() {
             </div>
           </section>
         `;
-        })
-        .join("");
-    }
-  };
+  }
 }

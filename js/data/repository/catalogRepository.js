@@ -10,9 +10,16 @@ import { addonRepository } from "./addonRepository.js";
 // recently used pages only (issue #1250).
 const MAX_CACHED_CATALOG_PAGES = 96;
 
+// Android has no catalog-response cache: every Home refresh re-requests page
+// one. On Smart TV the page cache exists to keep navigation cheap, so it is
+// bounded by the same freshness window Home uses; a page older than that is a
+// miss and Home's stale refresh bypasses the cache outright (issue #1905).
+const CATALOG_PAGE_CACHE_TTL_MS = 15 * 60 * 1000;
+
 class CatalogRepository {
   constructor() {
     this.catalogCache = new Map();
+    this.inFlightCatalogs = new Map();
     this.cacheGeneration = 0;
   }
 
@@ -21,15 +28,19 @@ class CatalogRepository {
     if (cached === undefined) {
       return undefined;
     }
+    if (cached.expiresAt <= Date.now()) {
+      this.catalogCache.delete(cacheKey);
+      return undefined;
+    }
     // Re-insert so Map iteration order doubles as least-recently-used order.
     this.catalogCache.delete(cacheKey);
     this.catalogCache.set(cacheKey, cached);
-    return cached;
+    return cached.row;
   }
 
   writeCachedCatalog(cacheKey, row) {
     this.catalogCache.delete(cacheKey);
-    this.catalogCache.set(cacheKey, row);
+    this.catalogCache.set(cacheKey, { row, expiresAt: Date.now() + CATALOG_PAGE_CACHE_TTL_MS });
     while (this.catalogCache.size > MAX_CACHED_CATALOG_PAGES) {
       const oldestKey = this.catalogCache.keys().next().value;
       this.catalogCache.delete(oldestKey);
@@ -47,7 +58,8 @@ class CatalogRepository {
     skipStep = 100,
     extraArgs = {},
     supportsSkip = false,
-    signal = null
+    signal = null,
+    forceRefresh = false
   }) {
     if (isMediaServerBase(addonBaseUrl))
       return MediaServerRepository.catalog({
@@ -70,12 +82,25 @@ class CatalogRepository {
       supportsSkip
     });
 
-    const cached = this.readCachedCatalog(cacheKey);
-    if (cached) {
-      return {
-        status: "success",
-        data: cached
-      };
+    // Share an in-flight request between identical concurrent calls, like
+    // metaRepository does. A caller that passes a signal keeps its own request
+    // so aborting it cannot affect anyone else.
+    const inFlightKey = signal ? null : cacheKey;
+    if (inFlightKey) {
+      const inFlight = this.inFlightCatalogs.get(inFlightKey);
+      if (inFlight) {
+        return inFlight;
+      }
+    }
+
+    if (!forceRefresh) {
+      const cached = this.readCachedCatalog(cacheKey);
+      if (cached) {
+        return {
+          status: "success",
+          data: cached
+        };
+      }
     }
 
     const url = this.buildCatalogUrl({
@@ -87,7 +112,7 @@ class CatalogRepository {
     });
 
     const cacheGeneration = this.cacheGeneration;
-    return safeApiCall(() =>
+    const request = safeApiCall(() =>
       CatalogApi.getCatalog(url, signal ? { signal } : {}).then((dto) => {
         const { metas, rawItemCount } = selectCatalogEntries(dto?.metas);
         const items = metas.map((meta) => ({
@@ -124,11 +149,21 @@ class CatalogRepository {
         return row;
       })
     );
+    if (inFlightKey) {
+      this.inFlightCatalogs.set(inFlightKey, request);
+      void request.then(() => {
+        if (this.inFlightCatalogs.get(inFlightKey) === request) {
+          this.inFlightCatalogs.delete(inFlightKey);
+        }
+      });
+    }
+    return request;
   }
 
   clearCache() {
     this.cacheGeneration += 1;
     this.catalogCache.clear();
+    this.inFlightCatalogs.clear();
   }
 
   buildCatalogUrl({ baseUrl, type, catalogId, skip = 0, extraArgs = {} }) {
@@ -166,10 +201,10 @@ class CatalogRepository {
     extraArgs = {},
     supportsSkip = false
   }) {
-    const normalizedArgs = Object.entries(extraArgs)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, value]) => `${key}=${value}`)
-      .join("&");
+    // Kept as pairs: a value may itself contain "&" or "=" (issue #2671).
+    const normalizedArgs = Object.entries(extraArgs).sort(([left], [right]) =>
+      left.localeCompare(right)
+    );
 
     return JSON.stringify([
       addonRepository.canonicalizeUrl(addonBaseUrl),
@@ -193,19 +228,40 @@ class CatalogRepository {
   }
 
   mapMeta(meta = {}) {
+    const posterShape = String(meta.posterShape || "")
+      .trim()
+      .toLowerCase();
     return {
       id: meta.id || "",
       name: meta.name || "Untitled",
       type: meta.type || "",
       poster: meta.poster || null,
+      posterShape: posterShape === "landscape" || posterShape === "square" ? posterShape : "poster",
+      rawPosterUrl: meta._rawPosterUrl || meta.rawPosterUrl || null,
       background: meta.background || null,
+      landscapePoster: meta.landscapePoster || null,
       logo: normalizeTmdbLogoUrl(meta.logo) || null,
       description: meta.description || "",
       releaseInfo: meta.releaseInfo || "",
+      released: meta.released || null,
       runtime: meta.runtime ?? null,
-      genres: Array.isArray(meta.genres) ? meta.genres : []
+      status: String(meta.status || "").trim() || null,
+      country: meta.country || null,
+      genres: Array.isArray(meta.genres) ? meta.genres : [],
+      imdbId: meta.imdbId || meta.imdb_id || null,
+      imdbRating: mapImdbRating(meta.imdbRating)
     };
   }
+}
+
+// Android's CatalogMapper keeps imdbRating as toFloatOrNull(); blank or
+// non-numeric values must not become 0 or NaN for the card and hero rating.
+function mapImdbRating(value) {
+  if (value == null || String(value).trim() === "") {
+    return null;
+  }
+  const rating = Number(value);
+  return Number.isFinite(rating) ? rating : null;
 }
 
 export const catalogRepository = new CatalogRepository();

@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./profileSelectionScreen.js";
 
 export function createProfileSelectionScreenMethods09() {
@@ -161,6 +160,9 @@ export function createProfileSelectionScreenMethods09() {
         console.warn("Failed to copy profile settings", error);
       } finally {
         this.isCopyingProfileSettings = false;
+      }
+      if (!this.isMounted) {
+        return;
       }
       this._copySettingsDialog = new NuvioDialog({
         title: success

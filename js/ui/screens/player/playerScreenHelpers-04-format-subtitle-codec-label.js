@@ -1,220 +1,12 @@
 import { PlayerController } from "../../../core/player/playerController.js";
 
-import {
-  audioTrackLabelConflictsWithCodec,
-  formatAudioCodecName,
-  getAuthoritativeAudioCodecValue,
-  getAudioTrackCodecCompatibilityText,
-  getAudioTrackLabelPrefix,
-  mapAudioTrackNativeIndexes
-} from "../../../core/player/audioTrackCodecMetadata.js";
-
-import {
-  canReleasePlayingNativeStartupAudioGate,
-  hasOnlyImplicitStartupAudioOptions,
-  selectStartupAudioFallbackOption,
-  shouldAllowNativePlaybackDuringStartupAudioGate
-} from "../../../core/player/startupAudioGatePolicy.js";
-
-import {
-  isRecoverableHlsFragmentTimeout,
-  isExpiredStreamUrl,
-  isTerminalHlsHttpStatus
-} from "../../../core/player/hlsNetworkErrorPolicy.js";
-
-import { deltaMsForKeyRepeat } from "../../../core/player/playerScrubRates.js";
-
-import {
-  ASPECT_MODE_DEFINITIONS,
-  aspectModeIndex,
-  normalizeAspectMode,
-  parseAspectRatio,
-  resolveAspectRender
-} from "../../../core/player/playerAspect.js";
-
-import { buildClockFormatOptions, resolveSystemHour12 } from "../../../core/player/clockFormat.js";
-
-import { calculateRemainingPlaybackMilliseconds } from "../../../core/player/playbackEndTime.js";
-
-import { resolveSubtitleStyleControlAvailability } from "../../../core/player/subtitlePresentationCapabilities.js";
-
-import { shouldTreatAsNaturalPlaybackCompletion } from "../../../core/player/naturalPlaybackCompletion.js";
-
-import { ensureWebOsImageProxyReady, normalizeImageUrl, onWebOsImageProxyReady } from "../../../core/media/imageProxy.js";
-
-import {
-  getCachedAddonLogoDisplayUrl,
-  hasFailedAddonLogo,
-  normalizeAddonLogoUrl,
-  preloadAddonLogoImages,
-  requestAddonLogo
-} from "../../../core/media/addonLogoCache.js";
-
-import { localMediaTracksRepository } from "../../../data/repository/localMediaTracksRepository.js";
-
-import { localMediaSubtitleRepository } from "../../../data/repository/localMediaSubtitleRepository.js";
-
-import { localMediaBitmapSubtitleRepository } from "../../../data/repository/localMediaBitmapSubtitleRepository.js";
-
-import { localMediaEmbeddedSubtitleRepository } from "../../../data/repository/localMediaEmbeddedSubtitleRepository.js";
-
-import { subtitleRepository } from "../../../data/repository/subtitleRepository.js";
-
-import { streamRepository } from "../../../data/repository/streamRepository.js";
-
-import { addonRepository } from "../../../data/repository/addonRepository.js";
-
-import { parentalGuideRepository } from "../../../data/repository/parentalGuideRepository.js";
-
-import { skipIntroRepository } from "../../../data/repository/skipIntroRepository.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import { DeviceLocalPlayerPreferences } from "../../../data/local/deviceLocalPlayerPreferences.js";
-
-import { StreamBadgeSettingsStore } from "../../../data/local/streamBadgeSettingsStore.js";
-
-import { TorrentSettingsStore } from "../../../data/local/torrentSettingsStore.js";
-
-import { matchStreamBadges } from "../../../core/streams/streamBadgeRules.js";
-
-import { hasReleaseToken } from "../../../core/streams/releaseToken.js";
-
-import { isAutoPlayEffectivelyEnabled, selectAutoPlayStream } from "../../../core/streams/streamAutoPlaySelector.js";
-
-import { orderStreamsByAddonOrder } from "../../../core/streams/streamOrdering.js";
-
-import { metaRepository } from "../../../data/repository/metaRepository.js";
-
-import { I18n } from "../../../i18n/index.js";
+import { getAudioTrackCodecCompatibilityText } from "../../../core/player/audioTrackCodecMetadata.js";
 
 import { Environment } from "../../../platform/environment.js";
 
 import { TizenCapabilities } from "../../../platform/tizen/tizenCapabilities.js";
 
-import { Router } from "../../navigation/routerState.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { DirectDebridResolver } from "../../../core/debrid/directDebridResolver.js";
-
-import { DebridStreamPresentation } from "../../../core/debrid/directDebridStreamPresentation.js";
-
-import { TrackingScrobbleService } from "../../../data/repository/trackingScrobbleService.js";
-
-import { WebOsEngineFsResolver } from "../../../core/p2p/webosEngineFsResolver.js";
-
-import { TizenStreamingServerResolver } from "../../../core/p2p/tizenStreamingServerResolver.js";
-
-import { TizenEngineFsService } from "../../../platform/tizen/tizenEngineFsService.js";
-
-import { requestWebOsCompanionService, subscribeWebOsCompanionService } from "../../../platform/webos/webosCompanionService.js";
-
-import { WebOsLunaService } from "../../../platform/webos/webosLunaService.js";
-
-import { StreamPreferencesStore } from "../../../data/local/streamPreferencesStore.js";
-
-import { buildStreamResumeIdentity } from "../../../core/streams/streamResumeIdentity.js";
-
-import { TrackPreferencesStore } from "../../../data/local/trackPreferencesStore.js";
-
-import { SubtitleDelayPreferencesStore } from "../../../data/local/subtitleDelayPreferencesStore.js";
-
-import {
-  SUBTITLE_AUTO_SYNC_MARGIN_MS,
-  SUBTITLE_AUTO_SYNC_MAX_VISIBLE_CUES,
-  SUBTITLE_DELAY_MAX_MS,
-  SUBTITLE_DELAY_MIN_MS,
-  SUBTITLE_DELAY_OVERLAY_TIMEOUT_MS,
-  SUBTITLE_DELAY_STEP_MS,
-  calculateSubtitleAutoSyncDelayMs,
-  formatSubtitleAutoSyncDelay,
-  formatSubtitleAutoSyncTimestamp,
-  sanitizeSubtitleAutoSyncCueText,
-  selectSubtitleAutoSyncVisibleCues
-} from "../../../core/player/subtitleAutoSync.js";
-
-import { buildSubtitleRequestHeaders } from "../../../core/player/subtitleRequestHeaders.js";
-
-import { normalizeSubtitleLanguageAlias } from "../../../core/player/subtitleLanguageAliases.js";
-
-import { mdbListRatingIcon } from "../../../core/util/mdbListRatingStatus.js";
-
-import {
-  hasEpisodeAired as hasEpisodeAiredRule,
-  shouldEnterStillWatchingPrompt,
-  shouldShowNextEpisodeCard as shouldShowNextEpisodeCardRule
-} from "./playerNextEpisodeRules.js";
-
-import {
-  findActiveSkipInterval as findActiveSkipIntervalRule,
-  findFollowingPostCreditsScene,
-  getSkipIntervalTargetSeconds
-} from "../../../core/player/skipIntervalRules.js";
-
-import { normalizePlaybackDisplayLineBreaks, resolvePlaybackSourceName } from "./playbackDisplayText.js";
-
-import { formatHeroRuntime } from "../detail/episodeCardMetadata.js";
-
-import { localizedGenreLabel } from "../../../i18n/genreLabels.js";
-
-import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
-
-import {
-  buildInlineYoutubePlayerUrl,
-  PostPlayRecommendationController,
-  POST_PLAY_IN_APP_TRAILER_PLAYBACK_ENABLED
-} from "./postPlayRecommendationController.js";
-
-import { normalizePlayerEpisodeMetadata, resolvePostPlayEpisodeMetadataResolved } from "../../../core/player/playerEpisodeMetadata.js";
-
-import {
-  buildHtmlSubtitleCue,
-  getSubtitleAssAlignment,
-  getSubtitleAssAlignmentSettings,
-  parseVttCueLayout
-} from "../../../core/player/subtitleCueLayout.js";
-
-import {
-  SUBTITLE_VERTICAL_OFFSET_DEFAULT,
-  SUBTITLE_VERTICAL_OFFSET_PLAYER_STEP,
-  formatSubtitleVerticalOffset,
-  getSubtitleVerticalOffsetVh,
-  getSubtitleVerticalResidualOffsetVh,
-  normalizeSubtitleVerticalOffset,
-  splitSubtitleVerticalOffset
-} from "../../../core/player/subtitleVerticalOffset.js";
-
-import {
-  SUBTITLE_TEXT_OPACITY_STEP,
-  normalizeSubtitleTextOpacity,
-  subtitleTextColorWithOpacity
-} from "../../../core/player/subtitleTextOpacity.js";
-
-import {
-  BitmapSubtitleDecoder,
-  normalizeBitmapSubtitleFormat,
-  supportsBitmapSubtitleDecoding,
-  warmBitmapSubtitleDecoder
-} from "../../../core/player/bitmapSubtitleDecoder.js";
-
-import { isAssSubtitle, convertAssBodyToVtt } from "../../../core/player/assSubtitle.js";
-
-import { createAssRenderer } from "../../../core/player/assRenderer.js";
-
-import { decodeSubtitleResponseBody } from "../../../core/player/subtitleCharsetDetector.js";
-
-import { sanitizeSubtitleMojibake } from "../../../core/player/subtitleMojibakeSanitizer.js";
-
-import {
-  SUBTITLE_VIRTUALIZATION_DEFAULT_ROW_EXTENT,
-  SUBTITLE_VIRTUALIZATION_MIN_WINDOW,
-  SUBTITLE_VIRTUALIZATION_OVERSCAN_PX,
-  SUBTITLE_VIRTUALIZATION_THRESHOLD,
-  buildSubtitleVirtualModel,
-  getSubtitleScrollTopForIndex,
-  getSubtitleVirtualWindow
-} from "./subtitleVirtualizer.js";
+import { normalizeBitmapSubtitleFormat, supportsBitmapSubtitleDecoding } from "../../../core/player/bitmapSubtitleDecoder.js";
 
 import {
   cleanDisplayText,
@@ -333,16 +125,16 @@ export function getBitmapSubtitleSupportState(track = {}) {
 }
 
 export function getTx3gSubtitleSupportState(track = {}) {
-  if (!isTx3gSubtitleTrack(track) || !Environment.isTizen()) {
+  // ASS/SSA is not exposed by AVPlay either. On Tizen those tracks use the
+  // same local extractor as TX3G, so they share its service requirements.
+  if ((!isTx3gSubtitleTrack(track) && !isTizenAssEmbeddedSubtitleTrack(track)) || !Environment.isTizen()) {
     return { supported: true, unsupportedReason: null };
   }
 
   const capabilities = TizenCapabilities.get();
-  if (
-    (capabilities.tizenVersionKnown && capabilities.tizenMajorVersion < 4) ||
-    !capabilities.engineFsServicePackaged ||
-    capabilities.webServiceSupported === false
-  ) {
+  // Many Samsung TVs report web.service=false although the packaged service starts (#1609),
+  // so that flag must not disable the track: a failed extraction marks it instead.
+  if ((capabilities.tizenVersionKnown && capabilities.tizenMajorVersion < 4) || !capabilities.engineFsServicePackaged) {
     return { supported: false, unsupportedReason: "tizen-tx3g" };
   }
   return { supported: true, unsupportedReason: null };
@@ -357,6 +149,12 @@ export function getEmbeddedSubtitleSupportState(track = {}) {
     return {
       supported: false,
       unsupportedReason: track?.unsupportedReason || "tx3g-runtime"
+    };
+  }
+  if (isTizenAssEmbeddedSubtitleTrack(track) && track?.supported === false) {
+    return {
+      supported: false,
+      unsupportedReason: track?.unsupportedReason || "tizen-ass"
     };
   }
   return getTx3gSubtitleSupportState(track);
@@ -385,8 +183,29 @@ export function isTizenSubRipEmbeddedSubtitleTrack(track = {}) {
   return Environment.isTizen() && isSubRipSubtitleTrack(track);
 }
 
+export function isTizenAssEmbeddedSubtitleTrack(track = {}) {
+  return (
+    Environment.isTizen() &&
+    isAssSubtitleCodec(track?.codec || track?.subtitleCodec || track?.codec_name || track?.codecId || track?.format)
+  );
+}
+
+/**
+ * Android draws every text subtitle with the chosen appearance, so text tracks use the HTML overlay.
+ * Bitmap tracks (PGS) and tracks whose kind is unknown keep the TV renderer, which can draw them.
+ */
+export function autoSubtitleRenderMode(track) {
+  return track && !getEmbeddedBitmapSubtitleFormat(track) ? "html" : "native";
+}
+
 export function isTizenEmbeddedTextSubtitleFallbackTrack(track = {}) {
   return isTizenTx3gEmbeddedSubtitleTrack(track) || isTizenSubRipEmbeddedSubtitleTrack(track);
+}
+
+// Text tracks the local Tizen extractor can read by text-stream ordinal.
+// AVPlay does not expose ASS/SSA at all, so these tracks need that path.
+export function isTizenEmbeddedTextExtractorTrack(track = {}) {
+  return isTizenSubRipEmbeddedSubtitleTrack(track) || isTizenAssEmbeddedSubtitleTrack(track);
 }
 
 export function isAssSubtitleCodec(value) {
@@ -394,10 +213,11 @@ export function isAssSubtitleCodec(value) {
   if (!text) {
     return false;
   }
-  // Matroska codec id (S_TEXT/ASS|SSA), MIME aliases, and short codec names
-  // (ass|ssa) reported by ffprobe / the companion tracks endpoint.
+  // Matroska codec id (S_TEXT/ASS|SSA, or the deprecated S_ASS|S_SSA of old files, as
+  // Android isMatroskaAssCodec), MIME aliases, and short codec names (ass|ssa) reported
+  // by ffprobe / the companion tracks endpoint.
   return (
-    /^S_TEXT\/(?:ASS|SSA)$/i.test(text) ||
+    /^S_(?:TEXT\/)?(?:ASS|SSA)$/i.test(text) ||
     /^(?:text\/x-ass|application\/x-ass|text\/x-ssa|application\/x-ssa)$/i.test(text) ||
     /^(?:ass|ssa|advanced substation alpha|substation alpha)$/i.test(text)
   );
@@ -436,10 +256,11 @@ let bitmapSubtitleDecodingSupport = null;
 export function canUseEmbeddedBitmapSubtitles() {
   if (Environment.isTizen()) {
     const capabilities = TizenCapabilities.get();
-    if ((capabilities.tizenVersionKnown && capabilities.tizenMajorVersion < 4) || !capabilities.supportsWebService) {
+    // web.service=false is not reliable (#1609): a service that cannot start marks the track instead.
+    if ((capabilities.tizenVersionKnown && capabilities.tizenMajorVersion < 4) || !capabilities.engineFsServicePackaged) {
       return false;
     }
-  } else if (!Environment.isWebOS()) {
+  } else if (!Environment.extractsEmbeddedSubtitles()) {
     return false;
   }
   if (bitmapSubtitleDecodingSupport !== true) {
@@ -466,7 +287,81 @@ export function getAudioTrackSupportState(track = {}) {
   const supported = !isUnsupportedWebOsAudioTrack(track);
   return {
     supported,
-    canTryAudioConversion: !supported && Environment.isWebOS() && /dts|true[\s_-]*hd/i.test(getWebOsAudioTrackCompatibilityText(track)),
+    canTryAudioConversion:
+      !supported && Environment.isWebOS() && /dts|true[\s_-]*hd|flac/i.test(getWebOsAudioTrackCompatibilityText(track)),
     unsupportedReason: supported ? null : "codec"
   };
+}
+
+export function hasWebOsAudioConversionFailed(entry) {
+  return Boolean(
+    entry?.canTryAudioConversion &&
+    PlayerController.hasWebOsDtsAudioConversionFailed?.(
+      entry.track,
+      Number.isFinite(Number(entry.track?.nativeTrackIndex))
+        ? Number(entry.track.nativeTrackIndex)
+        : (entry.embeddedAudioTrackIndex ?? entry.audioTrackIndex)
+    )
+  );
+}
+
+// Android TrackInfo.subtitleFormatBadge: only the formats that matter to a viewer get a badge,
+// ASS for styled text and PGS, VobSub or DVB for image subtitles; other codecs show nothing.
+const SUBTITLE_FORMAT_BADGES = new Map([
+  ...[
+    "ass",
+    "ssa",
+    "textass",
+    "textssa",
+    "textxass",
+    "textxssa",
+    "applicationass",
+    "applicationssa",
+    "applicationxass",
+    "applicationxssa",
+    "advancedsubstationalpha",
+    "substationalpha"
+  ].map((key) => [key, "ASS"]),
+  ...["pgs", "hdmvpgs", "hdmvpgssubtitle", "pgssub", "applicationpgs"].map((key) => [key, "PGS"]),
+  ...["vobsub", "dvdsubtitle", "dvdsub", "applicationxvobsub", "applicationvobsub"].map((key) => [key, "VobSub"]),
+  ...["dvb", "dvbsub", "dvbsubs", "dvbsubtitle", "applicationdvbsubs", "applicationdvbsubtitle"].map((key) => [key, "DVB"])
+]);
+
+export function getSubtitleFormatBadge(track = {}) {
+  const codecs = [
+    track?.bitmapSubtitleFormat,
+    track?.codec,
+    track?.subtitleCodec,
+    track?.codec_name,
+    track?.codecId,
+    track?.codec_id,
+    track?.codecs,
+    track?.format,
+    track?.raw?.codec,
+    track?.raw?.codec_name,
+    track?.raw?.codecId
+  ];
+  for (const codec of codecs) {
+    // Matroska ids (S_TEXT/ASS, S_HDMV/PGS, S_VOBSUB, S_DVBSUB), MIME types and ffprobe names.
+    const key = String(codec || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^s_/, "")
+      .replace(/[^a-z0-9]/g, "");
+    const badge = SUBTITLE_FORMAT_BADGES.get(key);
+    if (badge) {
+      return badge;
+    }
+  }
+  return null;
+}
+
+/** Android Subtitle.subtitleFormatBadge: add-on and stream subtitles get ASS for an .ass/.ssa file. */
+export function getAddonSubtitleFormatBadge(subtitle = {}) {
+  const path = String(subtitle?.url || "")
+    .split("#")[0]
+    .split("?")[0]
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  return path.endsWith(".ass") || path.endsWith(".ssa") ? "ASS" : null;
 }

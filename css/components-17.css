@@ -31,11 +31,6 @@
   width: 40px;
 }
 
-.home-screen-shell.home-layout-modern .home-modern-hero-meta-line .home-hero-dot,
-.home-screen-shell.home-layout-modern .home-modern-hero-secondary .home-hero-dot {
-  color: rgba(255, 255, 255, 0.34);
-}
-
 .home-screen-shell.home-layout-modern .home-modern-rows-viewport {
   position: absolute;
   left: 0;
@@ -47,11 +42,13 @@
   overflow-x: hidden;
   scrollbar-width: none;
   scroll-padding-top: 0;
+  will-change: scroll-position;
   transition: opacity 480ms ease;
 }
 
 /* Android TV parity: once the hero trailer has rendered its first frame in
-   fullscreen, fade the rows and hero metadata while keeping the title/logo. */
+   fullscreen, fade the rows and hero metadata while keeping the title/logo.
+   The gradients only back that text, so they go with it. */
 
 .home-screen-shell.home-layout-modern.home-modern-fullscreen-backdrop
   .home-modern-stage.is-hero-trailer-active
@@ -64,7 +61,13 @@
   .home-modern-hero-secondary,
 .home-screen-shell.home-layout-modern.home-modern-fullscreen-backdrop
   .home-modern-stage.is-hero-trailer-active
-  .home-hero-description {
+  .home-hero-description,
+.home-screen-shell.home-layout-modern.home-modern-fullscreen-backdrop
+  .home-modern-stage.is-hero-trailer-active
+  .home-modern-hero-media::before,
+.home-screen-shell.home-layout-modern.home-modern-fullscreen-backdrop
+  .home-modern-stage.is-hero-trailer-active
+  .home-modern-hero-media::after {
   opacity: 0;
 }
 
@@ -123,9 +126,10 @@
 }
 
 .home-screen-shell.home-layout-modern .home-row-title {
-  font-size: 26px;
-  line-height: 1.2;
+  font-size: 32px; /* ATV titleMedium 16sp -> 32px */
+  line-height: 48px; /* ATV titleMedium lineHeight 24sp -> 48px */
   font-weight: 600;
+  letter-spacing: 0.3px;
 }
 
 .home-screen-shell.home-layout-modern .home-track {
@@ -138,10 +142,12 @@
   align-items: flex-end;
 }
 
-/* Hint the compositor only while the camera is actually moving; paying for a
-   promoted layer on every idle row would cost memory, especially on TV GPUs. */
-.home-screen-shell.home-layout-modern .home-track.is-camera-scrolling,
-.home-screen-shell.home-layout-modern .home-modern-rows-viewport.is-camera-scrolling {
+/* Keep unparked modern rows promoted so horizontal D-pad scrolling does not
+   re-rasterize the track on Frame 2; legacy/constrained runtimes opt out. */
+body:not(.legacy-webos):not(.webos-unpromoted-home-tracks):not(.performance-constrained)
+  .home-screen-shell.home-layout-modern
+  .home-row:not(.home-row-parked)
+  .home-track {
   will-change: scroll-position;
 }
 
@@ -172,7 +178,6 @@
 
 .home-screen-shell.home-layout-modern .home-poster-card:not(.is-landscape),
 .home-screen-shell.home-layout-modern .home-seeall-card {
-  --home-poster-radius: 24px;
   flex-basis: var(--home-modern-portrait-poster-width);
   min-width: var(--home-modern-portrait-poster-width);
   max-width: var(--home-modern-portrait-poster-width);
@@ -217,8 +222,151 @@
     transform 180ms ease-out;
 }
 
-.home-screen-shell.home-layout-modern .home-poster-card.is-landscape .home-poster-copy {
+/* An addon's own posterShape, outside Landscape Poster Mode. Android catalogCardMetrics:
+   wide cards use the landscape size, squares are as wide as a poster is tall. */
+.home-screen-shell.home-layout-modern .home-poster-card.is-shape-landscape {
+  --home-modern-portrait-poster-width: var(--home-landscape-poster-width);
+  --home-modern-portrait-poster-height: var(--home-landscape-poster-height);
+  --home-modern-portrait-expanded-width: var(--home-landscape-poster-width);
+}
+
+.home-screen-shell.home-layout-modern .home-poster-card.is-shape-square {
+  --home-modern-portrait-poster-width: var(--home-modern-portrait-poster-height);
+}
+
+/* Android ContentCard (Classic): squares are 170 dp whatever the card width. */
+.home-screen-shell.home-layout-classic .home-poster-card.is-shape-landscape {
+  --home-poster-width: var(--home-landscape-poster-width);
+  --home-poster-height: var(--home-landscape-poster-height);
+  --home-poster-expanded-width: var(--home-landscape-poster-width);
+}
+
+.home-screen-shell.home-layout-classic .home-poster-card.is-shape-square {
+  --home-poster-width: 340px;
+  --home-poster-height: 340px;
+  --home-poster-expanded-width: 604px;
+}
+
+.home-screen-shell.home-layout-classic
+  .home-poster-card:not(.home-collection-card)
+  .home-poster-frame {
+  height: var(--home-poster-height);
+  aspect-ratio: auto;
+}
+
+/* Android CollectionRowSection: folders keep their own shape in Landscape Poster Mode too. */
+.home-screen-shell.home-layout-classic .home-collection-card {
+  --home-poster-width: var(--home-collection-width);
+  --home-poster-height: calc(var(--home-collection-width) * 1.5);
+  --home-landscape-poster-width: calc(var(--home-collection-width) * 16 / 9);
+  --home-landscape-poster-height: var(--home-collection-width);
+}
+
+.home-screen-shell.home-layout-classic .home-collection-card.is-collection-square {
+  --home-poster-height: var(--home-collection-width);
+}
+
+/* Landscape Poster Mode in Classic and Grid: backdrop with the logo, or the title, over it. */
+.home-screen-shell.home-layout-grid
+  .home-poster-card.is-landscape:not(.home-collection-card)
+  .home-poster-frame {
+  height: 0;
+  aspect-ratio: auto;
+  padding-bottom: calc(56.18% - 4px);
+}
+
+.home-screen-shell.home-layout-classic .is-landscape .home-poster-landscape-copy,
+.home-screen-shell.home-layout-grid .is-landscape .home-poster-landscape-copy {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 2;
+  display: block;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0) 58%, rgba(0, 0, 0, 0.75) 100%);
+}
+
+.home-screen-shell.home-layout-classic .home-poster-landscape-logo,
+.home-screen-shell.home-layout-grid .home-poster-landscape-logo {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 62%;
+  max-width: none;
+  height: 34%;
+  max-height: none;
+  padding: 0 20px 16px;
+  box-sizing: border-box;
+  object-position: left center;
+}
+
+.home-screen-shell.home-layout-classic .home-poster-landscape-title,
+.home-screen-shell.home-layout-grid .home-poster-landscape-title {
+  position: absolute;
+  bottom: 24px;
+  left: 0;
+  width: 62%;
+  padding: 0 20px;
+  box-sizing: border-box;
+}
+
+/* One logo at a time: the overlay above, then the expanded one over the trailer. */
+.home-screen-shell.home-layout-classic
+  .home-poster-card.is-landscape.is-expanded:not(.is-trailer-active)
+  .home-poster-expanded-gradient,
+.home-screen-shell.home-layout-classic
+  .home-poster-card.is-landscape.is-expanded:not(.is-trailer-active)
+  .home-poster-expanded-brand,
+.home-screen-shell.home-layout-classic
+  .home-poster-card.is-landscape.is-trailer-active
+  .home-poster-landscape-copy {
   display: none;
+}
+
+.home-screen-shell.home-layout-grid.home-landscape-posters
+  .home-grid-track
+  .home-seeall-card-inner {
+  aspect-ratio: 1.78;
+}
+
+/* Android GridCollectionFolderCard: the folder shape sets the height of the full column.
+   Padding works without aspect-ratio too, so the emoji has to leave the flow. */
+.home-screen-shell.home-layout-grid .home-grid-track .home-collection-card .home-poster-frame {
+  height: 0;
+  aspect-ratio: auto;
+  padding-bottom: calc(150% - 4px);
+}
+
+.home-screen-shell.home-layout-grid
+  .home-grid-track
+  .home-collection-card.is-collection-square
+  .home-poster-frame {
+  height: 0;
+  padding-bottom: calc(100% - 4px);
+}
+
+.home-screen-shell.home-layout-grid
+  .home-grid-track
+  .home-collection-card.is-collection-landscape
+  .home-poster-frame {
+  height: 0;
+  padding-bottom: calc(56.25% - 4px);
+}
+
+.home-screen-shell.home-layout-grid .home-collection-emoji {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+/* Android GridContentCard: the shape changes the height only. */
+.home-screen-shell.home-layout-grid .home-poster-card.is-shape-landscape .home-poster-frame {
+  aspect-ratio: 1.78;
+}
+
+.home-screen-shell.home-layout-grid .home-poster-card.is-shape-square .home-poster-frame {
+  aspect-ratio: 1;
 }
 
 .home-screen-shell .home-collection-card .home-poster-frame {
@@ -285,6 +433,7 @@
   inset: 0;
   width: 100%;
   height: 100%;
+  border-radius: inherit;
   opacity: 0;
   pointer-events: none;
   transition: opacity 200ms ease;
@@ -292,6 +441,9 @@
 
 .home-screen-shell .home-collection-card.is-focus-gif-active .home-poster-focus-gif {
   opacity: 1;
+  /* Keep the active animated focus GIF on its own compositor layer (matches
+     Android Modifier.graphicsLayer) so 30fps frames do not re-rasterize the row. */
+  transform: translateZ(0);
 }
 
 .home-screen-shell .home-collection-emoji {
@@ -416,10 +568,6 @@
 .home-screen-shell.home-layout-modern
   .home-poster-card.has-landscape-artwork:not(.is-trailer-active)
   .home-poster-expanded-brand {
-  display: none;
-}
-
-.home-screen-shell.home-layout-modern .home-poster-card.is-expanded .home-poster-copy {
   display: none;
 }
 

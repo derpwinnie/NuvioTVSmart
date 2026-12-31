@@ -1,7 +1,4 @@
-/* eslint-disable no-unused-vars */
-import { Platform } from "../../../platform/index.js";
 import * as internals from "./playerScreenContext.js";
-import { readableStreamText } from "../../../core/streams/streamDisplayText.js";
 
 export function createPlayerScreenMethods63() {
   const {
@@ -38,33 +35,14 @@ export function createPlayerScreenMethods63() {
       this.sourceLoadToken = Number(this.sourceLoadToken || 0) + 1;
       this.sourcesLoading = false;
     },
-    // Playback of a source failed and the user has to choose another one. VIDAA shows
-    // it as an alert on the opened sources list (see methods 75); other platforms keep
-    // the line in the list, opening the panel only when the caller asks.
-    reportPlaybackFailureToSources(message, diagnostics = {}, { openPanel = false, keepPlayback = false } = {}) {
-      if (Platform.isVidaa()) {
-        this.showVidaaSourcesAlert({ message, keepPlayback });
-        return;
-      }
-      this.sourcesError = this.formatPlaybackErrorForSources(message, diagnostics);
-      if (openPanel) {
-        this.openSourcesPanel();
-      } else {
-        this.renderSourcesPanel();
-      }
-    },
     closeSourcesPanel() {
       this.cancelSourceLoad();
       streamRepository.setLocalPluginSearchPaused(true);
       this.sourcesPanelVisible = false;
       this.sourcesLastNavigationRepeatAt = 0;
       this.sourcesError = "";
-      this.sourcesAlert = null;
       this.renderSourcesPanel();
       this.updateModalBackdrop();
-      if (Platform.isVidaa() && this.controlsVisible) {
-        this.syncControlFocusDom();
-      }
       this.resetControlsAutoHide();
     },
     async reloadSources({ forceRefresh = false } = {}) {
@@ -205,7 +183,6 @@ export function createPlayerScreenMethods63() {
       const badgeSettings = StreamBadgeSettingsStore.snapshot();
       const showAddonLogo = badgeSettings.showAddonLogo === true;
       const badgePlacement = resolvePlayerSourceBadgePlacement(badgeSettings);
-      const vidaaSourceFocusAttributes = Platform.isVidaa() ? ' tabindex="-1" role="button"' : "";
       // Keep the focused source by key: a chunk that inserts a source at the top must not
       // move the selection to another stream.
       if (this.sourcesFocus?.zone === "list" && this.sourcesFocus.key) {
@@ -216,12 +193,50 @@ export function createPlayerScreenMethods63() {
       }
       this.ensureSourcesFocus(filters, filtered);
 
+      const renderRow = (stream, index) => {
+        const focused = this.sourcesFocus.zone === "list" && this.sourcesFocus.index === index;
+        const isCurrent = this.streamCandidates[this.currentStreamIndex]?.url === stream.url;
+        const badges = renderPlayerSourceBadges(stream, badgeSettings);
+        const topBadges = badgePlacement === "TOP" ? badges : "";
+        const bottomBadges = badgePlacement === "BOTTOM" ? badges : "";
+        const addonLogoUrl = showAddonLogo ? getPlayerSourceLogoDisplayUrl(stream.addonLogo, () => this.scheduleSourceLogoRender()) : "";
+        const playingMarker = isCurrent
+          ? `<div class="player-source-playing">${escapeHtml(t("sources_playing", {}, "Playing"))}</div>`
+          : "";
+        const sourceLabel = stream.label || "Stream";
+        const sourceDescription = stream.description || stream.addonName || "";
+        const sourceAddonName = stream.addonName || t("nav_addons", {}, "Addon");
+        const sourceTitle = `<div class="player-source-title" dir="${contentTextDirection(sourceLabel)}">${escapeHtml(sourceLabel)}</div>`;
+        const mainTitle =
+          !showAddonLogo && playingMarker ? `<div class="player-source-title-row">${sourceTitle}${playingMarker}</div>` : sourceTitle;
+        const sourceSide = showAddonLogo
+          ? `<div class="player-source-side">
+              ${addonLogoUrl ? `<img class="player-source-logo" src="${escapeAttribute(addonLogoUrl)}" alt="" decoding="async" loading="lazy" referrerpolicy="no-referrer" />` : ""}
+              <div class="player-source-addon" dir="${contentTextDirection(sourceAddonName)}">${escapeHtml(sourceAddonName)}</div>
+              ${playingMarker}
+            </div>`
+          : "";
+        return `
+          <article class="player-source-card${sourceSide ? "" : " no-side"} focusable${focused ? " focused" : ""}${isCurrent ? " selected" : ""}" data-sources-zone="list" data-sources-index="${index}">
+            <div class="player-source-main">
+              ${topBadges}
+              ${mainTitle}
+              <div class="player-source-desc" dir="${contentTextDirection(sourceDescription)}">${escapeHtml(sourceDescription)}</div>
+              ${bottomBadges}
+            </div>
+            ${sourceSide}
+          </article>
+        `;
+      };
+      const focusIndex = this.sourcesFocus.zone === "list" ? this.sourcesFocus.index : -1;
+
       const nextMarkup = `
           <div class="player-sources-header">
             <div class="player-sources-title">${escapeHtml(t("sources_title", {}, "Sources"))}</div>
             <div class="player-sources-actions">
               <button class="player-sources-top-btn focusable${this.sourcesFocus.zone === "top" && this.sourcesFocus.index === 0 ? " focused" : ""}" data-top-action="reload" data-sources-zone="top" data-sources-index="0">${escapeHtml(t("sources_reload", {}, "Reload"))}</button>
               <button class="player-sources-top-btn focusable${this.sourcesFocus.zone === "top" && this.sourcesFocus.index === 1 ? " focused" : ""}" data-top-action="close" data-sources-zone="top" data-sources-index="1">${escapeHtml(t("sources_close", {}, "Close"))}</button>
+              ${this.canPlayWithoutAudio() ? `<button class="player-sources-top-btn focusable${this.sourcesFocus.zone === "top" && this.sourcesFocus.index === 2 ? " focused" : ""}" data-top-action="playWithoutAudio" data-sources-zone="top" data-sources-index="2">${escapeHtml(t("player_play_without_audio", {}, "Play anyway without audio"))}</button>` : ""}
             </div>
           </div>
 
@@ -233,23 +248,14 @@ export function createPlayerScreenMethods63() {
             )}
           </div>
 
-          ${
-            this.sourcesAlert
-              ? `<div class="player-sources-alert" role="alert">
-            ${this.sourcesAlert.title ? `<div class="player-sources-alert-title">${escapeHtml(this.sourcesAlert.title)}</div>` : ""}
-            <div class="player-sources-alert-message">${escapeHtml(this.sourcesAlert.message)}</div>
-          </div>`
-              : ""
-          }
-
           <div class="player-sources-filters">
             ${filters
               .map((filter, index) => {
                 const selected = this.sourceFilter === filter;
                 const focused = this.sourcesFocus.zone === "filter" && this.sourcesFocus.index === index;
                 return `
-                <div class="player-sources-filter focusable${selected ? " selected" : ""}${focused ? " focused" : ""}" data-sources-zone="filter" data-sources-index="${index}"${vidaaSourceFocusAttributes}>
-                  ${escapeHtml(filter === "all" ? t("subtitle_all", {}, "All") : readableStreamText(filter, Environment))}
+                <div class="player-sources-filter focusable${selected ? " selected" : ""}${focused ? " focused" : ""}" data-sources-zone="filter" data-sources-index="${index}">
+                  ${escapeHtml(filter === "all" ? t("subtitle_all", {}, "All") : filter)}
                 </div>
               `;
               })
@@ -266,47 +272,7 @@ export function createPlayerScreenMethods63() {
             ${
               !this.sourcesLoading && !filtered.length && !this.sourcesError
                 ? `<div class="player-sources-empty">${escapeHtml(t("sources_no_streams", {}, "No streams found"))}</div>`
-                : filtered
-                    .map((stream, index) => {
-                      const focused = this.sourcesFocus.zone === "list" && this.sourcesFocus.index === index;
-                      const isCurrent = this.streamCandidates[this.currentStreamIndex]?.url === stream.url;
-                      const badges = renderPlayerSourceBadges(stream, badgeSettings);
-                      const topBadges = badgePlacement === "TOP" ? badges : "";
-                      const bottomBadges = badgePlacement === "BOTTOM" ? badges : "";
-                      const addonLogoUrl = showAddonLogo
-                        ? getPlayerSourceLogoDisplayUrl(stream.addonLogo, () => this.scheduleSourceLogoRender())
-                        : "";
-                      const playingMarker = isCurrent
-                        ? `<div class="player-source-playing">${escapeHtml(t("sources_playing", {}, "Playing"))}</div>`
-                        : "";
-                      const sourceLabel = readableStreamText(stream.label || "Stream", Environment);
-                      const sourceDescription = readableStreamText(stream.description || stream.addonName || "", Environment);
-                      const sourceAddonName = readableStreamText(stream.addonName || t("nav_addons", {}, "Addon"), Environment);
-                      const sourceTitle = `<div class="player-source-title" dir="${contentTextDirection(sourceLabel)}">${escapeHtml(sourceLabel)}</div>`;
-                      const mainTitle =
-                        !showAddonLogo && playingMarker
-                          ? `<div class="player-source-title-row">${sourceTitle}${playingMarker}</div>`
-                          : sourceTitle;
-                      const sourceSide = showAddonLogo
-                        ? `<div class="player-source-side">
-                      ${addonLogoUrl ? `<img class="player-source-logo" src="${escapeAttribute(addonLogoUrl)}" alt="" decoding="async" loading="lazy" referrerpolicy="no-referrer" />` : ""}
-                      <div class="player-source-addon" dir="${contentTextDirection(sourceAddonName)}">${escapeHtml(sourceAddonName)}</div>
-                      ${playingMarker}
-                    </div>`
-                        : "";
-                      return `
-                  <article class="player-source-card${sourceSide ? "" : " no-side"} focusable${focused ? " focused" : ""}${isCurrent ? " selected" : ""}" data-sources-zone="list" data-sources-index="${index}"${vidaaSourceFocusAttributes}>
-                    <div class="player-source-main">
-                      ${topBadges}
-                      ${mainTitle}
-                      <div class="player-source-desc" dir="${contentTextDirection(sourceDescription)}">${escapeHtml(sourceDescription)}</div>
-                      ${bottomBadges}
-                    </div>
-                    ${sourceSide}
-                  </article>
-                `;
-                    })
-                    .join("")
+                : this.sourceRows.markup({ items: filtered, renderRow, focusIndex, key: this.sourceFilter })
             }
             ${
               this.sourcesLoading && filtered.length
@@ -320,18 +286,27 @@ export function createPlayerScreenMethods63() {
       // frame. Retain the exact generated markup when nothing visible changed so
       // TV browsers do not repeatedly parse/layout/paint every source card.
       const panelMounted = Boolean(panel.querySelector(".player-sources-header"));
-      const markupUnchanged = panelMounted && this.renderedSourcesMarkup === nextMarkup;
+      const markupUnchanged = panelMounted && !this.sourceRows.moved && this.renderedSourcesMarkup === nextMarkup;
       if (!markupUnchanged) {
         panel.innerHTML = nextMarkup;
+        this.sourceRows.attach(panel.querySelector(".player-sources-list"));
         this.renderedSourcesMarkup = nextMarkup;
       }
 
-      if (Platform.isVidaa()) {
-        this.syncSourcesFocusDom();
-      } else {
-        const focusedCard = panel.querySelector(".player-source-card.focused");
-        if (focusedCard) {
-          this.scrollSourcesCardIntoView(focusedCard);
+      const focusedCard = panel.querySelector(".player-source-card.focused");
+      if (focusedCard) {
+        this.scrollSourcesCardIntoView(focusedCard);
+      }
+      // A full render resets the chip row to its start; keep the selected addon chip in view, like Android.
+      const chipRow = panel.querySelector(".player-sources-filters");
+      const selectedChip = chipRow?.querySelector(".player-sources-filter.selected");
+      if (selectedChip && chipRow.scrollWidth > chipRow.clientWidth) {
+        const rowRect = chipRow.getBoundingClientRect();
+        const chipRect = selectedChip.getBoundingClientRect();
+        if (chipRect.left < rowRect.left) {
+          chipRow.scrollLeft -= rowRect.left - chipRect.left;
+        } else if (chipRect.right > rowRect.right) {
+          chipRow.scrollLeft += chipRect.right - rowRect.right;
         }
       }
     },
@@ -364,13 +339,6 @@ export function createPlayerScreenMethods63() {
         }
       });
       focusedNode.classList.add("focused");
-      if (Platform.isVidaa() && document.activeElement !== focusedNode) {
-        try {
-          focusedNode.focus({ preventScroll: true });
-        } catch (_) {
-          focusedNode.focus?.();
-        }
-      }
       if (focusedNode.classList.contains("player-source-card")) {
         this.scrollSourcesCardIntoView(focusedNode);
       }

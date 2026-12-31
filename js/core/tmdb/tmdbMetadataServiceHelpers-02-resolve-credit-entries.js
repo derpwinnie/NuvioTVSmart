@@ -1,10 +1,5 @@
-import { normalizeTmdbLanguageCode, TmdbSettingsStore } from "../../data/local/tmdbSettingsStore.js";
+import { normalizeTmdbLanguageCode } from "../../data/local/tmdbSettingsStore.js";
 
-import { TMDB_API_KEY } from "../../config.js";
-
-import { tmdbShowReleaseInfo, tmdbYearPart } from "../util/tmdbReleaseRange.js";
-
-import { sortCollectionPartsByReleaseDate } from "./tmdbCollectionOrdering.js";
 import { fetchTmdbJson } from "./tmdbService.js";
 
 import {
@@ -224,9 +219,17 @@ export function rankTmdbVideoCandidates(results = [], preferredLanguageCode = TM
 
 export async function fetchTmdbVideos({ type, tmdbId, apiKey, language }) {
   const url = `${TMDB_BASE_URL}/${type}/${encodeURIComponent(String(tmdbId))}/videos?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(language)}`;
-  const data = await fetchTmdbJson(url);
-  if (!data) {
+  // Like Android's fetchTmdbTrailers: /videos only feeds the optional trailer
+  // list, so a network failure or the deadline yields no candidates instead of
+  // rejecting the caller's enrichment. HTTP errors already return null.
+  try {
+    const data = await fetchTmdbJson(url);
+    if (!data) {
+      return [];
+    }
+    return Array.isArray(data?.results) ? data.results : [];
+  } catch (error) {
+    console.warn("TMDB videos request failed", error);
     return [];
   }
-  return Array.isArray(data?.results) ? data.results : [];
 }

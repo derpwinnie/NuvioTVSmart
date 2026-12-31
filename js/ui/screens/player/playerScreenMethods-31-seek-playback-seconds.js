@@ -1,25 +1,12 @@
 import { syncHtmlSubtitleClearance } from "./subtitleOverlayClearance.js";
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
-import { Platform } from "../../../platform/index.js";
-import { armVidaaBufferGap, VIDAA_RESUME_GAP_SECONDS, VIDAA_SEEK_GAP_SECONDS } from "../../../platform/vidaa/vidaaBufferGap.js";
-import {
-  decideVidaaResumeRestore,
-  isVidaaRestoreSeekable,
-  timeRangesToArray,
-  VIDAA_RESTORE_RETRY_MS
-} from "../../../platform/vidaa/vidaaResumeRestore.js";
 
 export function createPlayerScreenMethods31() {
   const { PlayerController, PlayerSettingsStore, t, escapeHtml, formatNextEpisodeAirDate, TrackingScrobbleService } = internals;
 
   return {
-    seekPlaybackSeconds(seconds, { preserveSkipIntroSuppression = false, vidaaGapMaxSeconds = VIDAA_SEEK_GAP_SECONDS } = {}) {
+    seekPlaybackSeconds(seconds, { preserveSkipIntroSuppression = false } = {}) {
       if (this.isLivePlayback()) return false;
-      if (Platform.isVidaa()) {
-        // Allow one buffer-gap jump right after this seek (see bindVideoEvents).
-        this.vidaaBufferGapArm = armVidaaBufferGap(vidaaGapMaxSeconds);
-      }
       const currentSeconds = Number(this.getPlaybackCurrentSeconds());
       const targetSeconds = Number(seconds);
       if (Number.isFinite(currentSeconds) && Number.isFinite(targetSeconds) && targetSeconds < currentSeconds - 0.5) {
@@ -30,6 +17,11 @@ export function createPlayerScreenMethods31() {
       }
       // Android resends the current player state to tracking add-ons after a seek.
       TrackingScrobbleService?.seeked?.(() => this.buildScrobbleContext());
+      // A seek replaces the startup position a pending audio conversion would return to.
+      this.startupPlaybackBaselineSeconds = null;
+      if (PlayerController.webOsDtsAudioState) {
+        PlayerController.webOsDtsAudioState.startPosition = null;
+      }
       // Mark user-initiated seeks so the player can stay responsive while it settles.
       this.seekLoadingBaselineSeconds = this.getPlaybackCurrentSeconds();
       this.seekLoadingTargetSeconds = Number(seconds || 0);
@@ -69,7 +61,6 @@ export function createPlayerScreenMethods31() {
         return;
       }
       this.pendingPlaybackRestore = null;
-      this.clearVidaaRestoreRetryTimer();
       const currentSeconds = this.getPlaybackCurrentSeconds();
       this.startupPlaybackBaselineSeconds = Number.isFinite(currentSeconds) ? currentSeconds : null;
       this.startupPlaybackHasAdvanced = false;
@@ -80,33 +71,20 @@ export function createPlayerScreenMethods31() {
       }
       this.paused = false;
     },
-    // VIDAA can drop the resume seek and then fire no more events; retry on a timer.
-    startVidaaRestoreRetryTimer() {
-      if (this.vidaaRestoreRetryTimer) {
-        return;
-      }
-      this.vidaaRestoreRetryTimer = setInterval(() => {
-        if (!this.pendingPlaybackRestore) {
-          this.clearVidaaRestoreRetryTimer();
-          return;
-        }
-        this.attemptPendingPlaybackRestore();
-      }, VIDAA_RESTORE_RETRY_MS);
-    },
-    clearVidaaRestoreRetryTimer() {
-      if (this.vidaaRestoreRetryTimer) {
-        clearInterval(this.vidaaRestoreRetryTimer);
-        this.vidaaRestoreRetryTimer = null;
-      }
-    },
     attemptPendingPlaybackRestore({ force = false } = {}) {
       const restore = this.pendingPlaybackRestore;
-      if (!restore || restore.awaitingNewSource) {
+      if (!restore || this.isDirectConversionPositioning?.()) {
         return;
       }
-      const isVidaa = Platform.isVidaa();
-      if (isVidaa) {
-        this.startVidaaRestoreRetryTimer();
+      if (PlayerController.isLivePlaybackItemType?.() === true || this.isLivePlayback?.() === true) {
+        this.finalizePendingPlaybackRestore(restore);
+        return;
+      }
+
+      // The outgoing session still reports the saved position while the
+      // replacement stream loads. Its events must not complete the restore.
+      if (this.hdrAwaitingStreamStart === "pending-bootstrap" || PlayerController.playbackTeardownPendingToken) {
+        return;
       }
 
       const durationSeconds = this.getPlaybackDurationSeconds();
@@ -144,50 +122,59 @@ export function createPlayerScreenMethods31() {
         return;
       }
 
-      const now = Date.now();
-      if (!force && now - Number(restore.lastAttemptAt || 0) < 700) {
+      // Tizen AVPlay applies the start position through the seekTo() callback,
+      // while getCurrentTime() only reports the position once playback runs. A
+      // firmware that keeps the clock at 0 until play, or a source that rejects
+      // the seek (non-seekable file, redirect endpoint), would otherwise leave
+      // this restore pending forever and the startup gate would never start
+      // playback. Android also starts from the beginning when the item cannot
+      // be seeked, so finish the restore when the native seek reports back.
+      const avplaySeekActive = this.isTizenAvPlaySeekActive();
+      if (
+        avplaySeekActive &&
+        Number(restore.attempts || 0) > 0 &&
+        !PlayerController.avplaySeekInFlight &&
+        Number(PlayerController.avplaySeekSettledAt || 0) >= Number(restore.lastAttemptAt || 0)
+      ) {
+        if (this.paused) {
+          // The user paused while the native seek was pending: a failed seek
+          // must not drop the resume position. Keep the target and re-issue it
+          // when playback resumes.
+          restore.lastAttemptAt = Math.max(Date.now(), Number(PlayerController.avplaySeekSettledAt || 0) + 1);
+          return;
+        }
+        if (PlayerController.avplayLastSeekOutcome?.success === false && !restore.seekFailureLogged) {
+          restore.seekFailureLogged = true;
+          console.warn("Tizen AVPlay could not apply the resume position; starting from the current position", {
+            targetSeconds: Math.round(targetSeconds * 100) / 100,
+            outcome: { ...(PlayerController.avplayLastSeekOutcome || {}) }
+          });
+        }
+        this.finalizePendingPlaybackRestore(restore);
         return;
       }
 
-      let seekSeconds = targetSeconds;
-      if (isVidaa) {
-        const video = PlayerController.video;
-        if (!isVidaaRestoreSeekable(video)) {
-          // A slow source (debrid link still resolving) has no metadata yet. Seeking
-          // now does nothing, and counting it would use up the attempts and play the
-          // new source from 0, e.g. after switching sources mid-stream.
-          return;
-        }
-        const decision = decideVidaaResumeRestore({
-          targetSeconds,
-          ranges: timeRangesToArray(video?.buffered),
-          seeking: Boolean(video?.seeking),
-          force,
-          attempts: Number(restore.attempts || 0)
-        });
-        if (decision.action === "wait") {
-          return;
-        }
-        if (decision.action === "give-up") {
-          console.warn("VIDAA resume restore gave up", {
-            targetSeconds: Math.round(targetSeconds),
-            currentSeconds: Number.isFinite(currentSeconds) ? Math.round(currentSeconds) : null
-          });
-          this.finalizePendingPlaybackRestore(restore);
-          return;
-        }
-        seekSeconds = decision.seconds;
+      const now = Date.now();
+      if (!force && now - Number(restore.lastAttemptAt || 0) < 700) {
+        return;
       }
 
       restore.timeSeconds = targetSeconds;
       restore.lastAttemptAt = now;
       restore.attempts = Number(restore.attempts || 0) + 1;
 
-      const didSeek = this.seekPlaybackSeconds(seekSeconds, {
-        vidaaGapMaxSeconds: VIDAA_RESUME_GAP_SECONDS
-      });
-      if (!didSeek && restore.attempts >= 8) {
-        this.finalizePendingPlaybackRestore(restore);
+      const didSeek = this.seekPlaybackSeconds(targetSeconds);
+      if (!didSeek) {
+        if (restore.attempts >= 8) {
+          this.finalizePendingPlaybackRestore(restore);
+        }
+      } else if (avplaySeekActive && restore.attempts >= 8 && !PlayerController.avplaySeekInFlight) {
+        // Do not keep the restore queued forever when the native seek never
+        // reports back; playback must still start. A paused user keeps the
+        // target: the resume re-issues it.
+        if (!this.paused) {
+          this.finalizePendingPlaybackRestore(restore);
+        }
       }
     },
     updateLoadingVisibility() {
@@ -212,6 +199,7 @@ export function createPlayerScreenMethods31() {
         return;
       }
       if (this.isStartupErrorVisible()) {
+        this.clearHdrTransitionBlackout?.();
         overlay.classList.add("hidden");
         bufferingSpinner?.classList.add("hidden");
         this.clearBufferingSpinnerTimer();
@@ -228,7 +216,17 @@ export function createPlayerScreenMethods31() {
         this.hasPresentedPlaybackFrame
       );
       const preserveHiddenSeekOverlay = Boolean(showStartupOverlay && !this.controlsVisible && this.isSeekOverlaySuppressingControls());
+      const clearingBlackoutOnOverlayHide = Boolean(
+        this.hasPresentedPlaybackFrame && !showStartupOverlay && this.hdrTransitionBlackoutActive
+      );
+      if (clearingBlackoutOnOverlayHide) {
+        overlay.classList.add("playback-ready");
+      }
       overlay.classList.toggle("hidden", !showStartupOverlay);
+      if (clearingBlackoutOnOverlayHide) {
+        this.clearHdrTransitionBlackout?.();
+        setTimeout(() => overlay.classList.remove("playback-ready"), 250);
+      }
       overlay.classList.remove("seek-only", "logo-only");
       bufferingSpinner?.classList.toggle("hidden", !showBufferingSpinner);
       if (!showStartupOverlay && this.loadingProgress != null) {

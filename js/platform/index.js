@@ -1,14 +1,18 @@
+import { vidaaAdapter } from "./adapters/vidaaAdapter.js";
+import { vegaAdapter } from "./adapters/vegaAdapter.js";
 import { browserAdapter } from "./adapters/browserAdapter.js";
 import { webosAdapter } from "./adapters/webosAdapter.js";
 import { tizenAdapter } from "./adapters/tizenAdapter.js";
-import { vidaaAdapter } from "./adapters/vidaaAdapter.js";
 
 const ADAPTERS = {
+  vidaa: vidaaAdapter,
+  vega: vegaAdapter,
   browser: browserAdapter,
   webos: webosAdapter,
-  tizen: tizenAdapter,
-  vidaa: vidaaAdapter
+  tizen: tizenAdapter
 };
+
+const TV_PLATFORMS = new Set(["tizen", "vega", "vidaa", "webos"]);
 
 let cachedWebOsMajorVersion = null;
 
@@ -65,22 +69,7 @@ function detectPlatformName() {
   if (searchParams.includes("wrapper=tizen")) {
     return "tizen";
   }
-  if (searchParams.includes("wrapper=vidaa") || searchParams.includes("platform=vidaa")) {
-    return "vidaa";
-  }
   const userAgent = String(globalThis.navigator?.userAgent || "").toLowerCase();
-  if (
-    globalThis.Hisense_GetOSVersion ||
-    globalThis.Hisense_GetFirmWareVersion ||
-    globalThis.Hisense_installApp ||
-    globalThis.Hisense_Exit ||
-    globalThis.omi_platform ||
-    globalThis.opera_omi ||
-    userAgent.includes("vidaa") ||
-    userAgent.includes("hisense")
-  ) {
-    return "vidaa";
-  }
   if (globalThis.webOS || globalThis.PalmSystem || globalThis.webOSSystem) {
     return "webos";
   }
@@ -149,16 +138,9 @@ export const Platform = {
     return this.getName() === "browser";
   },
 
-  // Only adapters that opt in (currently VIDAA) route text-editing keys
-  // through these hooks; Tizen/webOS/browser keep their existing handling.
-  isNativeTextInputEditingActive(event = null) {
-    const adapter = getAdapter();
-    if (!adapter.nativeTextInput) return false;
-    return Boolean(adapter.isNativeTextInputEditingActive?.(event));
-  },
-
-  handleTextInputKey(event, options) {
-    return getAdapter().handleTextInputKey?.(event, options) ?? false;
+  // Use it for whatever does not depend on one TV platform in particular.
+  isTv() {
+    return TV_PLATFORMS.has(this.getName());
   },
 
   exitApp() {
@@ -182,6 +164,10 @@ export const Platform = {
     return getAdapter().normalizeKey(event);
   },
 
+  handleTextInputKey(event, options) {
+    return getAdapter().handleTextInputKey?.(event, options) ?? false;
+  },
+
   getDeviceLabel() {
     return getAdapter().getDeviceLabel();
   },
@@ -192,9 +178,5 @@ export const Platform = {
 
   prepareVideoElement(videoElement) {
     return getAdapter().prepareVideoElement?.(videoElement);
-  },
-
-  prepareMediaRequest(url) {
-    getAdapter().prepareMediaRequest?.(url);
   }
 };

@@ -1,6 +1,7 @@
 import { LocalStore } from "../../core/storage/localStore.js";
 
 const WATCHED_ITEMS_KEY = "watchedItems";
+const MAX_STORED_ITEMS = 5000;
 
 function normalizeEpisodeNumber(value) {
   if (value == null || value === "") {
@@ -64,10 +65,110 @@ function dedupeAndSort(items = []) {
   );
 }
 
+function watchedEpisodeRank(item = {}) {
+  return Number(item.season || 0) * 100000 + Number(item.episode || 0);
+}
+
+function byWatchedAtDescending(left, right) {
+  return Number(right?.watchedAt || 0) - Number(left?.watchedAt || 0);
+}
+
+/**
+ * Trims a watched list to `limit` without dropping any title from it.
+ *
+ * The list is one entry per watched episode, in whatever order the tracker returned its library.
+ * A handful of long-running series can therefore spend the whole budget before the rest is even
+ * reached: a 1284-entry Simkl account projects to ~9000 episodes, and a plain slice at 2000 kept
+ * only 81 of its 539 series - chosen by Simkl's ordering, not by anything the viewer did. Next Up
+ * seeds from this list, so those series simply vanish from Continue Watching.
+ *
+ * Keeping the furthest-watched episode of every title first means each one stays represented, which
+ * is all Next Up needs from it. The remaining budget then goes to the most recent episodes, which is
+ * what the watched badges read.
+ */
+export function limitWatchedItems(items, limit) {
+  const all = Array.isArray(items) ? items : [];
+  const max = Math.max(0, Number(limit || 0));
+  if (max === 0) {
+    return [];
+  }
+  if (!Number.isFinite(max) || all.length <= max) {
+    return all;
+  }
+
+  const furthestByContent = new Map();
+  all.forEach((item) => {
+    const contentId = String(item?.contentId || "")
+      .trim()
+      .toLowerCase();
+    if (!contentId) return;
+    const key = `${item.profileId || "1"}::${contentId}`;
+    const existing = furthestByContent.get(key);
+    const itemRank = watchedEpisodeRank(item);
+    const existingRank = watchedEpisodeRank(existing);
+    if (
+      !existing ||
+      itemRank > existingRank ||
+      (itemRank === existingRank && Number(item?.watchedAt || 0) > Number(existing?.watchedAt || 0))
+    ) {
+      furthestByContent.set(key, item);
+    }
+  });
+
+  const furthest = Array.from(furthestByContent.values()).sort(byWatchedAtDescending);
+  const kept = new Set(furthest);
+  const rest = all.filter((item) => !kept.has(item)).sort(byWatchedAtDescending);
+  return [...furthest, ...rest].slice(0, max);
+}
+
+// Home, Detail and Library read this list repeatedly while rendering. Memoize
+// the normalized snapshot on the exact stored string so unchanged reads skip
+// the parse and sort; any write changes the string and invalidates it.
+let listAllCacheRaw = null;
+let listAllCacheValue = null;
+
+function readWatchedItemsRaw() {
+  try {
+    return localStorage.getItem(WATCHED_ITEMS_KEY);
+  } catch (_) {
+    return undefined;
+  }
+}
+
+function loadWatchedItems() {
+  const raw = readWatchedItemsRaw();
+  if (raw !== undefined && raw === listAllCacheRaw && Array.isArray(listAllCacheValue)) {
+    return listAllCacheValue;
+  }
+
+  let stored = [];
+  if (raw === undefined) {
+    stored = LocalStore.get(WATCHED_ITEMS_KEY, []);
+  } else if (raw !== null) {
+    try {
+      stored = JSON.parse(raw);
+    } catch (_) {
+      stored = [];
+    }
+  }
+
+  const items = dedupeAndSort(Array.isArray(stored) ? stored : []);
+  if (raw !== undefined) {
+    listAllCacheRaw = raw;
+    listAllCacheValue = items;
+  }
+  return items;
+}
+
+function writeWatchedItems(items) {
+  LocalStore.set(WATCHED_ITEMS_KEY, items);
+  listAllCacheRaw = null;
+  listAllCacheValue = null;
+}
+
 export const WatchedItemsStore = {
   listAll() {
-    const raw = LocalStore.get(WATCHED_ITEMS_KEY, []);
-    return dedupeAndSort(Array.isArray(raw) ? raw : []);
+    return loadWatchedItems();
   },
 
   listForProfile(profileId) {
@@ -87,8 +188,8 @@ export const WatchedItemsStore = {
       ...this.listAll().filter(
         (entry) => !(String(entry.profileId || "1") === pid && watchedItemKey(entry) === key)
       )
-    ]).slice(0, 5000);
-    LocalStore.set(WATCHED_ITEMS_KEY, next);
+    ]);
+    writeWatchedItems(limitWatchedItems(next, MAX_STORED_ITEMS));
   },
 
   upsertMany(items, profileId) {
@@ -105,8 +206,8 @@ export const WatchedItemsStore = {
       ...this.listAll().filter(
         (entry) => String(entry.profileId || "1") !== pid || !keys.has(watchedItemKey(entry))
       )
-    ]).slice(0, 5000);
-    LocalStore.set(WATCHED_ITEMS_KEY, next);
+    ]);
+    writeWatchedItems(limitWatchedItems(next, MAX_STORED_ITEMS));
   },
 
   remove(contentId, profileId, options = null) {
@@ -128,7 +229,7 @@ export const WatchedItemsStore = {
       }
       return !(entry.season === targetSeason && entry.episode === targetEpisode);
     });
-    LocalStore.set(WATCHED_ITEMS_KEY, next);
+    writeWatchedItems(next);
   },
 
   replaceForProfile(profileId, items = []) {
@@ -139,9 +240,8 @@ export const WatchedItemsStore = {
     const normalized = (Array.isArray(items) ? items : [])
       .map((item) => normalizeItem(item, pid))
       .filter((item) => Boolean(item.contentId));
-    LocalStore.set(
-      WATCHED_ITEMS_KEY,
-      dedupeAndSort([...normalized, ...keepOtherProfiles]).slice(0, 5000)
+    writeWatchedItems(
+      limitWatchedItems(dedupeAndSort([...normalized, ...keepOtherProfiles]), MAX_STORED_ITEMS)
     );
   }
 };

@@ -1,5 +1,14 @@
 import { syncHtmlSubtitleClearance } from "./subtitleOverlayClearance.js";
-/* eslint-disable no-unused-vars */
+import { ensureSubtitleFontFace } from "../../../core/player/subtitleFonts.js";
+
+function formatSubtitleOffsetVh(value) {
+  const plane = globalThis.__NUVIO_WEBOS_UI_PLANE__;
+  if (plane?.height > 0) {
+    const px = (Number(value) / 100) * Number(plane.height);
+    return `${px.toFixed(2)}px`;
+  }
+  return `${Number(value).toFixed(2)}vh`;
+}
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods24() {
@@ -173,6 +182,8 @@ export function createPlayerScreenMethods24() {
             playerTitle: this.params?.playerTitle || this.params?.itemId,
             playerSubtitle: nextEpisode.episodeTitle || nextEpisode.episodeLabel || "",
             playerEpisodeTitle: nextEpisode.episodeTitle || "",
+            playerReleaseYear: this.params?.playerReleaseYear || this.params?.year || "",
+            year: this.params?.year || this.params?.playerReleaseYear || "",
             playerBackdropUrl: this.params?.playerBackdropUrl || null,
             playerLogoUrl: this.params?.playerLogoUrl || null,
             episodes: this.episodes || [],
@@ -266,6 +277,24 @@ export function createPlayerScreenMethods24() {
         this.audioAmplificationAvailable = false;
       }
     },
+    /** Shows the plain text of a script that neither ASS renderer could draw. */
+    showAssFallbackCues(result, selectionToken) {
+      if (
+        result.applied ||
+        result.stale ||
+        this.assSubtitleRenderer ||
+        selectionToken !== this.subtitleSelectionToken ||
+        !result.fallbackVtt
+      )
+        return;
+      this.clearHtmlSubtitleOverlay();
+      this.htmlSubtitleCues = this.parseSubtitleCues(result.fallbackVtt);
+      this.htmlSubtitleSelectedId = this.selectedAddonSubtitleId || "ass-fallback";
+      this.webOsEmbeddedTextSubtitleUsingAss = false;
+      this.webOsEmbeddedTextSubtitleUsingHtml = Boolean(this.webOsEmbeddedTextSubtitleTrack);
+      this.renderHtmlSubtitleOverlayAtCurrentTime();
+      this.scheduleHtmlSubtitleOverlayRender();
+    },
     applySubtitlePresentationSettings({ refreshTrackRendering = false } = {}) {
       const uiRoot = this.uiRefs?.root;
       const video = PlayerController.video;
@@ -278,23 +307,7 @@ export function createPlayerScreenMethods24() {
       if (assRenderer?.sourceBody && assRenderer.stripSdh !== Boolean(style.stripSdh)) {
         const selectionToken = this.subtitleSelectionToken;
         void this.applyAssSubtitleBody({ body: assRenderer.sourceBody, selectionToken })
-          .then((result) => {
-            if (
-              result.applied ||
-              result.stale ||
-              this.assSubtitleRenderer ||
-              selectionToken !== this.subtitleSelectionToken ||
-              !result.fallbackVtt
-            )
-              return;
-            this.clearHtmlSubtitleOverlay();
-            this.htmlSubtitleCues = this.parseSubtitleCues(result.fallbackVtt);
-            this.htmlSubtitleSelectedId = this.selectedAddonSubtitleId || "ass-fallback";
-            this.webOsEmbeddedTextSubtitleUsingAss = false;
-            this.webOsEmbeddedTextSubtitleUsingHtml = Boolean(this.webOsEmbeddedTextSubtitleTrack);
-            this.renderHtmlSubtitleOverlayAtCurrentTime();
-            this.scheduleHtmlSubtitleOverlayRender();
-          })
+          .then((result) => this.showAssFallbackCues(result, selectionToken))
           .catch((error) => console.warn("ASS subtitle refresh failed", error));
       }
       if (this.htmlSubtitleCues?.length) this.renderHtmlSubtitleOverlayAtCurrentTime();
@@ -320,6 +333,9 @@ export function createPlayerScreenMethods24() {
         ? outlineShadow || "none"
         : [outlineShadow, boldShadow].filter(Boolean).join(", ") || "none";
       const chosenFontFamily = SubtitleAppearance.subtitleFontFamilyCss(style.fontId);
+      if (SubtitleAppearance.isCustomSubtitleFontId?.(style.fontId)) {
+        void ensureSubtitleFontFace(style.fontId).catch(() => null);
+      }
       const htmlSubtitleFontFamily =
         chosenFontFamily ||
         (Environment.isWebOS()
@@ -363,14 +379,14 @@ export function createPlayerScreenMethods24() {
       }
       uiRoot.style.setProperty("--player-subtitle-font-weight", subtitleFontWeight);
       uiRoot.style.setProperty("--player-subtitle-shadow", htmlSubtitleShadow);
-      uiRoot.style.setProperty("--player-subtitle-offset", `${verticalOffsetVh.toFixed(2)}vh`);
+      uiRoot.style.setProperty("--player-subtitle-offset", formatSubtitleOffsetVh(verticalOffsetVh));
       video.style.setProperty("--player-subtitle-color", subtitleColor);
       video.style.setProperty("--player-subtitle-background", hdrStyle.backgroundColor);
       video.style.setProperty("--player-subtitle-outline-color", outlineColor);
       video.style.setProperty("--player-subtitle-font-size", `${subtitleFontSize}%`);
       video.style.setProperty("--player-subtitle-font-weight", subtitleFontWeight);
       video.style.setProperty("--player-subtitle-shadow", subtitleShadow);
-      video.style.setProperty("--player-subtitle-offset", `${residualOffsetVh.toFixed(2)}vh`);
+      video.style.setProperty("--player-subtitle-offset", formatSubtitleOffsetVh(residualOffsetVh));
       this.refreshSubtitleCueStyles();
       syncHtmlSubtitleClearance(this);
       this.renderBitmapSubtitleAtCurrentTime({ force: true });

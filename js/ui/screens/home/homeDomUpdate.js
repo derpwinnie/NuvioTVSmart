@@ -28,6 +28,16 @@ export function hasMountedHomeDom(container) {
   return Boolean(shell && shell === container.querySelector(".home-shell"));
 }
 
+// Background Home updates often reproduce the mounted markup exactly. The
+// navigation model, listeners and image index are still valid in that case;
+// only a real markup change or an invalidated model needs the DOM-derived setup.
+export function shouldRefreshHomeDomDerivedSetup({
+  markupUnchanged = false,
+  navigationModelValid = false
+} = {}) {
+  return !markupUnchanged || !navigationModelValid;
+}
+
 // A sibling walk: this runs for every node of every card that is mounted or
 // appended, and Array.from(childNodes).filter() was two thirds of that cost on
 // Chromium 63.
@@ -39,6 +49,13 @@ function children(node) {
   return result;
 }
 
+function dataAttribute(node, name) {
+  if (typeof node.getAttribute === "function") {
+    return node.getAttribute(name) || "";
+  }
+  return node.dataset?.[name] || "";
+}
+
 function key(node) {
   if (node.nodeType !== 1) return `node:${node.nodeType}`;
   const identity = getHomeFocusIdentity(node);
@@ -46,10 +63,12 @@ function key(node) {
     return `card:${JSON.stringify(identity)}`;
   }
   if (node.id) return `id:${node.id}`;
-  if (node.dataset.rowKey) return `row:${node.dataset.rowKey}`;
-  if (node.dataset.trackRowKey) return `track:${node.dataset.trackRowKey}`;
-  if (node.dataset.action && node.classList.contains("focusable"))
-    return `action:${node.dataset.action}`;
+  const rowKey = dataAttribute(node, "data-row-key");
+  if (rowKey) return `row:${rowKey}`;
+  const trackRowKey = dataAttribute(node, "data-track-row-key");
+  if (trackRowKey) return `track:${trackRowKey}`;
+  const action = dataAttribute(node, "data-action");
+  if (action && node.classList.contains("focusable")) return `action:${action}`;
   return `${node.tagName}:${node.classList.item(0) || ""}`;
 }
 
@@ -58,7 +77,8 @@ function signature(node) {
   // Rows/cards are useful unchanged-subtree boundaries. Serializing every
   // wrapper and descendant repeats the same markup at each ancestor depth.
   // Other elements still reconcile attributes and children from source nodes.
-  return node.dataset.rowKey || node.classList.contains("home-content-card")
+  // getAttribute keeps SVG nodes (no dataset before Chromium 55) safe too.
+  return dataAttribute(node, "data-row-key") || node.classList.contains("home-content-card")
     ? node.outerHTML
     : undefined;
 }
@@ -89,10 +109,25 @@ function updateAttributes(node, previous, next) {
   ) {
     releasePoster(node);
   }
+  // The generated hero keeps the original addon logo url, while the painted
+  // <img> carries the bounded blob url. Only the hero swap may replace it.
+  const keepHeroLogoSrc =
+    node.tagName === "IMG" &&
+    node.classList.contains("home-hero-logo") &&
+    Boolean(node.heroLogoSourceUrl) &&
+    next.getAttribute("src") === node.heroLogoSourceUrl;
+  // While the Tizen bitmap <canvas> shows this backdrop, the <img> stays as an
+  // empty hidden anchor. A refresh must not re-attach the raw full-size decode.
+  const keepHeroBackdropSrc =
+    node.tagName === "IMG" &&
+    node.classList.contains("home-hero-backdrop") &&
+    Boolean(node.heroBackdropCanvasSrc) &&
+    next.getAttribute("src") === node.heroBackdropCanvasSrc;
   const names = new Set(
     [...Array.from(previous.attributes), ...Array.from(next.attributes)].map((attr) => attr.name)
   );
   names.forEach((name) => {
+    if (name === "src" && (keepHeroLogoSrc || keepHeroBackdropSrc)) return;
     const oldValue = previous.getAttribute(name);
     const newValue = next.getAttribute(name);
     if (oldValue === newValue) return;
@@ -152,8 +187,8 @@ function releasePoster(image) {
 
 function releasePosters(node) {
   if (node.nodeType !== 1) return;
-  if (node.matches("img.content-poster")) releasePoster(node);
-  node.querySelectorAll("img.content-poster").forEach(releasePoster);
+  if (node.matches("img.content-poster, img.home-continue-bg")) releasePoster(node);
+  node.querySelectorAll("img.content-poster, img.home-continue-bg").forEach(releasePoster);
 }
 
 function updateNode(node, source, protectedNode) {
@@ -170,7 +205,30 @@ function updateNode(node, source, protectedNode) {
   sourceByNode.set(node, snapshot(source));
 }
 
+function unwrapRuntimeHeroDescriptionTrack(parent) {
+  if (!parent?.classList?.contains?.("home-hero-description")) {
+    return;
+  }
+  parent.classList.remove("hero-description-autoscroll");
+  if (parent.style) {
+    parent.style.height = "";
+    parent.style.maskImage = "";
+    parent.style.webkitMaskImage = "";
+  }
+  for (let child = parent.firstChild; child;) {
+    const next = child.nextSibling;
+    if (child.nodeType === 1 && child.classList?.contains?.("hero-description-track")) {
+      while (child.firstChild) {
+        parent.insertBefore(child.firstChild, child);
+      }
+      child.remove();
+    }
+    child = next;
+  }
+}
+
 function updateChildren(parent, source, protectedNode) {
+  unwrapRuntimeHeroDescriptionTrack(parent);
   const available = new Map();
   children(parent).forEach((node) => {
     const previous = sourceByNode.get(node);

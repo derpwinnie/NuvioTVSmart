@@ -1,6 +1,6 @@
 # VIDAA installer
 
-**Use the tile tool instead:** [`npm run vidaa:tile`](../docs/vidaa-tile.md). It
+**Use the tile tool instead:** [`docs/vidaa-tile.md`](../docs/vidaa-tile.md). It
 pairs with the TV by PIN and adds a launcher tile pointing at any address you
 host — on Linux, macOS and Windows, without root or DNS changes.
 

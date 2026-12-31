@@ -20,9 +20,14 @@ import {
 } from "../../core/player/sourceFallback.js";
 import {
   SUBTITLE_APPEARANCE_DEFAULTS,
-  normalizeSubtitleAppearance
+  normalizeSubtitleAppearance,
+  normalizeSubtitleFontId
 } from "../../core/player/subtitleAppearance.js";
-import { AUTO_SYNC_TOLERANCE_OPTIONS_MS } from "../../core/player/subtitleAutoSyncEngine.js";
+import { SubtitleFontStore } from "../../core/player/subtitleFonts.js";
+import {
+  AUTO_SYNC_DEFAULT_TOLERANCE_MS,
+  AUTO_SYNC_TOLERANCE_OPTIONS_MS
+} from "../../core/player/subtitleAutoSyncEngine.js";
 import {
   HDR_BRIGHTNESS_DEFAULT,
   normalizeHdrBrightness,
@@ -33,7 +38,7 @@ const KEY = "playerSettings";
 
 export const MIN_POST_PLAY_MOVIE_THRESHOLD_PERCENT = 80;
 export const MAX_POST_PLAY_MOVIE_THRESHOLD_PERCENT = 100;
-export const DEFAULT_POST_PLAY_MOVIE_THRESHOLD_PERCENT = 90;
+export const DEFAULT_POST_PLAY_MOVIE_THRESHOLD_PERCENT = 96;
 
 const DEFAULTS = {
   autoplayNextEpisode: false,
@@ -48,6 +53,7 @@ const DEFAULTS = {
   secondaryPreferredAudioLanguage: "none",
   trailerAutoplay: true,
   trailerDelaySeconds: 7,
+  trailerSubtitles: false,
   skipIntroEnabled: true,
   loadingOverlayEnabled: true,
   showPlayerLoadingStatus: true,
@@ -64,7 +70,6 @@ const DEFAULTS = {
   // chapters panel. Chapters still feed skip intro when it is off.
   chaptersEnabled: false,
   chapterTitleEnabled: true,
-  subtitleRenderMode: "native",
   subtitleStyle: {
     fontSize: 100,
     textColor: "#FFFFFF",
@@ -81,8 +86,7 @@ const DEFAULTS = {
     useForcedSubtitles: true,
     showOnlyPreferredLanguages: false,
     autoSyncEnabled: true,
-    autoSyncToleranceMs: 0,
-    autoSyncThorough: true,
+    autoSyncToleranceMs: AUTO_SYNC_DEFAULT_TOLERANCE_MS,
     hdrStyleEnabled: false,
     hdrTextColor: "#FFFFFF",
     hdrBrightness: HDR_BRIGHTNESS_DEFAULT,
@@ -103,11 +107,26 @@ const DEFAULTS = {
   streamReuseLastLinkEnabled: false,
   streamReuseLastLinkCacheHours: 24,
   streamAutoPlayTimeoutSeconds: 3,
-  // Android "Fallback to next matching source on failure" (device-local, not synced).
+  // Android "Fallback to next matching source on failure" (synced like Android).
+  streamAutoPlayNextEpisodeFallbackEnabled: true,
+  preloadNextEpisodeSources: false,
   streamAutoPlayFallbackOnFailure: false,
   streamAutoPlayFallbackMaxSources: SOURCE_FALLBACK_MAX_SOURCES_DEFAULT,
   streamAutoPlayFallbackStartupTimeoutSeconds: SOURCE_STARTUP_TIMEOUT_SECONDS_DEFAULT
 };
+
+// Android keeps the tolerance only once the viewer picks one and otherwise uses its 300 ms
+// default. Smart stored the old 0 ms default with every settings write, so a 0 nobody chose
+// moves to the new default; a value picked in Settings is kept as is.
+function normalizeAutoSyncToleranceMs(subtitleStyle = {}) {
+  const tolerance = Math.trunc(Number(subtitleStyle.autoSyncToleranceMs));
+  if (!AUTO_SYNC_TOLERANCE_OPTIONS_MS.includes(tolerance)) {
+    return AUTO_SYNC_DEFAULT_TOLERANCE_MS;
+  }
+  return tolerance === 0 && subtitleStyle.autoSyncToleranceChosen !== true
+    ? AUTO_SYNC_DEFAULT_TOLERANCE_MS
+    : tolerance;
+}
 
 function normalizeIntInRange(value, min, max, fallback, step = 1) {
   const number = Math.trunc(Number(value));
@@ -295,6 +314,9 @@ export function normalizePlayerSettings(settings = {}) {
   subtitleStyle.verticalOffsetContract = SUBTITLE_VERTICAL_OFFSET_CONTRACT;
   subtitleStyle.textOpacity = normalizeSubtitleTextOpacity(subtitleStyle.textOpacity);
   Object.assign(subtitleStyle, normalizeSubtitleAppearance(subtitleStyle));
+  subtitleStyle.fontId = normalizeSubtitleFontId(
+    SubtitleFontStore.get().currentId(subtitleStyle.fontId)
+  );
   let preferredLanguage = normalizeSelectableSubtitleLanguageCode(
     subtitleStyle.preferredLanguage ?? persistentSettings.subtitleLanguage,
     DEFAULTS.subtitleStyle.preferredLanguage
@@ -342,6 +364,7 @@ export function normalizePlayerSettings(settings = {}) {
       15,
       Math.max(0, Math.trunc(Number(persistentSettings.trailerDelaySeconds ?? 7)) || 0)
     ),
+    trailerSubtitles: persistentSettings.trailerSubtitles === true,
     loadingOverlayEnabled: persistentSettings.loadingOverlayEnabled !== false,
     showPlayerLoadingStatus: persistentSettings.showPlayerLoadingStatus !== false,
     pauseOverlayEnabled: persistentSettings.pauseOverlayEnabled !== false,
@@ -382,6 +405,9 @@ export function normalizePlayerSettings(settings = {}) {
     streamReuseLastLinkCacheHours: normalizeReuseLastLinkCacheHours(
       persistentSettings.streamReuseLastLinkCacheHours
     ),
+    streamAutoPlayNextEpisodeFallbackEnabled:
+      persistentSettings.streamAutoPlayNextEpisodeFallbackEnabled !== false,
+    preloadNextEpisodeSources: persistentSettings.preloadNextEpisodeSources === true,
     streamAutoPlayFallbackOnFailure: persistentSettings.streamAutoPlayFallbackOnFailure === true,
     streamAutoPlayFallbackMaxSources: normalizeIntInRange(
       persistentSettings.streamAutoPlayFallbackMaxSources,
@@ -444,14 +470,14 @@ export function normalizePlayerSettings(settings = {}) {
       preferredLanguage,
       secondaryPreferredLanguage,
       useForcedSubtitles,
-      showOnlyPreferredLanguages: Boolean(subtitleStyle.showOnlyPreferredLanguages),
+      // Android: the filter only applies with a preferred or secondary language, and is switched off
+      // when the last one is cleared, so it can never hide every subtitle.
+      showOnlyPreferredLanguages:
+        Boolean(subtitleStyle.showOnlyPreferredLanguages) &&
+        hasPreferredSubtitleLanguage({ preferredLanguage, secondaryPreferredLanguage }),
       autoSyncEnabled: subtitleStyle.autoSyncEnabled === true,
-      autoSyncToleranceMs: AUTO_SYNC_TOLERANCE_OPTIONS_MS.includes(
-        Math.trunc(Number(subtitleStyle.autoSyncToleranceMs))
-      )
-        ? Math.trunc(Number(subtitleStyle.autoSyncToleranceMs))
-        : 0,
-      autoSyncThorough: subtitleStyle.autoSyncThorough !== false,
+      autoSyncToleranceMs: normalizeAutoSyncToleranceMs(subtitleStyle),
+      autoSyncToleranceChosen: subtitleStyle.autoSyncToleranceChosen === true,
       hdrStyleEnabled: subtitleStyle.hdrStyleEnabled === true,
       hdrTextColor: normalizeHdrTextColor(subtitleStyle.hdrTextColor),
       hdrBrightness: normalizeHdrBrightness(subtitleStyle.hdrBrightness),
@@ -481,7 +507,21 @@ const store = createProfileScopedStore({
 // changes and storage clears remain visible without an invalidation protocol.
 let cachedRead = null;
 
-function getPlayerSettingsForProfile(profileId) {
+function deepFreezeValue(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  Object.keys(value).forEach((key) => deepFreezeValue(value[key]));
+  return value;
+}
+
+// Built on the first read-only hit so mutable get() callers never pay for it.
+function cachedSnapshot(entry) {
+  return entry.snapshot || (entry.snapshot = deepFreezeValue(JSON.parse(entry.value)));
+}
+
+function getPlayerSettingsForProfile(profileId, { readOnly = false } = {}) {
   const normalizedProfileId =
     String(profileId ?? ProfileManager.getActiveProfileId() ?? "1").trim() || "1";
   let raw;
@@ -489,11 +529,13 @@ function getPlayerSettingsForProfile(profileId) {
     raw = localStorage.getItem(KEY);
   } catch (_) {
     cachedRead = null;
-    return store.getForProfile(normalizedProfileId);
+    const value = store.getForProfile(normalizedProfileId);
+    return readOnly ? deepFreezeValue(JSON.parse(JSON.stringify(value))) : value;
   }
   if (cachedRead && cachedRead.profileId === normalizedProfileId && cachedRead.raw === raw) {
-    // Callers can mutate nested settings without changing subsequent reads.
-    return JSON.parse(cachedRead.value);
+    // Hot read-only callers share one frozen snapshot; mutating callers still
+    // get an independent copy so nested edits cannot leak into later reads.
+    return readOnly ? cachedSnapshot(cachedRead) : JSON.parse(cachedRead.value);
   }
   cachedRead = null;
   const value = store.getForProfile(normalizedProfileId);
@@ -505,12 +547,41 @@ function getPlayerSettingsForProfile(profileId) {
       persisted !== null &&
       JSON.stringify(JSON.parse(persisted)?.profiles?.[normalizedProfileId]) === serializedValue
     ) {
-      cachedRead = { profileId: normalizedProfileId, raw: persisted, value: serializedValue };
+      cachedRead = {
+        profileId: normalizedProfileId,
+        raw: persisted,
+        value: serializedValue,
+        snapshot: null
+      };
     }
   } catch (_) {
     // Storage may be unavailable; retain the existing uncached behavior.
   }
-  return value;
+  if (!readOnly) {
+    return value;
+  }
+  if (cachedRead) {
+    return cachedSnapshot(cachedRead);
+  }
+  // Storage could not be memoized on this call (for example it changed while
+  // migrating); return a frozen copy without caching it.
+  return deepFreezeValue(JSON.parse(JSON.stringify(value)));
+}
+
+function isSubtitleLanguageChoice(language) {
+  const normalized = String(language || "")
+    .trim()
+    .toLowerCase();
+  return (
+    Boolean(normalized) && normalized !== "off" && normalized !== "none" && normalized !== "forced"
+  );
+}
+
+export function hasPreferredSubtitleLanguage(subtitleStyle = {}) {
+  return (
+    isSubtitleLanguageChoice(subtitleStyle?.preferredLanguage) ||
+    isSubtitleLanguageChoice(subtitleStyle?.secondaryPreferredLanguage)
+  );
 }
 
 export const PlayerSettingsStore = {
@@ -524,6 +595,12 @@ export const PlayerSettingsStore = {
 
   get() {
     return getPlayerSettingsForProfile();
+  },
+
+  // Frozen read-only views for hot paths (player ticks). Repeated reads of an
+  // unchanged profile reuse one object with no JSON clone per call.
+  getSnapshot() {
+    return getPlayerSettingsForProfile(undefined, { readOnly: true });
   },
 
   replaceForProfile(profileId, nextValue, options = {}) {

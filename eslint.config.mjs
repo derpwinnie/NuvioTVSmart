@@ -19,11 +19,13 @@ export default [
       "dist/**",
       "node_modules/**",
       "res/**",
-      "services/**/runtime/**"
+      "services/**/runtime/**",
+      "vega/companion/bundle.js",
+      "**/vendor/**"
     ]
   },
   {
-    files: ["js/**/*.{js,mjs,cjs}", "scripts/**/*.{js,mjs,cjs}"],
+    files: ["{js,scripts,vega/companion,vega/src}/**/*.{js,mjs,cjs}"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",
@@ -31,12 +33,17 @@ export default [
     },
     rules: {
       ...js.configs.recommended.rules,
+      // New in ESLint 10's recommended set. The existing dead stores are
+      // unrelated to this change: clean them up, then drop this line.
+      "no-useless-assignment": "off",
       "no-empty": ["error", { allowEmptyCatch: true }],
       "no-unused-vars": [
         "error",
         {
-          argsIgnorePattern: "^_",
-          caughtErrorsIgnorePattern: "^_",
+          // Parameters document an interface, and "catch (error)" keeps the
+          // unbundled TV scripts readable by engines without optional binding.
+          args: "none",
+          caughtErrors: "none",
           ignoreRestSiblings: true,
           varsIgnorePattern: "^_"
         }

@@ -7,8 +7,14 @@ export const HOME_ROW_PARKED_CLASS = "home-row-parked";
 export const HOME_ROW_WINDOW_SELECTOR = ".home-row-continue, .home-modern-row";
 // Classic and Grid scroll .home-main (Android: LazyColumn / LazyVerticalGrid).
 export const HOME_LEGACY_ROW_WINDOW_SELECTOR = ".home-row, .home-grid-section";
-// 150% of the rows viewport on each side keeps about two rows mounted ahead.
+// Search results scroll .search-content (Android: LazyColumn).
+export const SEARCH_ROW_WINDOW_SELECTOR = ".search-results-row";
+// 150% of the rows viewport on each side keeps about two rows mounted ahead so
+// vertical D-pad moves rarely force synchronous ensureReady()/refresh() rebuilds.
 const DEFAULT_ROOT_MARGIN = "150% 0px";
+const DEFERRED_SCROLL_POLL_MS = 80;
+const DEFERRED_SCROLL_MAX_WAIT_MS = 650;
+const DEFERRED_KEYDOWN_QUIET_MS = 395;
 
 export function isHomeRowWindowSupported(scope = globalThis) {
   return (
@@ -34,8 +40,22 @@ export function getHomeTrackScrollLeft(track) {
     : Number(track?.scrollLeft || 0);
 }
 
+// Writing scrollLeft lays out the row even when nothing moves. For the parked
+// rows that was 684 ms of the first return to Home on a 2025 OLED, so a row
+// that already has the saved offset is left alone.
+export function restoreHomeTrackScrollLeft(track, scrollLeft) {
+  const value = Number(scrollLeft || 0);
+  if (getHomeTrackScrollLeft(track) === value) {
+    return;
+  }
+  track.scrollLeft = value;
+  if (Number.isFinite(track[PARKED_SCROLL_LEFT])) {
+    track[PARKED_SCROLL_LEFT] = value;
+  }
+}
+
 function keepTrackScrollLeft(section) {
-  section.querySelectorAll?.(".home-track").forEach((track) => {
+  section.querySelectorAll?.(".home-track, .search-results-track").forEach((track) => {
     track[PARKED_SCROLL_LEFT] = Number(track.scrollLeft || 0);
   });
 }
@@ -57,32 +77,106 @@ function holdsFocus(section) {
   return Boolean(section?.querySelector?.(".focused"));
 }
 
+// Before Chromium 58 (Tizen 4, webOS 4) an observer stays silent about a row
+// that starts outside the margin. isIntersecting arrived in the same version.
+function skipsInitialOutsideEntries(scope) {
+  const prototype = scope.IntersectionObserverEntry?.prototype;
+  return Boolean(prototype) && !("isIntersecting" in prototype);
+}
+
 export function createHomeRowWindow({
   root,
   rootMargin = DEFAULT_ROOT_MARGIN,
   selector = HOME_ROW_WINDOW_SELECTOR,
-  scope = globalThis
+  scope = globalThis,
+  onRowsRevealed = null
 } = {}) {
   const observed = new Set();
+  const deferredEntries = new Map();
+  const unreported = new Set();
   let observer = null;
+  let deferredFlushTimer = null;
+  let deferredFlushDeadline = 0;
+  let lastKeydownAt = 0;
+  let keyListenerAttached = false;
 
-  const onEntries = (entries) => {
+  const getNow = () => (typeof scope?.Date?.now === "function" ? scope.Date.now() : Date.now());
+  const keyTarget =
+    typeof scope?.document?.addEventListener === "function"
+      ? scope.document
+      : typeof scope?.addEventListener === "function"
+        ? scope
+        : null;
+
+  const scheduleTimer =
+    typeof scope.setTimeout === "function" ? scope.setTimeout.bind(scope) : setTimeout;
+  const cancelTimer =
+    typeof scope.clearTimeout === "function" ? scope.clearTimeout.bind(scope) : clearTimeout;
+
+  const onKeydown = () => {
+    lastKeydownAt = getNow();
+  };
+
+  const attachKeyListener = () => {
+    if (!keyListenerAttached && keyTarget && typeof keyTarget.addEventListener === "function") {
+      keyTarget.addEventListener("keydown", onKeydown, { capture: true, passive: true });
+      keyListenerAttached = true;
+    }
+  };
+
+  const detachKeyListener = () => {
+    if (keyListenerAttached && keyTarget && typeof keyTarget.removeEventListener === "function") {
+      keyTarget.removeEventListener("keydown", onKeydown, { capture: true });
+    }
+    keyListenerAttached = false;
+  };
+
+  const clearDeferredFlush = () => {
+    if (deferredFlushTimer !== null) {
+      cancelTimer(deferredFlushTimer);
+      deferredFlushTimer = null;
+    }
+    deferredFlushDeadline = 0;
+    deferredEntries.clear();
+  };
+
+  const isCameraScrolling = () => Boolean(root?.classList?.contains?.("is-camera-scrolling"));
+  const shouldDeferEntries = () =>
+    isCameraScrolling() ||
+    (lastKeydownAt > 0 && getNow() - lastKeydownAt < DEFERRED_KEYDOWN_QUIET_MS);
+
+  const applyEntries = (entries) => {
     const leaving = [];
     const entering = [];
     entries.forEach((entry) => {
-      const visible = Boolean(entry.isIntersecting || entry.intersectionRatio > 0);
-      (visible ? entering : leaving).push(entry.target);
+      // A row touching the margin has ratio 0 but a non-empty intersection width.
+      const visible = Boolean(
+        entry.isIntersecting || entry.intersectionRatio > 0 || entry.intersectionRect?.width > 0
+      );
+      if (visible) {
+        entering.push(entry.target);
+      } else {
+        leaving.push(entry);
+      }
     });
-    // Read every height before the first write so parking costs one layout.
+    // Read every height before the first write so parking costs one layout;
+    // prefer entry.boundingClientRect when supplied by IntersectionObserver.
     const parked = leaving
-      .filter((section) => section.isConnected && !isParked(section) && !holdsFocus(section))
+      .filter((entry) => {
+        const section = entry.target;
+        return section.isConnected && !isParked(section) && !holdsFocus(section);
+      })
       // Fractional height: Grid sections are not whole pixels, and pinning the
       // rounded offsetHeight shifted everything below by up to half a pixel each.
-      .map((section) => {
+      .map((entry) => {
+        const section = entry.target;
         keepTrackScrollLeft(section);
+        const entryHeight = Number(entry.boundingClientRect?.height || 0);
         return [
           section,
-          Number(section.getBoundingClientRect?.().height || section.offsetHeight || 0)
+          entryHeight > 0
+            ? entryHeight
+            : Number(section.getBoundingClientRect?.().height || section.offsetHeight || 0)
         ];
       })
       .filter(([, height]) => height > 0);
@@ -90,12 +184,95 @@ export function createHomeRowWindow({
       section.style.height = `${height}px`;
       section.classList.add(HOME_ROW_PARKED_CLASS);
     });
-    entering.forEach(unpark);
+    const revealed = entering.map(unpark).some(Boolean);
+    if (revealed && typeof onRowsRevealed === "function") {
+      onRowsRevealed();
+    }
+  };
+
+  const scheduleDeferredFlush = () => {
+    if (deferredFlushTimer !== null) {
+      return;
+    }
+    if (!deferredFlushDeadline) {
+      deferredFlushDeadline = getNow() + DEFERRED_SCROLL_MAX_WAIT_MS;
+    }
+    const onFlushTimer = () => {
+      deferredFlushTimer = null;
+      if (!observer) {
+        clearDeferredFlush();
+        return;
+      }
+      if (shouldDeferEntries() && getNow() < deferredFlushDeadline) {
+        deferredFlushTimer = scheduleTimer(onFlushTimer, DEFERRED_SCROLL_POLL_MS);
+        return;
+      }
+      const queued = Array.from(deferredEntries.values());
+      deferredEntries.clear();
+      deferredFlushDeadline = 0;
+      if (queued.length) {
+        applyEntries(queued);
+      }
+    };
+    deferredFlushTimer = scheduleTimer(onFlushTimer, DEFERRED_SCROLL_POLL_MS);
+  };
+
+  const onEntries = (entries) => {
+    if (!entries?.length) {
+      return;
+    }
+    entries.forEach((entry) => unreported.delete(entry?.target));
+    if (shouldDeferEntries()) {
+      entries.forEach((entry) => {
+        if (entry?.target) {
+          deferredEntries.set(entry.target, entry);
+        }
+      });
+      scheduleDeferredFlush();
+      return;
+    }
+    if (deferredEntries.size) {
+      entries.forEach((entry) => {
+        if (entry?.target) {
+          deferredEntries.set(entry.target, entry);
+        }
+      });
+      const queued = Array.from(deferredEntries.values());
+      clearDeferredFlush();
+      applyEntries(queued);
+      return;
+    }
+    applyEntries(entries);
+  };
+
+  const watch = (sections) => {
+    sections.forEach((section) => observer.observe(section));
+    if (!sections.length || !skipsInitialOutsideEntries(scope)) {
+      return;
+    }
+    sections.forEach((section) => unreported.add(section));
+    const current = observer;
+    // The frame after observe() computes the intersections; the rows it did not
+    // report are outside the margin.
+    scope.requestAnimationFrame(() => {
+      scheduleTimer(() => {
+        if (observer !== current) {
+          return;
+        }
+        onEntries(current.takeRecords());
+        onEntries(
+          sections
+            .filter((section) => unreported.has(section))
+            .map((target) => ({ target, isIntersecting: false }))
+        );
+      }, 0);
+    });
   };
 
   const connect = () => {
+    attachKeyListener();
     observer = new scope.IntersectionObserver(onEntries, { root: root || null, rootMargin });
-    observed.forEach((section) => observer.observe(section));
+    watch(Array.from(observed));
   };
 
   return {
@@ -109,14 +286,13 @@ export function createHomeRowWindow({
         if (!next.has(section)) {
           observer.unobserve(section);
           observed.delete(section);
+          unreported.delete(section);
+          deferredEntries.delete(section);
         }
       });
-      next.forEach((section) => {
-        if (!observed.has(section)) {
-          observed.add(section);
-          observer.observe(section);
-        }
-      });
+      const added = Array.from(next).filter((section) => !observed.has(section));
+      added.forEach((section) => observed.add(section));
+      watch(added);
     },
     // Focus moves and geometry reads must see real boxes in the same task; the
     // observer only reports on the next frame.
@@ -125,9 +301,16 @@ export function createHomeRowWindow({
       if (!section) {
         return false;
       }
-      const changed = [section.previousElementSibling, section, section.nextElementSibling]
-        .map(unpark)
-        .some(Boolean);
+      const targets = [section.previousElementSibling, section, section.nextElementSibling];
+      targets.forEach((target) => {
+        if (target) {
+          deferredEntries.delete(target);
+        }
+      });
+      if (!deferredEntries.size && deferredFlushTimer !== null) {
+        clearDeferredFlush();
+      }
+      const changed = targets.map(unpark).some(Boolean);
       if (changed) {
         this.refresh();
       }
@@ -140,6 +323,7 @@ export function createHomeRowWindow({
       let changed = false;
       observed.forEach((section) => {
         if (wanted.has(String(section.dataset?.rowKey || ""))) {
+          deferredEntries.delete(section);
           changed = unpark(section) || changed;
         }
       });
@@ -149,6 +333,7 @@ export function createHomeRowWindow({
       return changed;
     },
     unparkAll() {
+      clearDeferredFlush();
       let changed = false;
       observed.forEach((section) => {
         changed = unpark(section) || changed;
@@ -164,15 +349,20 @@ export function createHomeRowWindow({
       if (!observer) {
         return;
       }
+      clearDeferredFlush();
       observer.disconnect();
       connect();
     },
     // Rows stay parked: Home keeps its DOM while another screen is open, and
     // waking 30 rows only to hide them restyled ~1900 elements on the way out.
     destroy() {
+      clearDeferredFlush();
+      detachKeyListener();
+      lastKeydownAt = 0;
       observer?.disconnect();
       observer = null;
       observed.clear();
+      unreported.clear();
     }
   };
 }

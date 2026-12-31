@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./settingsScreenContext.js";
 
 export function createSettingsScreenMethods13() {
@@ -23,7 +22,9 @@ export function createSettingsScreenMethods13() {
   return {
     applyFocus() {
       this.container.querySelectorAll(".focusable.focused").forEach((node) => node.classList.remove("focused"));
-      updateSettingsMarqueeTargets(this.container);
+      if (this.focusZone !== "nav") {
+        updateSettingsMarqueeTargets(this.container);
+      }
       const selectedNode = this.container.querySelector(".settings-nav-item.selected");
       if (selectedNode && this.focusZone !== "nav") {
         scrollSettingsRailItem(selectedNode);
@@ -43,9 +44,11 @@ export function createSettingsScreenMethods13() {
 
       if (this.textDialog) {
         const dialogNode =
-          this.dialogFocusIndex === 0
-            ? this.container.querySelector("[data-text-dialog-role='field']")
-            : this.container.querySelector(`.settings-text-dialog-button[data-dialog-index="${this.dialogFocusIndex}"]`);
+          this.dialogFocusIndex === -1
+            ? this.container.querySelector(`[data-text-dialog-preset="${Number(this.textDialog.presetIndex) || 0}"]`)
+            : this.dialogFocusIndex === 0
+              ? this.container.querySelector("[data-text-dialog-role='field']")
+              : this.container.querySelector(`.settings-text-dialog-button[data-dialog-index="${this.dialogFocusIndex}"]`);
         if (dialogNode) {
           dialogNode.classList.add("focused");
           focusSettingsNode(dialogNode);
@@ -58,6 +61,12 @@ export function createSettingsScreenMethods13() {
             }
           }
           scrollSettingsContentItem(dialogNode);
+          if (dialogNode.dataset?.textDialogPreset != null && dialogNode.parentNode) {
+            const row = dialogNode.parentNode;
+            const right = dialogNode.offsetLeft + dialogNode.offsetWidth - row.clientWidth;
+            if (dialogNode.offsetLeft < row.scrollLeft) row.scrollLeft = dialogNode.offsetLeft;
+            else if (right > row.scrollLeft) row.scrollLeft = right;
+          }
         }
         return;
       }
@@ -158,13 +167,6 @@ export function createSettingsScreenMethods13() {
       const activeIndex = this.visibleSections.findIndex((item) => item.id === this.activeSection);
       if (activeIndex >= 0) {
         this.navIndex = activeIndex;
-      }
-    },
-    updateFocusedContentKey() {
-      const focused = this.container.querySelector(".settings-content-focusable.focused");
-      if (focused) {
-        this.contentFocusKey = String(focused.dataset.focusKey || "");
-        this.rememberAppearanceThemeFocusKey(this.contentFocusKey);
       }
     },
     moveContent(direction) {
@@ -296,6 +298,14 @@ export function createSettingsScreenMethods13() {
       }
 
       if (this.textDialog) {
+        const preset = target.closest?.("[data-text-dialog-preset]");
+        if (preset) {
+          this.focusZone = "dialog";
+          this.dialogFocusIndex = -1;
+          this.textDialog.presetIndex = Number(preset.dataset.textDialogPreset) || 0;
+          await this.activateFocused();
+          return;
+        }
         const field = target.closest?.("[data-text-dialog-role='field']");
         if (field) {
           this.focusZone = "dialog";

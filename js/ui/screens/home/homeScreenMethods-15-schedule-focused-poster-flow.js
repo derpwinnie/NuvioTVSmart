@@ -1,10 +1,8 @@
 import * as internals from "./homeScreenContext.js";
-import { VIDAA_NAVIGATION_SETTLE_MS } from "../../navigation/vidaaNavigationActivity.js";
 
 export function createHomeScreenMethods15() {
   const {
     Router,
-    Platform,
     MODERN_HOME_CONSTANTS,
     getLegacySidebarSelectedNode,
     getModernSidebarSelectedNode,
@@ -15,11 +13,12 @@ export function createHomeScreenMethods15() {
 
   return {
     scheduleFocusedPosterFlow(node, { deferUntilVerticalSettle = false } = {}) {
-      if (this.layoutMode !== "modern") {
+      if (this.layoutMode !== "modern" && this.layoutMode !== "classic") {
         return;
       }
-      const isVidaa = Platform.isVidaa();
       this.cancelFocusedPosterFlow();
+      // Android expands catalog posters only: a focused collection folder keeps its shape and
+      // just swaps the backdrop and the focus GIF.
       if (this.isCollectionFolderNode(node)) {
         this.clearFocusedPosterFlowState();
         this.collapseFocusedPoster(this.expandedPosterNode, {
@@ -37,7 +36,7 @@ export function createHomeScreenMethods15() {
         this.collapseFocusedPoster();
         return;
       }
-      if (!this.isModernPosterNode(node)) {
+      if (!this.isExpandablePosterNode(node)) {
         this.clearFocusedPosterFlowState();
         this.collapseFocusedPoster();
         return;
@@ -53,10 +52,9 @@ export function createHomeScreenMethods15() {
       const existingState = this.focusedPosterFlowState;
       const canReuseExistingState = Boolean(flowKey && existingState?.key === flowKey);
       const now = Date.now();
-      const requestedDelayMs = canReuseExistingState
+      const delayMs = canReuseExistingState
         ? Math.max(0, Number(existingState.activated ? 0 : (existingState.activateAt || now) - now))
         : defaultDelayMs;
-      const delayMs = isVidaa ? Math.max(VIDAA_NAVIGATION_SETTLE_MS, requestedDelayMs) : requestedDelayMs;
       const flowToken = Number(this.focusedPosterFlowToken || 0) + 1;
       this.focusedPosterFlowToken = flowToken;
       this.focusedPosterFlowState = {
@@ -80,10 +78,6 @@ export function createHomeScreenMethods15() {
           ) {
             return;
           }
-          if (isVidaa && this.isVidaaHomeLoadingBusy()) {
-            this.focusedPosterTrailerPrefetchTimer = setTimeout(prefetchTrailer, MODERN_HOME_CONSTANTS.verticalScrollSettlePollMs);
-            return;
-          }
           this.prefetchFocusedPosterTrailer(node);
         };
         const waitForVerticalSettleThenPrefetch = () => {
@@ -98,18 +92,13 @@ export function createHomeScreenMethods15() {
           this.focusedPosterTrailerPrefetchTimer = setTimeout(prefetchTrailer, prefetchDelayMs);
         };
         this.focusedPosterTrailerPrefetchTimer = setTimeout(
-          !isVidaa && deferUntilVerticalSettle ? waitForVerticalSettleThenPrefetch : prefetchTrailer,
-          isVidaa
-            ? VIDAA_NAVIGATION_SETTLE_MS
-            : deferUntilVerticalSettle
-              ? MODERN_HOME_CONSTANTS.verticalScrollSettlePollMs
-              : prefetchDelayMs
+          deferUntilVerticalSettle ? waitForVerticalSettleThenPrefetch : prefetchTrailer,
+          deferUntilVerticalSettle ? MODERN_HOME_CONSTANTS.verticalScrollSettlePollMs : prefetchDelayMs
         );
       }
       if (
         canReuseExistingState &&
         existingState.activated &&
-        (!isVidaa || !this.isVidaaHomeLoadingBusy()) &&
         this.restorePersistentHeroTrailer(node, {
           shouldExpand,
           shouldPreviewTrailer,
@@ -119,18 +108,7 @@ export function createHomeScreenMethods15() {
       ) {
         return;
       }
-      const activateWhenSettled = () => {
-        this.focusedPosterTimer = null;
-        if (
-          isVidaa &&
-          (Number(this.focusedPosterFlowToken || 0) !== flowToken || this.getCurrentFocusedNode() !== node || !node?.isConnected)
-        ) {
-          return;
-        }
-        if (isVidaa && this.isVidaaHomeLoadingBusy()) {
-          this.focusedPosterTimer = setTimeout(activateWhenSettled, MODERN_HOME_CONSTANTS.verticalScrollSettlePollMs);
-          return;
-        }
+      this.focusedPosterTimer = setTimeout(() => {
         if (this.focusedPosterFlowState?.key === flowKey && this.focusedPosterFlowState?.token === flowToken) {
           this.focusedPosterFlowState = {
             key: flowKey,
@@ -149,23 +127,7 @@ export function createHomeScreenMethods15() {
         this.activateFocusedPosterFlow(node, flowToken).catch((error) => {
           console.warn("Focused poster flow failed", error);
         });
-      };
-      this.focusedPosterTimer = setTimeout(activateWhenSettled, delayMs);
-    },
-    resetFocusedPosterFlow(node) {
-      if (this.layoutMode !== "modern") {
-        return;
-      }
-      this.cancelFocusedPosterFlow();
-      this.clearFocusedPosterFlowState();
-      if (this.isModernPosterNode(node)) {
-        this.collapseFocusedPoster(node, {
-          preserveHeroMedia: this.shouldPreserveCollectionHeroMedia(node)
-        });
-        this.scheduleFocusedPosterFlow(node);
-        return;
-      }
-      this.collapseFocusedPoster();
+      }, delayMs);
     },
     cancelModernSidebarPillAutoCollapse() {
       if (!this.modernSidebarPillAutoCollapseTimer) {
@@ -310,9 +272,6 @@ export function createHomeScreenMethods15() {
       const vertical = direction === "down" && isLandscape ? Math.max(0, Number(expandedFrame?.offsetHeight || 0) - collapsedHeight) : 0;
 
       return { horizontal: 0, vertical };
-    },
-    getModernVerticalScrollOffset(main) {
-      return Math.max(10, Math.min(18, Math.round(Number(main?.clientHeight || 0) * 0.025)));
     },
     getModernTrackAlignedScrollTarget(target, layoutAdjustment = 0) {
       const track = target?.closest?.(".home-track, .home-grid-track");

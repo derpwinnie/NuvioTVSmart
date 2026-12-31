@@ -1,5 +1,5 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
+import { attachTrailerVideoSource, detachTrailerVideoSource } from "../../../core/media/trailerVideoSource.js";
 
 export function createPlayerScreenMethods05() {
   const { PlayerController, buildInlineYoutubePlayerUrl, POST_PLAY_LONG_PRESS_DELAY_MS } = internals;
@@ -19,7 +19,9 @@ export function createPlayerScreenMethods05() {
         return;
       }
       if (this.postPlayTrailerMedia.node && this.postPlayTrailerMedia.node.parentElement !== mediaMount) {
-        mediaMount.replaceChildren(this.postPlayTrailerMedia.node);
+        // replaceChildren() needs Chromium 86; webOS 6 has 79.
+        mediaMount.textContent = "";
+        mediaMount.appendChild(this.postPlayTrailerMedia.node);
       }
     },
     clearPostPlayTrailerExitTimer() {
@@ -29,8 +31,11 @@ export function createPlayerScreenMethods05() {
       }
     },
     startPostPlayTrailer(recommendation = {}, { auto = false } = {}) {
+      const previousTrailerNode = this.postPlayTrailerPendingNode || this.postPlayTrailerMedia?.node || null;
       this.stopPostPlayTrailer();
       this.clearPostPlayTrailerExitTimer();
+      detachTrailerVideoSource(previousTrailerNode);
+      this.postPlayTrailerPendingNode = null;
       try {
         // Android releases the main player before TrailerPlayer takes over the
         // full screen. Stop the active web/native session as well; keeping it
@@ -57,7 +62,8 @@ export function createPlayerScreenMethods05() {
         frame.referrerPolicy = "strict-origin-when-cross-origin";
         frame.allowFullscreen = true;
         frame.addEventListener("load", () => frame.classList.add("is-ready"), { once: true });
-        mediaMount.replaceChildren(frame);
+        mediaMount.textContent = "";
+        mediaMount.appendChild(frame);
         const handler = (event) => {
           if (generation !== this.postPlayTrailerGeneration || event?.source !== frame.contentWindow) {
             return;
@@ -78,7 +84,6 @@ export function createPlayerScreenMethods05() {
       if (recommendation.trailerVideoUrl) {
         const video = document.createElement("video");
         video.className = "player-post-play-trailer-video is-loading";
-        video.src = recommendation.trailerVideoUrl;
         video.autoplay = true;
         video.controls = false;
         video.playsInline = true;
@@ -91,7 +96,9 @@ export function createPlayerScreenMethods05() {
             this.postPlayRecommendationController?.onTrailerEnded?.();
           }
         });
-        mediaMount.replaceChildren(video);
+        mediaMount.textContent = "";
+        mediaMount.appendChild(video);
+        attachTrailerVideoSource(video, recommendation.trailerVideoUrl);
         this.postPlayTrailerMedia = { kind: "direct", node: video, auto };
         const playPromise = video.play?.();
         if (playPromise?.catch) {
@@ -108,7 +115,8 @@ export function createPlayerScreenMethods05() {
         window.removeEventListener("message", this.postPlayTrailerMessageHandler);
         this.postPlayTrailerMessageHandler = null;
       }
-      const node = this.postPlayTrailerMedia?.node;
+      const node = this.postPlayTrailerMedia?.node || this.postPlayTrailerPendingNode || null;
+      this.postPlayTrailerPendingNode = node;
       const mediaMount = this.uiRefs?.postPlay?.querySelector(".player-post-play-trailer-media");
       if (node && typeof node.pause === "function") {
         try {
@@ -133,6 +141,7 @@ export function createPlayerScreenMethods05() {
           node.remove();
         }
         if (node && node.tagName === "VIDEO") {
+          detachTrailerVideoSource(node);
           try {
             node.removeAttribute("src");
             node.load?.();
@@ -145,6 +154,9 @@ export function createPlayerScreenMethods05() {
         this.postPlayTrailerExitTimer = setTimeout(() => {
           this.postPlayTrailerExitTimer = null;
           cleanupNode();
+          if (this.postPlayTrailerPendingNode === node) {
+            this.postPlayTrailerPendingNode = null;
+          }
         }, 500);
       }
       // Keep the node mounted until the CSS exit transition completes. A new

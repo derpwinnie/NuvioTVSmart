@@ -1,8 +1,8 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./searchScreen.js";
 
 export function createSearchScreenMethods03() {
   const {
+    searchPosterStyle,
     ScreenUtils,
     contentTextDirection,
     bindRootSidebarEvents,
@@ -14,7 +14,10 @@ export function createSearchScreenMethods03() {
     POSTER_HOLD_DELAY_MS,
     escapeHtml,
     t,
-    escapeSelectorValue
+    escapeSelectorValue,
+    createHomeRowWindow,
+    isHomeRowWindowSupported,
+    SEARCH_ROW_WINDOW_SELECTOR
   } = internals;
 
   return {
@@ -68,7 +71,7 @@ export function createSearchScreenMethods03() {
       this.cancelScheduledRender();
       const queryText = this.query || "";
       this.container.innerHTML = `
-          <div class="home-shell search-screen-shell${ScreenUtils.routeEnterClass(this, this.searchRouteEnterPending, " search-route-enter")}">
+          <div class="home-shell search-screen-shell${ScreenUtils.routeEnterClass(this, this.searchRouteEnterPending, " search-route-enter")}" style="${searchPosterStyle(this.layoutPrefs)}">
             ${renderRootSidebar({
               selectedRoute: "search",
               profile: this.sidebarProfile,
@@ -98,23 +101,36 @@ export function createSearchScreenMethods03() {
                 </button>`
                     : ""
                 }
-                <input
-                  id="searchInput"
-                  class="search-input-field focusable"
-                  type="text"
-                  data-action="searchInput"
-                  autocomplete="off"
-                  autocapitalize="off"
-                  spellcheck="false"
-                  placeholder="${escapeHtml(t("search_placeholder", {}, "Search movies & series"))}"
-                  value="${escapeHtml(queryText)}"
-                />
+                <div class="search-input-wrap">
+                  <input
+                    id="searchInput"
+                    class="search-input-field focusable"
+                    type="text"
+                    data-action="searchInput"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                    placeholder="${escapeHtml(t("search_placeholder", {}, "Search movies & series"))}"
+                    value="${escapeHtml(queryText)}"
+                  />
+                  <button
+                    class="search-clear-btn focusable${queryText ? "" : " hidden"}"
+                    type="button"
+                    data-action="clearSearchQuery"
+                    aria-label="${escapeHtml(t("cd_clear_search", {}, "Clear search"))}"
+                    aria-hidden="${queryText ? "false" : "true"}"
+                    tabindex="${queryText ? "0" : "-1"}"
+                  >
+                    <span class="search-action-icon material-icons" aria-hidden="true">close</span>
+                  </button>
+                </div>
               </section>
               ${this.renderRows()}
             </main>
           </div>
         `;
       this.searchRouteEnterPending = false;
+      this.watchedBadgesDirty = false;
 
       ScreenUtils.indexFocusables(this.container);
       this.buildNavigationModel();
@@ -128,11 +144,17 @@ export function createSearchScreenMethods03() {
       const input = this.container.querySelector("#searchInput");
       input?.blur?.();
       this.restoreScrollState();
-      const shouldFocusResults = Boolean(this.pendingAutoFocusResults && this.mode === "search" && this.navModel?.rows?.[0]?.[0]);
+      const shouldFocusResults = Boolean(
+        this.pendingAutoFocusResults && this.mode === "search" && this.rows?.length && this.navModel?.rows?.[0]?.[0]
+      );
       if (this.focusZone === "sidebar") {
         this.focusSidebarNode();
       } else {
         this.restoreContentFocus(shouldFocusResults);
+      }
+      const focusedInput = this.container?.querySelector("#searchInput.focusable.focused");
+      if (focusedInput) {
+        this.placeSearchInputCaretAtEnd?.(focusedInput);
       }
       if (this.pendingAutoFocusResults && !shouldFocusResults) {
         // Keep Done dismissed even when a later refresh still has no results.
@@ -223,7 +245,12 @@ export function createSearchScreenMethods03() {
             }
           },
           onChanged: () => {
-            void this.refreshWatchedTitleIds().then(() => this.render());
+            void this.refreshWatchedTitleIds().then(() => {
+              if (!this.container || internals.Router?.getCurrentScreen?.() !== this) {
+                return;
+              }
+              this.render();
+            });
           }
         });
       }
@@ -238,10 +265,12 @@ export function createSearchScreenMethods03() {
       return true;
     },
     buildNavigationModel() {
+      const clearButton = this.container?.querySelector(".search-clear-btn.focusable:not(.hidden)") || null;
       const header = [
         this.container?.querySelector(".search-discover-btn.focusable"),
         this.container?.querySelector(".search-voice-btn.focusable"),
-        this.container?.querySelector("#searchInput.focusable")
+        this.container?.querySelector("#searchInput.focusable"),
+        clearButton
       ].filter(Boolean);
       const resultRows = Array.from(this.container?.querySelectorAll(".search-results-row .search-results-track") || [])
         .map((track) => Array.from(track.querySelectorAll(".search-result-card.focusable")))
@@ -249,7 +278,8 @@ export function createSearchScreenMethods03() {
       const recentRows = Array.from(this.container?.querySelectorAll(".search-recent-item") || [])
         .map((row) => Array.from(row.querySelectorAll(".focusable")))
         .filter((row) => row.length > 0);
-      const rows = [...resultRows, ...recentRows];
+      const errorRetry = this.container?.querySelector(".search-error-retry.focusable");
+      const rows = [...resultRows, ...recentRows, ...(errorRetry ? [[errorRetry]] : [])];
       const recentClear = this.container?.querySelector(".search-recent-clear.focusable") || null;
 
       header.forEach((node, index) => {
@@ -281,6 +311,20 @@ export function createSearchScreenMethods03() {
           this.rememberContentFocus(fallback);
         }
       }
+      this.syncSearchRowWindow();
+    },
+    // Android composes only the result rows near the viewport (LazyColumn).
+    syncSearchRowWindow() {
+      const root = this.container?.querySelector(".search-content");
+      if (!root || !isHomeRowWindowSupported()) {
+        return;
+      }
+      if (this.searchRowWindowRoot !== root) {
+        this.searchRowWindow?.destroy();
+        this.searchRowWindow = createHomeRowWindow({ root, selector: SEARCH_ROW_WINDOW_SELECTOR });
+        this.searchRowWindowRoot = root;
+      }
+      this.searchRowWindow.observe(Array.from(root.querySelectorAll(SEARCH_ROW_WINDOW_SELECTOR)));
     },
     getLastSearchInputNode() {
       const voice = this.lastSearchInputWasVoice ? this.container?.querySelector(".search-voice-btn.focusable") : null;
@@ -313,10 +357,10 @@ export function createSearchScreenMethods03() {
       }
       const rowKey = String(node.dataset.rowKey || "");
       if (String(node.dataset.navZone || "") === "results" && rowKey) {
-        this.rowFocusedIndexByKey = {
-          ...(this.rowFocusedIndexByKey || {}),
-          [rowKey]: Math.max(0, Number(node.dataset.navCol || 0))
-        };
+        if (!this.rowFocusedIndexByKey || typeof this.rowFocusedIndexByKey !== "object") {
+          this.rowFocusedIndexByKey = {};
+        }
+        this.rowFocusedIndexByKey[rowKey] = Math.max(0, Number(node.dataset.navCol || 0));
       }
       this.lastContentFocus = {
         zone: String(node.dataset.navZone || ""),

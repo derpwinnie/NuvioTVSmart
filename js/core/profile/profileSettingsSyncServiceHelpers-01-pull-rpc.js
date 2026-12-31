@@ -1,54 +1,6 @@
 import { LocalStore } from "../storage/localStore.js";
 
-import { AuthManager } from "../auth/authManager.js";
-
-import { SupabaseApi } from "../../data/remote/supabase/supabaseApi.js";
-
-import { accentColorForTheme, ThemeStore } from "../../data/local/themeStore.js";
-
-import { LayoutPreferences } from "../../data/local/layoutPreferences.js";
-
-import { ExperienceModeStore } from "../../data/local/experienceModeStore.js";
-
-import { TrackPreferencesStore } from "../../data/local/trackPreferencesStore.js";
-
-import { ContinueWatchingPreferences } from "../../data/local/continueWatchingPreferences.js";
-
-import { PlayerSettingsStore } from "../../data/local/playerSettingsStore.js";
-
-import { TmdbSettingsStore } from "../../data/local/tmdbSettingsStore.js";
-
-import { MdbListSettingsStore } from "../../data/local/mdbListSettingsStore.js";
-
-import { TraktSettingsStore, normalizeTraktContinueWatchingDaysCap } from "../../data/local/traktSettingsStore.js";
-
-import { AnimeSkipSettingsStore } from "../../data/local/animeSkipSettingsStore.js";
-
-import { StreamBadgeSettingsStore } from "../../data/local/streamBadgeSettingsStore.js";
-
-import {
-  ANDROID_DEBRID_STREAM_DESCRIPTION_TEMPLATE,
-  DebridSettingsStore,
-  normalizeDebridStreamPreferences
-} from "../../data/local/debridSettingsStore.js";
-
-import { parseStreamBadgeRulesFromPayload, normalizeStreamBadgeRules } from "../../core/streams/streamBadgeRules.js";
-
 import { ProfileManager } from "./profileManager.js";
-
-import {
-  clearProfileSettingsCloudSyncPending,
-  getProfileSettingsCloudSyncPendingVersion,
-  hasProfileSettingsCloudSyncPending
-} from "../../data/local/profileScopedStore.js";
-
-import { isSyncBackoffActive } from "../sync/syncBackoffPolicy.js";
-
-import { normalizeSubtitleVerticalOffset } from "../player/subtitleVerticalOffset.js";
-
-import { androidColorIntToSubtitleTextOpacity, normalizeSubtitleTextOpacity } from "../player/subtitleTextOpacity.js";
-
-import { isFastHorizontalNavigationEnabled } from "../../platform/sharedKeys.js";
 
 export const PULL_RPC = "sync_pull_profile_settings_blob";
 
@@ -62,7 +14,7 @@ export const syncInFlightByProfile = new Map();
 
 export const EXCLUDED_PROFILE_KEYS = {
   layout_settings: new Set(["search_discover_enabled"]),
-  player_settings: new Set(["audio_amplification_db", "persist_audio_amplification"]),
+  player_settings: new Set(["audio_amplification_db", "persist_audio_amplification", "chapter_title_enabled"]),
   mdblist_settings: new Set(["mdblist_api_key"]),
   debrid_settings: new Set([
     "torbox_api_key",
@@ -70,14 +22,12 @@ export const EXCLUDED_PROFILE_KEYS = {
     "real_debrid_api_key",
     "stream_badges_enabled",
     "stream_show_badges",
-    "show_stream_badges"
+    "show_stream_badges",
+    // Pre-fix Smart key; Android syncs debrid_format_server_results.
+    "format_server_results"
   ]),
   animeskip_settings: new Set(["animeskip_client_id"])
 };
-
-export function profileSettingsExcludedKeys(featureName) {
-  return Array.from(EXCLUDED_PROFILE_KEYS[String(featureName || "").trim()] || []).sort();
-}
 
 export function withoutExcludedProfileSettingsKeys(featureName, featurePayload = {}) {
   const sanitized = cloneValue(featurePayload) || {};

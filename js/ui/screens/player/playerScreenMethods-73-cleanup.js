@@ -1,8 +1,7 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods73() {
-  const { PlayerController, streamRepository, TrackingScrobbleService, ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS } = internals;
+  const { PlayerController, streamRepository, TrackingScrobbleService, UsenetResolver, ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS } = internals;
 
   return {
     stopTrackingBeforeTeardown() {
@@ -14,12 +13,14 @@ export function createPlayerScreenMethods73() {
     },
     cleanup() {
       this.closeStreamInfo({ restore: false });
+      this.stopPlayerStatsHud?.();
       this.stopTrackingBeforeTeardown();
       try {
         this.leavePartyPlayback();
       } catch (error) {
         console.warn("[party] leaving playback failed", error);
       }
+      this.closePartyModalDialog?.();
       this.unbindParty();
       this.partyPanelVisible = false;
       try {
@@ -51,6 +52,25 @@ export function createPlayerScreenMethods73() {
         this.clearPostPlayFocusTimer();
         this.clearPostPlayLongPressTimer();
         this.clearEpisodePanelLongPressTimer?.();
+        this.stopEpisodeDescriptionScroll?.();
+        if (this.subtitleOptionHoldPending?.timer) {
+          clearTimeout(this.subtitleOptionHoldPending.timer);
+        }
+        this.subtitleOptionHoldPending = null;
+        if (this.subtitleControlHoldPending?.timer) {
+          clearTimeout(this.subtitleControlHoldPending.timer);
+        }
+        this.subtitleControlHoldPending = null;
+        this.autoSyncProgressiveSession?.cancel?.();
+        this.autoSyncProgressiveSession = null;
+        if (this.audioSyncFallbackPending?.timer) {
+          clearTimeout(this.audioSyncFallbackPending.timer);
+        }
+        this.audioSyncFallbackPending = null;
+        this.audioSyncSpeechSampler?.stop?.();
+        this.audioSyncSpeechSampler = null;
+        this.audioSyncAudioSamplerStarted = false;
+        this.subtitleSyncPanelVisible = false;
         this.episodePanelPendingSelect = false;
         this.episodePanelLongPressTriggered = false;
         this.closeEpisodeOptionsDialog?.();
@@ -75,13 +95,12 @@ export function createPlayerScreenMethods73() {
         }
         TrackingScrobbleService.cancel();
         this.unbindPlayerExitCleanup();
+        UsenetResolver?.recordPlaybackStopped?.();
         this.releaseCurrentEngineFsStreamBestEffort("player-cleanup", {
           removeTorrent: true,
           deferRemoveMs: ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS
         });
         this.cancelSeekPreview({ commit: false });
-        this.clearVidaaRestoreRetryTimer();
-        this.stopVidaaAudioCheck();
         this.dismissPauseOverlay();
         this.clearSubtitleDelayOverlayTimer();
         this.subtitleDelayOverlayVisible = false;
@@ -128,6 +147,8 @@ export function createPlayerScreenMethods73() {
         this.clearTrackDiscoveryTimer();
         this.stopLoadingLogoFillAnimation();
         this.resetPlaybackEngineValidation();
+        this.tizenAvPlayRebufferLoopUrl = "";
+        this.tizenAvPlayRebufferLoopAt = [];
         this.clearPlaybackStallGuard();
         this.bufferingActive = false;
         this.clearBufferingSpinnerTimer();
@@ -215,17 +236,45 @@ export function createPlayerScreenMethods73() {
         // video still playing (seen on Samsung Tizen when the EngineFS release
         // throws during cleanup and aborts the route navigation).
         try {
+          PlayerController.clearHdrDimPaintPending?.();
           PlayerController.stop();
         } catch (_) {}
+        this.clearHdrTransitionBlackout?.();
         try {
           if (this.container) {
             this.container.style.display = "none";
+            this.container.style?.removeProperty?.("--player-controls-brightness");
             this.container.querySelector("#playerUiRoot")?.remove();
             this.container.querySelector("#episodeSidePanel")?.remove();
           }
         } catch (_) {}
         this.uiRefs = null;
+        this.sourceRows = null;
+        this.episodeRows = null;
+        this.episodeStreamRows = null;
         this.lastUiTickState = null;
+        this.hdrPlaybackSourceKey = "";
+        this.hdrPlaybackSourceUrl = "";
+        this.hdrPlaybackKey = "";
+        this.hdrPlaybackSourceSnapshot = null;
+        this.hdrPlaybackSnapshot = null;
+        this.hdrManifestVariantCache = null;
+        this.hdrPlaybackFirstCheckedAt = 0;
+        this.hdrPlaybackCheckedAt = 0;
+        this.currentPlaybackIsHdr = undefined;
+        this.hdrDimApplied = false;
+        this.hdrAwaitingStreamStart = false;
+        this.hdrAwaitingStreamStartToken = 0;
+        this.hdrPresentationSignature = "";
+        this.hdrTransitionBlackoutPendingConfirmation = false;
+        this.hdrTransitionBlackoutUsedForSourceKey = "";
+        if (typeof this.clearPlayerBackNavigationGuard === "function") {
+          this.clearPlayerBackNavigationGuard();
+        } else {
+          this.playerBackNavigationInProgress = false;
+          this.playerFallbackNavigationInFlight = false;
+        }
+        this.playerHiddenExitPending = false;
       }
     }
   };

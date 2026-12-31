@@ -1,5 +1,5 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
+import { subtitleFontName } from "../../../core/player/subtitleFonts.js";
 import { isEditingHdrSubtitleStyle, normalizeHdrBrightness, normalizeHdrTextColor } from "../../../core/player/hdrSubtitleStyle.js";
 
 export function createPlayerScreenMethods52() {
@@ -7,7 +7,6 @@ export function createPlayerScreenMethods52() {
     SubtitleAppearance,
     PlayerController,
     selectStartupAudioFallbackOption,
-    hasOnlyImplicitStartupAudioOptions,
     resolveSubtitleStyleControlAvailability,
     Environment,
     TizenCapabilities,
@@ -28,20 +27,7 @@ export function createPlayerScreenMethods52() {
     applyStartupAudioFallback() {
       this.clearStartupAudioPreferenceRetry();
       this.startupAudioFallbackApplied = true;
-      const audioOptions = this.collectAudioOptionItems();
-      if (Environment.isVidaa() && !this.startupAudioPreferenceApplied && hasOnlyImplicitStartupAudioOptions(audioOptions)) {
-        // A slow native open can outlive discovery before exposing any tracks.
-        // Preserve one preference pass when its first real metadata arrives.
-        this.startupImplicitAudioFallback = {
-          video: PlayerController.video,
-          playToken: PlayerController.playRequestToken,
-          mountToken: this.playerMountToken,
-          sourceAttemptToken: this.sourcePlaybackAttemptToken,
-          playbackUrl: this.activePlaybackUrl,
-          audioToken: Number(this.audioSelectionToken || 0)
-        };
-      }
-      const fallbackOption = selectStartupAudioFallbackOption(audioOptions);
+      const fallbackOption = selectStartupAudioFallbackOption(this.collectAudioOptionItems());
       if (!this.isEmbeddedTrackDiscoverySupported?.() && fallbackOption?.entry?.implicitAudioTrack) {
         // Nothing to select: the container cannot expose its tracks, so the
         // runtime's default audio track is already the only fallback.
@@ -53,7 +39,11 @@ export function createPlayerScreenMethods52() {
         return true;
       }
 
-      if (!fallbackOption.selected) {
+      const conversionPending =
+        fallbackOption.requiresAudioConversion &&
+        !PlayerController.webOsDtsAudioState &&
+        !PlayerController.tizenDtsAudioState;
+      if (!fallbackOption.selected || conversionPending) {
         this.startupAudioPreferenceApplying = true;
         try {
           this.applyAudioTrack(fallbackOption.entryIndex, { automaticFallback: true });
@@ -273,7 +263,7 @@ export function createPlayerScreenMethods52() {
       return this.matchesStartupSubtitleTarget(entry, normalizedTarget);
     },
     applyStartupSubtitlePreference() {
-      if (this.startupSubtitlePreferenceApplied || this.startupSubtitlePreferenceApplying) {
+      if (this.startupSubtitlePreferenceApplying || this.userSubtitleTrackSelected) {
         return false;
       }
 
@@ -288,6 +278,38 @@ export function createPlayerScreenMethods52() {
       const preferenceMode = configuredPreferenceMode === "audio-forced" && !forcedTarget ? "language" : configuredPreferenceMode;
       const preferredTargets =
         preferenceMode === "audio-forced" ? (forcedTarget ? [forcedTarget] : preferredSubtitleTargets) : preferredSubtitleTargets;
+      if (this.startupSubtitlePreferenceApplied) {
+        // Mirror Android TV (PlayerRuntimeControllerTracks.kt / SubtitleRaceConditionUpgradeTest):
+        // once a secondary-language track was auto-selected, allow upgrading to a
+        // newly loaded primary-language addon track while keeping manual picks untouched.
+        const rememberedTypeForUpgrade = String(this.rememberedSubtitleTrackPreference?.type || "")
+          .trim()
+          .toUpperCase();
+        const primaryTargetForUpgrade = preferredTargets[0] || null;
+        if (
+          preferenceMode !== "language" ||
+          !primaryTargetForUpgrade ||
+          rememberedTypeForUpgrade === "INTERNAL" ||
+          rememberedTypeForUpgrade === "DISABLED"
+        ) {
+          return false;
+        }
+        const currentOptions = this.collectSubtitleOptionItems();
+        const activeOption = currentOptions.find((entry) => entry.selected && entry.languageKey !== SUBTITLE_LANGUAGE_OFF_KEY);
+        const isPrimarySatisfied = Boolean(activeOption && this.matchesStartupSubtitleTarget(activeOption, primaryTargetForUpgrade));
+        const hasBetterAddonMatch =
+          !isPrimarySatisfied &&
+          currentOptions.some(
+            (entry) =>
+              entry.sourceType === "addon" &&
+              entry.languageKey !== SUBTITLE_LANGUAGE_OFF_KEY &&
+              !entry.isForced &&
+              this.matchesStartupSubtitleTarget(entry, primaryTargetForUpgrade)
+          );
+        if (!hasBetterAddonMatch) {
+          return false;
+        }
+      }
       const isStillLoading = this.isSubtitlePreferenceDiscoveryPending();
 
       if (
@@ -360,8 +382,16 @@ export function createPlayerScreenMethods52() {
 
         const addonDiscoveryPending = Boolean(this.subtitleLoading || (!this.subtitles?.length && this.trackDiscoveryInProgress));
         if (addonDiscoveryPending) {
-          const provisionalOption =
-            this.findRememberedInternalSubtitleOption(rememberedSubtitle, { languageOnly: true })?.option || preferredOption;
+          const primaryTarget = preferredTargets[0] || null;
+          const sameLanguageProvisional = this.findRememberedInternalSubtitleOption(rememberedSubtitle, { languageOnly: true })?.option;
+          const primaryProvisional =
+            !sameLanguageProvisional &&
+            primaryTarget &&
+            preferredOption &&
+            this.matchesStartupSubtitleTarget(preferredOption, primaryTarget)
+              ? preferredOption
+              : null;
+          const provisionalOption = sameLanguageProvisional || primaryProvisional;
           if (provisionalOption && !provisionalOption.selected) {
             this.applyStartupRememberedSubtitleOption(provisionalOption);
           }
@@ -405,6 +435,19 @@ export function createPlayerScreenMethods52() {
       // scan. Smart-TV discovery is asynchronous, so do not latch an addon match
       // while a preferred embedded/manifest track can still be discovered.
       if (preferredOption?.sourceType === "addon" && builtInSubtitleDiscoveryPending) {
+        return false;
+      }
+      // Mirror Android TV (PlayerRuntimeControllerTracks.kt AUTO_SUB defer):
+      // do not latch a secondary-language internal track while addon subtitles
+      // are still loading so a primary-language addon track can take precedence.
+      const primaryTarget = preferredTargets[0] || null;
+      const addonSubtitleDiscoveryPending = Boolean(this.subtitleLoading || (!this.subtitles?.length && this.trackDiscoveryInProgress));
+      if (
+        primaryTarget &&
+        preferredOption &&
+        !this.matchesStartupSubtitleTarget(preferredOption, primaryTarget) &&
+        addonSubtitleDiscoveryPending
+      ) {
         return false;
       }
       if (selectedOption && preferredOption?.id === selectedOption.id) {
@@ -452,7 +495,7 @@ export function createPlayerScreenMethods52() {
           ? t("sub_font_serif", {}, "Serif")
           : fontId === "mono"
             ? t("sub_font_mono", {}, "Monospace")
-            : t("sub_font_default", {}, "Default");
+            : subtitleFontName(fontId) || t("sub_font_default", {}, "Default");
       const selectedEmbeddedTrack = this.webOsEmbeddedTextSubtitleTrack;
       const embeddedAssStyleManaged = Boolean(
         Environment.isWebOS() &&

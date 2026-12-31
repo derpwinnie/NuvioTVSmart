@@ -1,9 +1,10 @@
 import * as internals from "./homeScreenContext.js";
+import { resolveContinueWatchingHeroForFocusedCard } from "./continueWatchingStability.js";
+import { getHomeTrackScrollLeft, restoreHomeTrackScrollLeft } from "./homeRowWindow.js";
 
 export function createHomeScreenMethods06() {
   const {
     watchedItemsShareIdentity,
-    LibrarySourceMode,
     buildModernRowKey,
     t,
     normalizeHomeRowItem,
@@ -36,6 +37,18 @@ export function createHomeScreenMethods06() {
       const item = row?.result?.data?.items?.[Math.max(0, Number(focusState.itemIndex || 0))] || null;
       return normalizeHomeRowItem(row, item);
     },
+    syncContinueWatchingHeroFromFocusedCard() {
+      const focused = this.getCurrentFocusedNode?.();
+      if (String(focused?.dataset?.action || "") !== "resumeProgress") {
+        return false;
+      }
+      const hero = resolveContinueWatchingHeroForFocusedCard(this.heroItem, this.continueWatchingDisplay, focused?.dataset?.itemId);
+      if (!hero) {
+        return false;
+      }
+      this.heroItem = normalizeContinueWatchingItem(hero);
+      return true;
+    },
     getContinueWatchingItemFromNode(node) {
       const index = Number(node?.dataset?.cwIndex ?? -1);
       if (!Number.isFinite(index) || index < 0) {
@@ -65,7 +78,23 @@ export function createHomeScreenMethods06() {
       if (!contentId) {
         return false;
       }
-      return Boolean((this.watchedItems || []).some((entry) => watchedItemsShareIdentity(entry, item)));
+      const hasEpisode = item?.season != null && item?.episode != null;
+      const targetSeason = hasEpisode ? Number(item.season) : null;
+      const targetEpisode = hasEpisode ? Number(item.episode) : null;
+      return Boolean(
+        (this.watchedItems || []).some((entry) => {
+          if (!watchedItemsShareIdentity(entry, item)) {
+            return false;
+          }
+          if (hasEpisode) {
+            if (entry?.season == null || entry?.episode == null) {
+              return false;
+            }
+            return Number(entry.season) === targetSeason && Number(entry.episode) === targetEpisode;
+          }
+          return entry?.season == null && entry?.episode == null;
+        })
+      );
     },
     getContinueWatchingMenuOptions() {
       const item = this.getContinueWatchingMenuItem();
@@ -100,9 +129,6 @@ export function createHomeScreenMethods06() {
       options.push({ action: "remove", label: t("cw_action_remove", {}, "Remove") });
       return options;
     },
-    renderContinueWatchingMenu() {
-      return "";
-    },
     getPosterHoldMenuItem() {
       return this.posterHoldMenu?.item || null;
     },
@@ -111,19 +137,18 @@ export function createHomeScreenMethods06() {
       if (!item?.id) {
         return [];
       }
-      const librarySourceMode = this.posterHoldMenu?.librarySourceMode;
-      const isRemoteLibrary = librarySourceMode !== LibrarySourceMode.LOCAL;
+      // Android PosterOptionsDialog: add/remove plus Manage Lists in every source.
       const options = [
         { action: "details", label: t("cw_action_go_to_details", {}, "Go to details") },
         {
-          action: isRemoteLibrary ? "manageLists" : "toggleLibrary",
-          label: isRemoteLibrary
-            ? librarySourceMode === LibrarySourceMode.SIMKL
-              ? "Manage Simkl Status"
-              : t("library_manage_lists", {}, "Manage Lists")
-            : this.posterHoldMenu?.isSaved
-              ? t("hero_remove_from_library", {}, "Remove from library")
-              : t("hero_add_to_library", {}, "Add to library")
+          action: "toggleLibrary",
+          label: this.posterHoldMenu?.isSaved
+            ? t("hero_remove_from_library", {}, "Remove from library")
+            : t("hero_add_to_library", {}, "Add to library")
+        },
+        {
+          action: "manageLists",
+          label: t("library_manage_lists", {}, "Manage Lists")
         }
       ];
       if (isPosterWatchedType(item.type)) {
@@ -135,9 +160,6 @@ export function createHomeScreenMethods06() {
         });
       }
       return options;
-    },
-    renderPosterHoldMenu() {
-      return "";
     },
     renderActiveHoldMenu() {
       return "";
@@ -198,7 +220,7 @@ export function createHomeScreenMethods06() {
       }
       const trackStates = Object.fromEntries(
         Array.from(this.container?.querySelectorAll("[data-track-row-key]") || [])
-          .map((track) => [String(track.dataset.trackRowKey || ""), Number(track.scrollLeft || 0)])
+          .map((track) => [String(track.dataset.trackRowKey || ""), getHomeTrackScrollLeft(track)])
           .filter(([key]) => key)
       );
       return {
@@ -213,10 +235,17 @@ export function createHomeScreenMethods06() {
         return false;
       }
       this.prepareHomeRowsForRestore(state);
+      const tracksByKey = new Map();
+      Array.from(this.container?.querySelectorAll("[data-track-row-key]") || []).forEach((track) => {
+        const key = String(track?.dataset?.trackRowKey || "");
+        if (key && !tracksByKey.has(key)) {
+          tracksByKey.set(key, track);
+        }
+      });
       Object.entries(state.trackStates || {}).forEach(([rowKey, scrollLeft]) => {
-        const track = this.container?.querySelector(`[data-track-row-key="${rowKey}"]`);
+        const track = tracksByKey.get(String(rowKey || ""));
         if (track) {
-          track.scrollLeft = Number(scrollLeft || 0);
+          restoreHomeTrackScrollLeft(track, scrollLeft);
         }
       });
       const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);

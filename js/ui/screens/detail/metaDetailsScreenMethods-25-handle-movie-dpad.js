@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./metaDetailsScreenContext.js";
 
 export function createMetaDetailsScreenMethods25() {
@@ -24,6 +23,7 @@ export function createMetaDetailsScreenMethods25() {
         return false;
       }
       const actions = focusLists.actions;
+      const synopsis = this.container.querySelector(".series-detail-description.focusable");
       const tabs = focusLists.insightTabs;
       const cast = focusLists.castCards;
       const moreLikeCards = focusLists.moreLikeCards;
@@ -51,6 +51,7 @@ export function createMetaDetailsScreenMethods25() {
         }
         if (cast.length) return this.focusInList(cast, Math.min(index, cast.length - 1));
         if (tabs.length) return this.focusInList(tabs, this.getActiveInsightTabIndex(tabs));
+        if (synopsis) return this.focusInList([synopsis], 0);
         return this.focusInList(actions, Math.min(index, actions.length - 1));
       };
 
@@ -59,7 +60,6 @@ export function createMetaDetailsScreenMethods25() {
       }
 
       const actionIndex = actions.indexOf(current);
-      const synopsis = this.container.querySelector(".series-detail-description.focusable");
       if (actionIndex >= 0 || current === synopsis) {
         if (current === synopsis && direction === "up") return this.focusInList(actions, 0) || true;
         if (current === synopsis && direction !== "down") return true;
@@ -106,6 +106,9 @@ export function createMetaDetailsScreenMethods25() {
           if (tabs.length) {
             return this.focusInList(tabs, this.getActiveInsightTabIndex(tabs)) || true;
           }
+          if (synopsis) {
+            return this.focusInList([synopsis], 0) || true;
+          }
           return this.focusInList(actions, Math.min(castIndex, actions.length - 1)) || true;
         }
         if (direction === "down" && moreLikeCards.length) {
@@ -130,6 +133,9 @@ export function createMetaDetailsScreenMethods25() {
           }
           if (cast.length) {
             return this.focusInList(cast, Math.min(moreLikeIndex, cast.length - 1)) || true;
+          }
+          if (synopsis) {
+            return this.focusInList([synopsis], 0) || true;
           }
           return this.focusInList(actions, Math.min(moreLikeIndex, actions.length - 1)) || true;
         }
@@ -211,6 +217,9 @@ export function createMetaDetailsScreenMethods25() {
           }
           if (tabs.length) {
             return this.focusInList(tabs, this.getActiveInsightTabIndex(tabs)) || true;
+          }
+          if (synopsis) {
+            return this.focusInList([synopsis], 0) || true;
           }
           return this.focusInList(actions, Math.min(companyIndex, actions.length - 1)) || true;
         }

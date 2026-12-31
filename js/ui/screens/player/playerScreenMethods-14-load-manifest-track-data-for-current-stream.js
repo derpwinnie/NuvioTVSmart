@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods14() {
@@ -44,10 +43,6 @@ export function createPlayerScreenMethods14() {
         runtimeMimeType ||
         (typeof PlayerController.guessMediaMimeType === "function" ? PlayerController.guessMediaMimeType(probeUrl) : null);
       const headers = this.getCurrentStreamRequestHeaders(currentCandidate);
-      const manifestRequestHeaders =
-        Environment.isVidaa() && typeof PlayerController.normalizePlaybackHeaders === "function"
-          ? PlayerController.normalizePlaybackHeaders(headers)
-          : headers;
       const shouldVerifyRemoteManifestType =
         !runtimeMimeType &&
         Environment.isWebOS() &&
@@ -123,7 +118,7 @@ export function createPlayerScreenMethods14() {
         for (const candidateUrl of urlCandidates) {
           let fetchedManifest = null;
           try {
-            fetchedManifest = await fetchManifestText(candidateUrl, manifestRequestHeaders);
+            fetchedManifest = await fetchManifestText(candidateUrl, headers);
           } catch (_) {
             try {
               fetchedManifest = await fetchManifestText(candidateUrl, {});
@@ -158,7 +153,7 @@ export function createPlayerScreenMethods14() {
               continue;
             }
             try {
-              const variantFetched = await fetchManifestText(variant.uri, manifestRequestHeaders);
+              const variantFetched = await fetchManifestText(variant.uri, headers);
               if (loadToken !== this.manifestLoadToken) {
                 return;
               }

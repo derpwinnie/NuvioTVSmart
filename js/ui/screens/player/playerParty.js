@@ -1,13 +1,15 @@
 // Watch party in the player, mirroring Android PlayerRuntimeControllerParty.kt,
 // the party parts of PlayerScreen.kt and ui/screens/party/PartyPanel.kt.
 import { PlayerController } from "../../../core/player/playerController.js";
+import { normalizeStreamAudioDelay } from "../../../core/streams/streamAudioDelay.js";
 import { focusWithoutScroll } from "../../navigation/focusWithoutScroll.js";
 import { PartyRepository } from "../../../core/party/partyRepository.js";
 import {
   OwnSeekType,
   PAUSED_TOLERANCE_MS,
   PartyCorrectionType,
-  PartySync
+  PartySync,
+  SEEK_SETTLE_MS
 } from "../../../core/party/partySync.js";
 import {
   PartyAction,
@@ -42,9 +44,9 @@ import {
 } from "../party/partyUi.js";
 
 const PARTY_TICK_MS = 250;
+const PARTY_AUDIO_GRACE_MS = 8000;
 const BUFFERING_REPORT_DELAY_MS = 1000;
 const OUTSIDE_TOGGLE_DELAY_MS = 1200;
-const SEEK_SETTLE_MS = 2500;
 const CORRECTION_INTERVAL_MS = 500;
 const MAX_SEEK_LEAD_MS = 3000;
 const BEHIND_DISPLAY_STEP_MS = 1000;
@@ -134,7 +136,14 @@ export function createPlayerPartyMethods() {
       return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : 0;
     },
     partyIsLoading() {
-      return Boolean(this.bufferingActive || this.loadingVisible || this.seekLoading);
+      return Boolean(
+        this.bufferingActive ||
+        this.loadingVisible ||
+        this.seekLoading ||
+        // The webOS exact seek decodes silently until the target: the party must
+        // wait for it instead of cancelling it with the next correction.
+        PlayerController.isWebOsExactSeekInFlight?.()
+      );
     },
     partyPlaybackEnded() {
       return Boolean(PlayerController.video?.ended || this.postPlayPlaybackEnded);
@@ -159,12 +168,31 @@ export function createPlayerPartyMethods() {
         this.paused = false;
         this.updateMediaSessionPlaybackState?.();
         this.renderControlButtons();
+        this.restartStartupWaitOnPlay?.();
       }
     },
     partySeekTo(positionMs) {
       const durationMs = this.partyDurationMs();
       const target = durationMs > 0 ? Math.min(positionMs, durationMs) : positionMs;
       this.seekPlaybackSeconds(Math.max(0, target) / 1000);
+      // The webOS pipeline can settle on the preceding keyframe: remember what we
+      // asked for so the next tick can learn the real landing shortfall.
+      const sync = this.partySync;
+      if (sync) {
+        sync.seekRequestedMs = Math.max(0, target);
+        sync.seekLandingPending = true;
+      }
+    },
+    partySeekBlockedByStartupAudio() {
+      // A catch-up seek right after mount refreshes the webOS tracks and drops the
+      // preferred audio language: measured on the TV, the party start kept the
+      // default track where an individual start auto-selected the preferred one.
+      // Wait for the startup audio discovery to settle before the first party
+      // seek, bounded to the first seconds so a stuck discovery cannot wedge it.
+      if (this.startupAudioPreferenceApplied) return false;
+      if (!this.isAudioPreferenceDiscoveryPending?.()) return false;
+      const since = Number(this.playerMountStartedAt || 0);
+      return since > 0 && Date.now() - since < PARTY_AUDIO_GRACE_MS;
     },
     partyNudgeSupported() {
       if (this.partyNudgeUnsupported) return false;
@@ -281,6 +309,7 @@ export function createPlayerPartyMethods() {
         ? playbackHeaders
         : hints.proxyHeaders?.request || {};
       const videoSize = Number(hints.videoSize);
+      const audioDelay = normalizeStreamAudioDelay(hints);
       return {
         media_key: this.partyKey(),
         url,
@@ -294,6 +323,10 @@ export function createPlayerPartyMethods() {
         filename: hints.filename || null,
         video_size: Number.isFinite(videoSize) && videoSize > 0 ? videoSize : null,
         binge_group: hints.bingeGroup || null,
+        // Guests need the host's ClearKey pairs to decrypt the same stream.
+        clear_keys: PlayerController.currentClearKeys || null,
+        audio_delay_ms: audioDelay?.delayMs ?? null,
+        audio_delay_language: audioDelay?.language ?? null,
         stream_type: null,
         badges: []
       };
@@ -457,6 +490,7 @@ export function createPlayerPartyMethods() {
       this.renderPartyPill();
     },
     unbindParty() {
+      this.closePartyModalDialog();
       this.partyUnsubscribers?.forEach((unsubscribe) => unsubscribe());
       this.partyUnsubscribers = [];
       clearTimeout(this.partyNoticeTimer);
@@ -512,7 +546,8 @@ export function createPlayerPartyMethods() {
         wasRendered: false,
         publishedInitial: false,
         seekLeadMs: 0,
-        measureSeekLead: false,
+        seekRequestedMs: null,
+        seekLandingPending: false,
         wasBehind: false
       };
       this.partySync = sync;
@@ -592,6 +627,13 @@ export function createPlayerPartyMethods() {
         sync.bufferingSince = null;
         status = PartyMemberStatus.Ready;
       }
+      // A party seek re-buffers the engine briefly (0.5-0.9 s on webOS); reporting
+      // Buffering during the settle window makes the coordinator pause everyone,
+      // including the host's own pipeline, over and over (measured on the TV).
+      status = PartySync.reportableStatus(
+        status,
+        sync.lastSeek == null ? Infinity : now - sync.lastSeek
+      );
       const reportedBehind =
         status === PartyMemberStatus.Behind && behindGap != null
           ? PartySync.reportedGapMs(behindGap)
@@ -651,13 +693,16 @@ export function createPlayerPartyMethods() {
       const identity = `${playback.seq}|${playback.member_id ?? ""}`;
       if (identity !== sync.lastSeq) {
         const forced = sync.lastSeq == null;
+        const own = playback.member_id === current.memberId && !forced;
+        const needsSeek =
+          (!own || playback.paused) && Math.abs(positionMs - expected) > PAUSED_TOLERANCE_MS;
+        // Do not consume the identity while the startup audio is still being
+        // discovered: the seek would refresh the webOS tracks and drop the
+        // preferred language. The next tick retries as soon as it settles.
+        if (needsSeek && this.partySeekBlockedByStartupAudio()) return;
         sync.lastSeq = identity;
         this.applyPartyPaused(playback.paused, forced);
-        const own = playback.member_id === current.memberId && !forced;
-        if ((!own || playback.paused) && Math.abs(positionMs - expected) > PAUSED_TOLERANCE_MS) {
-          this.partySeekTo(playback.paused ? expected : expected + sync.seekLeadMs);
-          sync.measureSeekLead = !playback.paused;
-        }
+        if (needsSeek) this.partySeekTo(playback.paused ? expected : expected + sync.seekLeadMs);
         sync.lastSeek = now;
         if (this.partyRateNudge == null && Math.abs(this.getPlaybackSpeed() - playback.rate) > 0.01)
           this.applyPartyRate(playback.rate);
@@ -668,6 +713,24 @@ export function createPlayerPartyMethods() {
       if (loading || this.seekPreviewSeconds != null || ended) {
         sync.mismatchSince = null;
         return;
+      }
+
+      // Precise post-seek landing measurement, mirroring Android's seek lead: the
+      // webOS pipeline settles on the preceding keyframe (up to one GOP short), so
+      // learn the shortfall from the actual landing. The drift measured after the
+      // settle window also contains the seek cost and stalls, which kept the lead
+      // oscillating (measured: 5 seeks in 13 s after a member seek on the TV).
+      if (sync.seekLandingPending && sync.seekRequestedMs != null) {
+        const sinceSeek = now - sync.lastSeek;
+        if (sinceSeek >= 500 && sinceSeek <= SEEK_SETTLE_MS) {
+          const landing = positionMs - sync.seekRequestedMs;
+          if (Math.abs(landing) < MAX_SEEK_LEAD_MS) {
+            sync.seekLeadMs = Math.min(MAX_SEEK_LEAD_MS, Math.max(0, sync.seekLeadMs - landing));
+            sync.seekLandingPending = false;
+          }
+        } else if (sinceSeek > SEEK_SETTLE_MS) {
+          sync.seekLandingPending = false;
+        }
       }
 
       const playing = this.partyHasActivePlayIntent();
@@ -689,12 +752,6 @@ export function createPlayerPartyMethods() {
         sync.lastCorrection == null || now - sync.lastCorrection >= CORRECTION_INTERVAL_MS;
       if (!settled || !due) return;
       sync.lastCorrection = now;
-      const drift = positionMs - expected;
-      if (sync.measureSeekLead && !playback.paused) {
-        sync.measureSeekLead = false;
-        if (Math.abs(drift) < MAX_SEEK_LEAD_MS)
-          sync.seekLeadMs = Math.min(MAX_SEEK_LEAD_MS, Math.max(0, sync.seekLeadMs - drift));
-      }
       const correction = PartySync.correction(
         positionMs,
         expected,
@@ -708,7 +765,6 @@ export function createPlayerPartyMethods() {
           : correction.positionMs + sync.seekLeadMs;
         this.partySeekTo(durationMs > 0 ? Math.min(target, durationMs) : target);
         sync.lastSeek = now;
-        sync.measureSeekLead = !playback.paused;
       } else if (correction.type === PartyCorrectionType.Nudge) {
         this.applyPartyNudge(correction.rate);
       } else {
@@ -801,6 +857,7 @@ export function createPlayerPartyMethods() {
       this.renderPartyPill();
     },
     dismissPartyPanel() {
+      this.closePartyModalDialog();
       if (!this.partyPanelVisible) return;
       this.partyPanelVisible = false;
       this.renderPartyPanel();
@@ -809,6 +866,14 @@ export function createPlayerPartyMethods() {
       this.focusFirstControl?.();
       this.resetControlsAutoHide?.();
       if (this.paused) this.schedulePauseOverlay?.();
+    },
+    closePartyModalDialog() {
+      this.partyModalToken = Number(this.partyModalToken || 0) + 1;
+      const active = this.partyModalDialog;
+      this.partyModalDialog = null;
+      try {
+        active?.destroy?.();
+      } catch (_) {}
     },
     renderPartyPanel() {
       const panel = this.partyRefs?.panel;
@@ -950,46 +1015,86 @@ export function createPlayerPartyMethods() {
         case "switch":
           if (party) {
             const media = this.currentPartyMedia();
-            showConfirmDialog({
+            this.closePartyModalDialog();
+            let dialog = null;
+            dialog = showConfirmDialog({
               title: t("party_switch_title"),
               message: t("party_switch_message", [displayTitle(media)]),
               confirmLabel: t("party_switch_confirm"),
+              onDismiss: () => {
+                if (this.partyModalDialog === dialog) this.partyModalDialog = null;
+              },
               onConfirm: () =>
                 void PartyRepository.publishMedia(
                   this.currentPartyMedia(),
                   this.partyPositionMs() ?? 0
                 )
             });
+            this.partyModalDialog = dialog;
           }
           break;
         case "leave":
           this.dismissPartyPanel();
           void PartyRepository.leave();
           break;
-        case "end":
-          showConfirmDialog({
+        case "end": {
+          this.closePartyModalDialog();
+          let dialog = null;
+          dialog = showConfirmDialog({
             title: t("party_end_title"),
             message: t("party_end_message"),
             confirmLabel: t("party_end"),
+            onDismiss: () => {
+              if (this.partyModalDialog === dialog) this.partyModalDialog = null;
+            },
             onConfirm: () => {
               this.dismissPartyPanel();
               void PartyRepository.end();
             }
           });
+          this.partyModalDialog = dialog;
           break;
+        }
         case "remove": {
           const member = party?.members.find((entry) => entry.id === node.dataset.memberId);
           if (!member) return;
-          showConfirmDialog({
+          this.closePartyModalDialog();
+          let dialog = null;
+          dialog = showConfirmDialog({
             title: t("party_remove_title", [member.display_name]),
             message: t("party_remove_message"),
             confirmLabel: t("party_remove"),
+            onDismiss: () => {
+              if (this.partyModalDialog === dialog) this.partyModalDialog = null;
+            },
             onConfirm: () => void PartyRepository.removeMember(member.id)
           });
+          this.partyModalDialog = dialog;
           break;
         }
         case "invite":
-          if (party) void showInviteDialog(party);
+          if (party) {
+            this.closePartyModalDialog();
+            const modalToken = this.partyModalToken;
+            const mountToken = this.playerMountToken;
+            let inviteDialog = null;
+            void showInviteDialog(party, {
+              onDismiss: () => {
+                if (this.partyModalDialog === inviteDialog) this.partyModalDialog = null;
+              }
+            }).then((dialog) => {
+              inviteDialog = dialog;
+              if (
+                !this.playerRouteActive ||
+                this.playerMountToken !== mountToken ||
+                this.partyModalToken !== modalToken
+              ) {
+                dialog?.destroy?.();
+                return;
+              }
+              this.partyModalDialog = dialog;
+            });
+          }
           break;
         case "hostOnly":
           if (party) void PartyRepository.setHostOnly(!party.hostOnly);

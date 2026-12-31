@@ -11,7 +11,8 @@ import { I18n } from "../../../i18n/index.js";
 import {
   LibraryController,
   LIBRARY_PRIVACY_OPTIONS,
-  LIBRARY_VIEW_MODE
+  LIBRARY_VIEW_MODE,
+  groupLibraryItemsByType
 } from "./libraryController.js";
 import { LibrarySourceMode } from "../../../data/repository/libraryRepository.js";
 import { renderContentFilterPicker } from "../../components/filterPicker.js";
@@ -36,6 +37,7 @@ import {
 } from "../../components/sidebarNavigation.js";
 import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
 import { allowDpadRepeat, resetDpadRepeat } from "../../navigation/dpadRepeatThrottle.js";
+import { scrollFocusedIntoContainer } from "../../navigation/scrollFocusedIntoContainer.js";
 
 import { createLibraryScreenMethods01 } from "./libraryScreenMethods-01-clear-closing-picker.js";
 import { createLibraryScreenMethods02 } from "./libraryScreenMethods-02-render-picker-groups.js";
@@ -58,6 +60,7 @@ export {
   LibraryController,
   LIBRARY_PRIVACY_OPTIONS,
   LIBRARY_VIEW_MODE,
+  groupLibraryItemsByType,
   LibrarySourceMode,
   renderContentFilterPicker,
   PosterOptionsDialogController,
@@ -87,6 +90,7 @@ export {
   isTextField,
   selectorValue,
   scrollIntoNearestView,
+  scrollFocusedIntoContainer,
   findNearestNodeByCenterX,
   groupNodesByRow,
   filterStructureSignature
@@ -195,6 +199,7 @@ function groupNodesByRow(nodes = [], tolerance = 28) {
 function filterStructureSignature(state = {}) {
   return [
     state.sourceMode === LibrarySourceMode.LOCAL ? "local" : "remote",
+    Array.isArray(state.listTabs) && state.listTabs.length ? "lists" : "no-lists",
     Array.isArray(state.availableGenres) && state.availableGenres.length ? "genre" : "no-genre",
     Array.isArray(state.availableYears) && state.availableYears.length ? "year" : "no-year",
     "watched"

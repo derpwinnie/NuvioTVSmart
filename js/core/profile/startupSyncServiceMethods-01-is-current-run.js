@@ -1,5 +1,6 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./startupSyncService.js";
+import { PluginManager } from "../player/pluginManager.js";
+import { runAfterFirstHomePaint } from "../../runtime/startupScheduler.js";
 
 export function createStartupSyncServiceMethods01() {
   const {
@@ -81,6 +82,11 @@ export function createStartupSyncServiceMethods01() {
       this.lastPulledAtMs = now;
       this.lastForegroundPullKey = key;
       this.lastForegroundPullAtMs = now;
+      if (included) {
+        // The full pull covers the panel surfaces, so a resume right after it does not repeat them.
+        this.lastPanelPullKey = key;
+        this.lastPanelPullAtMs = now;
+      }
       this.lastPullCompleted = true;
       LocalStore.set(STARTUP_SYNC_STATE_KEY, {
         ...readStartupSyncState(),
@@ -124,24 +130,37 @@ export function createStartupSyncServiceMethods01() {
             this.foregroundPullPromise,
             this.watchStateInFlightPromise,
             this.libraryInFlightPromise,
-            this.addonPushPromise
+            this.addonPushPromise,
+            this.deferredSyncPromise
           ].filter((promise) => promise && typeof promise.then === "function")
         : [];
       this.started = false;
       this.runGeneration += 1;
       this.profileScopedSyncEnabled = false;
       this.pendingSyncRequest = null;
+      if (this.deferredSyncTimer) {
+        clearTimeout(this.deferredSyncTimer);
+        this.deferredSyncTimer = null;
+      }
+      this.deferredSyncPromise = null;
       this.lastPulledKey = null;
       this.lastPulledIncludedProfileSettings = false;
       this.lastPulledAtMs = 0;
       this.lastPullCompleted = false;
       this.lastForegroundPullKey = null;
       this.lastForegroundPullAtMs = 0;
+      this.lastPanelPullKey = null;
+      this.lastPanelPullAtMs = 0;
       if (this.foregroundPullTimer) {
         clearTimeout(this.foregroundPullTimer);
         this.foregroundPullTimer = null;
       }
       this.foregroundPullPromise = null;
+      if (this.foregroundPanelPullTimer) {
+        clearTimeout(this.foregroundPanelPullTimer);
+        this.foregroundPanelPullTimer = null;
+      }
+      this.foregroundPanelPullPromise = null;
       if (this.intervalId) {
         clearInterval(this.intervalId);
         this.intervalId = null;
@@ -172,6 +191,11 @@ export function createStartupSyncServiceMethods01() {
     },
     enableProfileScopedSync() {
       this.profileScopedSyncEnabled = true;
+      runAfterFirstHomePaint(() => {
+        void PluginManager.refreshInstalledRepositories().catch((error) => {
+          console.warn("Plugin startup refresh failed", error);
+        });
+      });
     },
     ensurePluginServiceReady({ force = true } = {}) {
       return PluginSyncService.ensureReadyForPull({ force });
@@ -237,6 +261,7 @@ export function createStartupSyncServiceMethods01() {
       return true;
     },
     requestForegroundSync(force = false) {
+      this.requestForegroundPanelSync?.();
       return this.scheduleSurfacePull(
         "foreground",
         force ? 0 : FOREGROUND_ACTIVITY_PULL_DELAY_MS,

@@ -1,4 +1,4 @@
-/* eslint-disable no-unused-vars */
+import { DIRECTIONAL_ICONS } from "./settingsScreenHelpers-04-row-icons.js";
 import * as internals from "./settingsScreenContext.js";
 
 // A color sample for an option; only #RRGGBB values reach the style attribute.
@@ -19,8 +19,7 @@ export function createSettingsScreenMethods02() {
     renderLayoutPreviewPlaceholderMarkup,
     iconSvg,
     translateOptionLabel,
-    subtitleLanguageOptionCode,
-    addonKindsLabel
+    subtitleLanguageOptionCode
   } = internals;
 
   return {
@@ -52,7 +51,7 @@ export function createSettingsScreenMethods02() {
                   aria-disabled="${inert ? "true" : "false"}"
                   ${this.registerAction(focusKey, inert ? () => {} : this.actionMap.get(focusKey))}
                   data-role="action">
-            ${leadingIconSrc ? `<img class="settings-row-leading-image" src="${escapeHtml(leadingIconSrc)}" alt="" aria-hidden="true">` : leadingIcon ? `<span class="settings-row-leading-icon material-icons" aria-hidden="true">${escapeHtml(leadingIcon)}</span>` : ""}
+            ${leadingIconSrc ? `<img class="settings-row-leading-image" src="${escapeHtml(leadingIconSrc)}" alt="" aria-hidden="true">` : leadingIcon ? `<span class="settings-row-leading-icon material-icons${DIRECTIONAL_ICONS.has(leadingIcon) ? " icon-directional" : ""}" aria-hidden="true">${escapeHtml(leadingIcon)}</span>` : ""}
             <span class="settings-row-copy">
               <span class="settings-row-title">${escapeHtml(title)}</span>
               ${subtitle ? `<span class="settings-row-subtitle">${escapeHtml(subtitle)}</span>` : ""}
@@ -128,55 +127,37 @@ export function createSettingsScreenMethods02() {
           </button>
         `;
     },
-    renderPluginIconButton({ focusKey, icon, label, destructive = false, disabled = false, planned = false }) {
-      const inert = disabled || planned;
-      return `
-          <button class="settings-plugin-icon-button settings-content-focusable focusable${inert ? " is-disabled" : ""}${destructive ? " is-destructive" : ""}${planned ? " is-planned" : ""}"
-                  data-zone="content"
-                  aria-label="${escapeHtml(label)}"
-                  title="${escapeHtml(label)}"
-                  ${this.registerAction(focusKey, inert ? () => {} : this.actionMap.get(focusKey))}>
-            ${planned ? `<span class="settings-plugin-icon-badge">${escapeHtml(t("common.soon"))}</span>` : iconSvg(ROW_ICONS[icon], "settings-plugin-icon-symbol")}
-          </button>
-        `;
+    // Android SettingsSectionLabel.
+    renderSectionLabel(text, description = "") {
+      return `<div class="settings-section-label">${escapeHtml(text)}</div>${
+        description ? `<p class="settings-section-note">${escapeHtml(description)}</p>` : ""
+      }`;
     },
-    renderPluginRepositoryCard(addon, index) {
-      const streamResourceCount = Array.isArray(addon.resources)
-        ? addon.resources.filter((resource) => resource?.name === "stream").length
-        : 0;
+    // Android OptionRow: "Title (Selected)" over a row of preset chips; an unlisted value reads "Custom".
+    renderOptionChipRow({ focusPrefix, title, options, selectedValue, onSelect }) {
+      const selected = options.find((option) => option.value === selectedValue);
+      const label = selected ? selected.label : t("layout_custom", {}, "Custom");
+      const chips = options
+        .map((option) => {
+          const focusKey = `${focusPrefix}:${option.value}`;
+          this.actionMap.set(focusKey, () => onSelect(option.value));
+          const isSelected = option.value === selectedValue;
+          return `
+            <button class="settings-choice-chip settings-content-focusable focusable${isSelected ? " is-selected" : ""}"
+                    role="radio" aria-checked="${isSelected ? "true" : "false"}" data-zone="content"
+                    ${this.registerAction(focusKey, this.actionMap.get(focusKey))}>${escapeHtml(option.label)}</button>`;
+        })
+        .join("");
       return `
-          <article class="settings-plugin-repo-card">
-            <div class="settings-plugin-repo-copy">
-              <div class="settings-plugin-repo-title">${escapeHtml(addon.displayName || addon.name || t("common.repository"))}</div>
-              <div class="settings-plugin-repo-meta">
-                ${escapeHtml(
-                  t(streamResourceCount === 1 ? "settings.plugins.repoMetaSingular" : "settings.plugins.repoMetaPlural", {
-                    count: streamResourceCount,
-                    version: addon.version || "0.0.0"
-                  })
-                )}
-              </div>
-              <div class="settings-plugin-repo-url">${escapeHtml(addon.baseUrl || addon.description || addonKindsLabel(addon))}</div>
-            </div>
-            <div class="settings-plugin-repo-actions">
-              ${this.renderPluginIconButton({
-                focusKey: `plugins:refresh:${index}`,
-                icon: "refresh",
-                label: t("settings.plugins.refreshRepository")
-              })}
-              ${this.renderPluginIconButton({
-                focusKey: `plugins:remove:${index}`,
-                icon: "trash",
-                label: t("settings.plugins.removeRepository"),
-                destructive: true
-              })}
-            </div>
-          </article>
+          <div class="settings-option-row-title">${escapeHtml(`${title} (${label})`)}</div>
+          <div class="settings-choice-chip-row" role="radiogroup">${chips}</div>
         `;
     },
     openOptionDialog({
       title,
-      message = "",
+      // Android dialogs show their subtitle under the title.
+      subtitle = "",
+      message = subtitle,
       messageHtml = "",
       options,
       selectedId,
@@ -229,6 +210,7 @@ export function createSettingsScreenMethods02() {
     },
     openTextDialog({
       title,
+      subtitle = "",
       value = "",
       multiline = false,
       secret = false,
@@ -238,6 +220,8 @@ export function createSettingsScreenMethods02() {
       saveLabel = t("common.save", {}, "Save"),
       cancelLabel = t("common.cancel", {}, "Cancel"),
       clearLabel = "",
+      presets = [],
+      presetsLabel = "",
       onClear,
       onSubmit
     }) {
@@ -254,6 +238,10 @@ export function createSettingsScreenMethods02() {
         saveLabel,
         cancelLabel,
         clearLabel,
+        subtitle,
+        presets: Array.isArray(presets) ? presets : [],
+        presetsLabel,
+        presetIndex: 0,
         statusMessage: "",
         statusKind: "error",
         onClear,
@@ -304,8 +292,10 @@ export function createSettingsScreenMethods02() {
       const dialogClassName = this.optionDialog.dialogClassName ? ` ${escapeHtml(this.optionDialog.dialogClassName)}` : "";
       const useLanguageRenderer = this.optionDialog.optionRenderer === "subtitle-language";
       const useSingleChoiceRenderer = this.optionDialog.optionRenderer === "single-choice";
+      const useAppIconRenderer = this.optionDialog.optionRenderer === "app-icon";
       const useMultiRenderer = this.optionDialog.optionRenderer === "multi";
-      const selectable = useMultiRenderer || useLanguageRenderer || useSingleChoiceRenderer || this.optionDialog.selectedId != null;
+      const selectable =
+        useMultiRenderer || useLanguageRenderer || useSingleChoiceRenderer || useAppIconRenderer || this.optionDialog.selectedId != null;
       const isP2pConsentDialog = String(this.optionDialog.dialogClassName || "") === "settings-p2p-consent-dialog";
       const messageHtml = this.optionDialog.message
         ? `<div class="settings-text-dialog-message settings-option-dialog-message${isP2pConsentDialog ? " settings-p2p-consent-message" : ""}">${escapeHtml(String(this.optionDialog.message)).replace(/\n/g, "<br>")}</div>`
@@ -316,7 +306,7 @@ export function createSettingsScreenMethods02() {
             <div class="settings-dialog${dialogClassName}">
               <div class="settings-dialog-title">${escapeHtml(this.optionDialog.title || t("common.selectOption"))}</div>
               ${messageHtml}
-              <div class="settings-dialog-list${useLanguageRenderer ? " settings-language-dialog-list" : ""}">
+              <div class="settings-dialog-list${useLanguageRenderer ? " settings-language-dialog-list" : ""}${useAppIconRenderer ? " settings-app-icon-dialog-list" : ""}">
                 ${this.optionDialog.options
                   .map((option, index) => {
                     const optionId = String(option.id);
@@ -324,14 +314,23 @@ export function createSettingsScreenMethods02() {
                       ? this.optionDialog.selectedIds?.has?.(optionId)
                       : optionId === String(this.optionDialog.selectedId);
                     return `
-                  <button class="settings-dialog-option settings-content-focusable focusable${useLanguageRenderer ? " settings-language-option" : ""}${useSingleChoiceRenderer ? " settings-single-choice-option" : ""}${useSingleChoiceRenderer && option.description ? " settings-single-choice-option-described" : ""}${isSelected ? " is-selected" : ""}"
+                  <button class="settings-dialog-option settings-content-focusable focusable${useLanguageRenderer ? " settings-language-option" : ""}${useSingleChoiceRenderer ? " settings-single-choice-option" : ""}${useSingleChoiceRenderer && option.description ? " settings-single-choice-option-described" : ""}${useAppIconRenderer ? " settings-app-icon-option" : ""}${isSelected ? " is-selected" : ""}"
                           data-zone="dialog"
                           data-dialog-index="${index}"
                           role="${useMultiRenderer ? "checkbox" : selectable ? "radio" : "button"}" ${selectable ? `aria-checked="${isSelected ? "true" : "false"}"` : ""}
                           data-dialog-option-id="${escapeHtml(option.id)}">
                     ${
-                      useLanguageRenderer
-                        ? `<span class="settings-language-option-copy">
+                      useAppIconRenderer
+                        ? `<span class="settings-app-icon-option-preview">
+                            <img class="settings-app-icon-banner" src="${escapeHtml(option.banner || "")}" alt="" aria-hidden="true">
+                            <span class="settings-app-icon-option-row">
+                              <img class="settings-app-icon-image" src="${escapeHtml(option.icon || "")}" alt="" aria-hidden="true">
+                              <span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span>
+                              ${isSelected ? '<span class="settings-app-icon-check" aria-hidden="true">&#10003;</span>' : ""}
+                            </span>
+                          </span>`
+                        : useLanguageRenderer
+                          ? `<span class="settings-language-option-copy">
                           <span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span>
                         </span>
                         <span class="settings-language-option-meta">
@@ -342,17 +341,17 @@ export function createSettingsScreenMethods02() {
                           }
                           ${isSelected ? `<span class="settings-language-option-check" aria-hidden="true">&#10003;</span>` : ""}
                         </span>`
-                        : useMultiRenderer
-                          ? `<span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span><span class="settings-language-option-check" aria-hidden="true">${isSelected ? "&#10003;" : ""}</span>`
-                          : useSingleChoiceRenderer
-                            ? `${option.swatch ? renderOptionSwatch(option.swatch) : ""}${
-                                option.description
-                                  ? `<span class="settings-single-choice-option-copy"><span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span><span class="settings-single-choice-option-description">${escapeHtml(String(option.description))}</span></span>`
-                                  : `<span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span>`
-                              }${isSelected ? '<span class="settings-single-choice-option-check" aria-hidden="true">&#10003;</span>' : ""}`
-                            : `<span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span>${
-                                option.swatch ? renderOptionSwatch(option.swatch) : ""
-                              }${option.value ? `<span class="settings-dialog-option-value">${escapeHtml(String(option.value))}</span>` : ""}`
+                          : useMultiRenderer
+                            ? `<span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span><span class="settings-language-option-check" aria-hidden="true">${isSelected ? "&#10003;" : ""}</span>`
+                            : useSingleChoiceRenderer
+                              ? `${option.swatch ? renderOptionSwatch(option.swatch) : ""}${
+                                  option.description
+                                    ? `<span class="settings-single-choice-option-copy"><span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span><span class="settings-single-choice-option-description">${escapeHtml(String(option.description))}</span></span>`
+                                    : `<span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span>`
+                                }${isSelected ? '<span class="settings-single-choice-option-check" aria-hidden="true">&#10003;</span>' : ""}`
+                              : `<span class="settings-dialog-option-label">${escapeHtml(translateOptionLabel(option))}</span>${
+                                  option.swatch ? renderOptionSwatch(option.swatch) : ""
+                                }${option.value ? `<span class="settings-dialog-option-value">${escapeHtml(String(option.value))}</span>` : ""}`
                     }
                   </button>
                 `;

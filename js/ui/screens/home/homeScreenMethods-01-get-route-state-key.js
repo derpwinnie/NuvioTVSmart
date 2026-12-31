@@ -1,11 +1,9 @@
 import * as internals from "./homeScreenContext.js";
-import { settleVidaaHomeReturnFocus } from "./vidaaHomeReturnFocus.js";
 import { getHomeTrackScrollLeft } from "./homeRowWindow.js";
 
 export function createHomeScreenMethods01() {
   const {
     Router,
-    Platform,
     getLegacySidebarNodes,
     getLegacySidebarSelectedNode,
     getModernSidebarNodes,
@@ -196,12 +194,7 @@ export function createHomeScreenMethods01() {
       }
 
       this.prepareHomeRowsForRestore(focusState);
-      Object.entries(focusState.trackStates || {}).forEach(([rowKey, scrollLeft]) => {
-        const track = this.getNavigationTrackNodes().find((node) => String(node.dataset.trackRowKey || "") === String(rowKey || ""));
-        if (track) {
-          track.scrollLeft = Number(scrollLeft || 0);
-        }
-      });
+      this.restoreTrackScrollStates(focusState.trackStates);
 
       const nodes = this.getNavigationRowNodes(focusState.rowKey);
       const target = findHomeFocusIdentityMatch(nodes, focusState.itemIdentity) || nodes[focusState.itemIndex] || nodes[0] || null;
@@ -214,7 +207,6 @@ export function createHomeScreenMethods01() {
       this.setFocusedNode(target, { suppressDelegatedFocus: true });
       viewport.scrollTop = Math.max(0, Math.min(maxScrollTop, Number(focusState.mainScrollTop || 0)));
       this.lastMainFocus = target;
-      if (Platform.isVidaa()) settleVidaaHomeReturnFocus(this, target, viewport);
       this.rememberMainRowFocus(target);
       this.syncFocusedCollectionCardState();
       this.scheduleModernHeroUpdate(target, { immediate: true });

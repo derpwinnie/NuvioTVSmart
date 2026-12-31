@@ -1,9 +1,11 @@
-/* eslint-disable no-unused-vars */
-import { Platform } from "../../../platform/index.js";
 import * as internals from "./playerScreenContext.js";
+
+// Every change to streamCandidates replaces the array, so its order stays valid as long as it lives.
+const orderedStreamsByCandidates = new WeakMap();
 
 export function createPlayerScreenMethods62() {
   const {
+    Environment,
     PlayerController,
     streamRepository,
     orderStreamsByAddonOrder,
@@ -11,9 +13,7 @@ export function createPlayerScreenMethods62() {
     isSelectKeyCode,
     t,
     clamp,
-    escapeHtml,
-    streamMergeKey,
-    streamDirectPlaybackUrl
+    escapeHtml
   } = internals;
 
   return {
@@ -161,8 +161,12 @@ export function createPlayerScreenMethods62() {
         this.renderSpeedDialog();
         return false;
       }
+      if (speed > 1 && Environment.isWebOS()) {
+        // LG TVs drop frames after switching to a faster rate until the next seek (#2523).
+        PlayerController.seekToSeconds(PlayerController.video.currentTime);
+      }
       this.renderControlButtons();
-      this.renderSpeedDialog();
+      this.closeSpeedDialog();
       this.publishPartyPlayback?.({ rate: Number(speed) || 1 });
       return true;
     },
@@ -180,14 +184,13 @@ export function createPlayerScreenMethods62() {
       const speedOptions = this.getPlaybackSpeedOptions();
       this.speedDialogIndex = clamp(this.speedDialogIndex, 0, speedOptions.length - 1);
       dialog.innerHTML = `
-          <div class="player-dialog-title">${escapeHtml(t("player_playback_speed", {}, "Playback speed"))}</div>
+          <div class="player-dialog-title">${escapeHtml(t("player_speed_title", {}, "Playback Speed"))}</div>
           <div class="player-dialog-list">
             ${speedOptions
               .map(
                 (speed, index) => `
               <div class="player-dialog-item focusable${speed === currentSpeed ? " selected" : ""}${index === this.speedDialogIndex ? " focused" : ""}" role="radio" aria-checked="${speed === currentSpeed ? "true" : "false"}" data-speed-index="${index}">
-                <div class="player-dialog-item-main">${escapeHtml(`${speed}x`)}</div>
-                <div class="player-dialog-item-sub">${escapeHtml(speed === 1 ? t("common.normal", {}, "Normal") : t("player_playback_speed", {}, "Playback speed"))}</div>
+                <div class="player-dialog-item-main">${escapeHtml(speed === 1 ? t("common.normal", {}, "Normal") : `${Number.isInteger(speed) ? speed.toFixed(1) : speed}x`)}</div>
                 <div class="player-dialog-item-check">${speed === currentSpeed ? "&#10003;" : ""}</div>
               </div>
             `
@@ -195,6 +198,19 @@ export function createPlayerScreenMethods62() {
               .join("")}
           </div>
         `;
+      // The list is rebuilt on every key press, so restore the scroll offset
+      // instead of leaving the focused row outside the modal.
+      const list = dialog.querySelector(".player-dialog-list");
+      const focused = list?.querySelector(".player-dialog-item.focused");
+      if (list && focused) {
+        const listRect = list.getBoundingClientRect();
+        const focusedRect = focused.getBoundingClientRect();
+        if (focusedRect.top < listRect.top) {
+          list.scrollTop -= listRect.top - focusedRect.top;
+        } else if (focusedRect.bottom > listRect.bottom) {
+          list.scrollTop += focusedRect.bottom - listRect.bottom;
+        }
+      }
     },
     handleSpeedDialogKey(event) {
       const keyCode = Number(event?.keyCode || 0);
@@ -226,9 +242,15 @@ export function createPlayerScreenMethods62() {
       return ["all", ...addons];
     },
     getOrderedStreamCandidates() {
-      return orderStreamsByAddonOrder(this.streamCandidates || [], [], {
-        isDirectDebrid: (stream) => DebridStreamPresentation.isDirectDebrid(stream)
-      });
+      const candidates = this.streamCandidates || [];
+      let ordered = orderedStreamsByCandidates.get(candidates);
+      if (!ordered) {
+        ordered = orderStreamsByAddonOrder(candidates, [], {
+          isDirectDebrid: (stream) => DebridStreamPresentation.isDirectDebrid(stream)
+        });
+        orderedStreamsByCandidates.set(candidates, ordered);
+      }
+      return ordered;
     },
     getFilteredSources(orderedStreams = this.getOrderedStreamCandidates()) {
       if (this.sourceFilter === "all") {
@@ -263,7 +285,7 @@ export function createPlayerScreenMethods62() {
       }
 
       if (this.sourcesFocus.zone === "top") {
-        this.sourcesFocus.index = clamp(this.sourcesFocus.index, 0, 1);
+        this.sourcesFocus.index = clamp(this.sourcesFocus.index, 0, this.canPlayWithoutAudio() ? 2 : 1);
         return;
       }
 
@@ -350,9 +372,6 @@ export function createPlayerScreenMethods62() {
       this.renderSpeedDialog();
       this.renderSourcesPanel();
       this.updateModalBackdrop();
-      if (Platform.isVidaa() && this.controlsVisible) {
-        this.syncControlFocusDom();
-      }
       void this.preloadPlayerSourceLogos();
 
       const sourceRequestKey = this.getSourceRequestKey();

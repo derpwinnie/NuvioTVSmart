@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./pluginsScreen.js";
 
 export function createPluginsScreenMethods01() {
@@ -22,6 +21,7 @@ export function createPluginsScreenMethods01() {
       this.diagnosticsProviderId = null;
       this.testAbortController = null;
       this.pendingScraperEnable = null;
+      this.pendingRepositoryRemoval = null;
       this.keyboardVisible = false;
       this.ensureStartupSyncSubscription();
       this.runtimeProbeGeneration = Number(this.runtimeProbeGeneration || 0) + 1;

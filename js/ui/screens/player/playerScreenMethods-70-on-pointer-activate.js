@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods70() {
@@ -15,6 +14,19 @@ export function createPlayerScreenMethods70() {
         return true;
       }
 
+      if (this.subtitleSyncPanelVisible) {
+        const syncActionNode = target.closest?.("[data-sync-action]");
+        if (syncActionNode) {
+          const action = String(syncActionNode.dataset.syncAction || "");
+          if (action === "close") {
+            this.closeSubtitleSyncPanel();
+          } else {
+            void this.applySubtitleSyncAction(action);
+          }
+        }
+        return true;
+      }
+
       if (this.subtitleTimingDialogVisible && this.handleSubtitleTimingDialogPointer(target)) {
         return true;
       }
@@ -25,8 +37,13 @@ export function createPlayerScreenMethods70() {
 
       const errorAction = target.closest?.("[data-player-error-action]");
       if (errorAction && this.isStartupErrorVisible()) {
-        if (String(errorAction.dataset.playerErrorAction || "") === "back") {
-          this.navigateBackToStreamScreen();
+        const action = String(errorAction.dataset.playerErrorAction || "");
+        if (action === "playWithoutAudio") {
+          await this.playCurrentStreamWithoutAudio?.();
+          return true;
+        }
+        if (action === "back") {
+          this.navigateBackToStreamScreen({ forceSourceList: true });
           return true;
         }
         return false;
@@ -59,6 +76,12 @@ export function createPlayerScreenMethods70() {
       if (controlButton) {
         this.performControlAction(controlButton.dataset.action || "");
         this.resetControlsAutoHide();
+        return true;
+      }
+
+      const partyNode = target.closest?.("[data-party-action]");
+      if (partyNode && this.partyPanelVisible) {
+        this.activatePartyPanelAction(partyNode);
         return true;
       }
 
@@ -104,7 +127,12 @@ export function createPlayerScreenMethods70() {
 
       const subtitleNode = target.closest?.("[data-subtitle-rail]");
       if (subtitleNode && this.subtitleDialogVisible) {
-        return this.handleSubtitleDialogKey({ keyCode: 13 });
+        const handled = this.handleSubtitleDialogKey({ keyCode: 13 });
+        // A click has no key-up: release the hold here or its timer turns the click into a long press.
+        if (this.subtitleOptionHoldPending) {
+          this.onKeyUp({ keyCode: 13 });
+        }
+        return handled;
       }
 
       const audioStep = target.closest?.("[data-audio-step]");
@@ -207,14 +235,44 @@ export function createPlayerScreenMethods70() {
         this.pauseOverlayTimer
       );
     },
+    /**
+     * Android rewinds with Left in every language. Only what opens over the
+     * picture is mirrored, so there Left and Right follow the page.
+     */
+    usesPhysicalArrows() {
+      const overlayButtonFocused = this.controlFocusZone === "skipIntro" || this.controlFocusZone === "nextEpisode";
+      return !(
+        this.isPostPlayVisible() ||
+        this.isStartupErrorVisible() ||
+        this.stillWatchingPromptVisible ||
+        this.sourcesPanelVisible ||
+        this.episodePanelVisible ||
+        this.episodeOptionsDialogVisible ||
+        this.chaptersPanelVisible ||
+        this.partyPanelVisible ||
+        this.subtitleDialogVisible ||
+        this.subtitleTimingDialogVisible ||
+        this.subtitleSyncPanelVisible ||
+        this.audioDialogVisible ||
+        this.speedDialogVisible ||
+        overlayButtonFocused ||
+        document.activeElement?.closest?.(".nuvio-dialog-panel")
+      );
+    },
     consumeBackRequest() {
+      // Back is routed here by the focus engine, never to onKeyDown.
+      if (this.streamInfoVisible) {
+        this.closeStreamInfo();
+        return true;
+      }
       if (this.chaptersPanelVisible) {
         this.closeChaptersPanel();
         return true;
       }
       if (this.isStartupErrorVisible()) {
-        if (this.navigateBackToStreamScreen()) {
-          return true;
+        const backResult = this.navigateBackToStreamScreen({ forceSourceList: true });
+        if (backResult) {
+          return backResult;
         }
         Router.back();
         return true;

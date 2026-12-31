@@ -1,9 +1,12 @@
 import { safeApiCall } from "../../core/network/safeApiCall.js";
 import { addonRepository } from "./addonRepository.js";
 import { catalogRepository } from "./catalogRepository.js";
+import { metaRepository } from "./metaRepository.js";
+import { ABSOLUTE_ANIME_PREFIXES } from "../../core/player/pluginModels.js";
 import { SubtitleApi } from "../remote/api/subtitleApi.js";
 
 const PER_ADDON_TIMEOUT_MS = 20000;
+const ANIME_META_TIMEOUT_MS = 5000;
 const CINEMETA_BASE_URL = "https://v3-cinemeta.strem.io";
 
 function normalizeMatchText(value = "") {
@@ -103,20 +106,38 @@ class SubtitleRepository {
     const normalizedType = this.canonicalSubtitleType(type);
     const rawId = String(id || "").trim();
     const normalizedId = this.normalizeIdForLookup(rawId);
-    const canonicalId = /^tt\d+$/i.test(normalizedId)
-      ? normalizedId
-      : await this.resolveCanonicalId(normalizedType, options);
-    const idCandidates = this.uniqueNonEmpty([canonicalId, normalizedId, rawId]);
+    const contentId = String(options?.contentId || rawId).trim();
+    let idCandidates;
+    if (
+      normalizedType === "series" &&
+      ABSOLUTE_ANIME_PREFIXES.has(contentId.split(":")[0].toLowerCase())
+    ) {
+      const imdbEpisode = await this.resolveAnimeImdbEpisode(normalizedType, contentId, videoId);
+      idCandidates = this.uniqueNonEmpty([imdbEpisode?.imdbId, contentId]);
+      options = { ...options, season: imdbEpisode?.season, episode: imdbEpisode?.episode };
+    } else {
+      const canonicalId = /^tt\d+$/i.test(normalizedId)
+        ? normalizedId
+        : await this.resolveCanonicalId(normalizedType, options);
+      idCandidates = this.uniqueNonEmpty([canonicalId, rawId]);
+    }
     const addons = await addonRepository.getInstalledAddons({
       cacheOnly: Boolean(options?.manifestCacheOnly)
     });
 
     const subtitleAddons = addons.filter((addon) =>
       (addon.resources || []).some((resource) => {
-        if (!this.isSubtitleResource(resource?.name)) {
+        if (
+          !this.isSubtitleResource(resource?.name) ||
+          !this.supportsType(resource, normalizedType)
+        ) {
           return false;
         }
-        return this.supportsType(resource, normalizedType, normalizedId);
+        // Same prefix rule as Android TV: the add-on owns the id it declares,
+        // so compare against the real ids (raw or resolved), never the prefix alone.
+        return idCandidates.some((candidateId) =>
+          addonRepository.resourceSupportsId(addon, resource, candidateId)
+        );
       })
     );
 
@@ -132,7 +153,13 @@ class SubtitleRepository {
         mergedResults.push(...items);
       }
     });
-    return mergedResults;
+    // Two add-ons can use the same id, and selection and delay are keyed by it.
+    const ids = new Set();
+    return mergedResults.map((subtitle) => {
+      const id = ids.has(subtitle.id) ? `${subtitle.id}|${subtitle.url}` : subtitle.id;
+      ids.add(id);
+      return { ...subtitle, id };
+    });
   }
 
   async fetchSubtitlesFromAddon(addon, type, idCandidates = [], videoId, options = {}) {
@@ -165,6 +192,11 @@ class SubtitleRepository {
               `${subtitle.lang || "unk"}-${this.makeDeterministicId(subtitle.url || "")}`,
             url: subtitle.url,
             lang: subtitle.lang || "unknown",
+            // Stremio subtitle label, shown as the title only (Android Subtitle.label); kept apart
+            // from label so it never changes the language, forced or SDH detection.
+            ...(typeof subtitle.label === "string" && subtitle.label.trim()
+              ? { stremioLabel: subtitle.label.trim() }
+              : {}),
             ...(headers ? { headers } : {}),
             addonName: addon.displayName,
             addonLogo: addon.logo
@@ -197,25 +229,15 @@ class SubtitleRepository {
     return normalized === "tv" ? "series" : normalized;
   }
 
-  supportsType(resource, type, id) {
+  supportsType(resource, type) {
     const supportedTypes = Array.isArray(resource?.types)
       ? resource.types.map((value) => String(value || "").toLowerCase()).filter(Boolean)
       : [];
     const compatibleTypes = this.compatibleTypes(type);
-    if (
-      supportedTypes.length > 0 &&
-      !compatibleTypes.some((candidateType) => supportedTypes.includes(candidateType))
-    ) {
-      return false;
-    }
-
-    const idPrefixes = Array.isArray(resource?.idPrefixes)
-      ? resource.idPrefixes.map((value) => String(value || "")).filter(Boolean)
-      : [];
-    if (!idPrefixes.length) {
-      return true;
-    }
-    return idPrefixes.some((prefix) => String(id || "").startsWith(prefix));
+    return (
+      supportedTypes.length === 0 ||
+      compatibleTypes.some((candidateType) => supportedTypes.includes(candidateType))
+    );
   }
 
   normalizeIdForLookup(id) {
@@ -257,6 +279,23 @@ class SubtitleRepository {
       episode: options.episode,
       idPrefixes: options.idPrefixes
     });
+  }
+
+  // Anime catalogs restart at season 1 for each entry, so only the IMDb numbers given by the
+  // episode itself name the same episode on IMDb (Android TV's imdbEquivalent).
+  async resolveAnimeImdbEpisode(type, contentId, videoId) {
+    const result = await this.withTimeout(
+      metaRepository.getMetaFromAllAddons(type, contentId).catch(() => null),
+      ANIME_META_TIMEOUT_MS
+    );
+    const meta = result?.status === "success" ? result.data : null;
+    const video = (meta?.videos || []).find((entry) => entry?.id === videoId);
+    const imdbId = String(video?.imdb_id || meta?.imdb_id || meta?.imdbId || "").trim();
+    const season = Number(video?.imdbSeason);
+    const episode = Number(video?.imdbEpisode);
+    return /^tt\d+$/i.test(imdbId) && season > 0 && episode > 0
+      ? { imdbId, season, episode }
+      : null;
   }
 
   async resolveCanonicalId(type, options = {}) {

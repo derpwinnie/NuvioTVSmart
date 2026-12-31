@@ -1,6 +1,4 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
-import { Platform } from "../../../platform/index.js";
 import { focusWithoutScroll } from "../../navigation/focusWithoutScroll.js";
 
 export function createPlayerScreenMethods66() {
@@ -109,6 +107,11 @@ export function createPlayerScreenMethods66() {
         streams: `[data-episode-stream-index="${Number(focus.index) || 0}"]`
       };
       const target = panel.querySelector(selectors[focus.zone] || selectors.actions);
+      // The focused row is not mounted after a pointer scroll far from it.
+      if (!target && focus.zone === "streams") {
+        this.renderEpisodePanel();
+        return;
+      }
       panel.querySelectorAll(".focused").forEach((node) => node.classList.remove("focused"));
       target?.classList.add("focused");
       this.scrollEpisodePanelIntoView();
@@ -145,10 +148,13 @@ export function createPlayerScreenMethods66() {
       }
       if (focus.zone === "filters") {
         if (direction === "left" || direction === "right") {
-          this.episodePanelStreamFocus = {
-            zone: "filters",
-            index: clamp(index + (direction === "right" ? 1 : -1), 0, Math.max(0, filters.length - 1))
-          };
+          // Android: focusing an addon chip selects its filter.
+          const next = filters[index + (direction === "right" ? 1 : -1)];
+          if (next) {
+            this.episodePanelStreamFilter = next;
+            this.episodePanelStreamFocus = { zone: "filters", index: filters.indexOf(next) };
+            this.renderEpisodePanel();
+          }
         } else if (direction === "up") {
           this.episodePanelStreamFocus = { zone: "actions", index: 0 };
         } else if (direction === "down" && streams.length) {
@@ -258,17 +264,13 @@ export function createPlayerScreenMethods66() {
             this.moveEpisodePanel(-1);
           } else {
             this.episodePanelFocusZone = hasSeasonTabs ? "seasons" : "close";
-            if (!this.syncEpisodePanelFocusDom()) {
-              this.renderEpisodePanel();
-            }
+            this.syncEpisodePanelFocusDom();
           }
           return true;
         }
         if (this.episodePanelFocusZone === "seasons") {
           this.episodePanelFocusZone = "close";
-          if (!this.syncEpisodePanelFocusDom()) {
-            this.renderEpisodePanel();
-          }
+          this.syncEpisodePanelFocusDom();
           return true;
         }
         return true;
@@ -277,16 +279,12 @@ export function createPlayerScreenMethods66() {
       if (keyCode === 40) {
         if (this.episodePanelFocusZone === "close") {
           this.episodePanelFocusZone = hasSeasonTabs ? "seasons" : "episodes";
-          if (!this.syncEpisodePanelFocusDom()) {
-            this.renderEpisodePanel();
-          }
+          this.syncEpisodePanelFocusDom();
           return true;
         }
         if (this.episodePanelFocusZone === "seasons") {
           this.episodePanelFocusZone = "episodes";
-          if (!this.syncEpisodePanelFocusDom()) {
-            this.renderEpisodePanel();
-          }
+          this.syncEpisodePanelFocusDom();
           return true;
         }
         this.moveEpisodePanel(1);
@@ -300,7 +298,7 @@ export function createPlayerScreenMethods66() {
           // Android: Left/Right on an episode switch season; Left on the first season moves up to the tabs.
           if (keyCode === 37 && seasons.indexOf(Number(this.episodePanelSeason)) <= 0) {
             this.episodePanelFocusZone = "seasons";
-            this.renderEpisodePanel();
+            this.syncEpisodePanelFocusDom();
           } else {
             this.moveEpisodePanelSeason(keyCode === 37 ? -1 : 1, { focusZone: "episodes" });
           }
@@ -315,9 +313,7 @@ export function createPlayerScreenMethods66() {
         }
         if (this.episodePanelFocusZone === "seasons") {
           this.episodePanelFocusZone = "episodes";
-          if (!this.syncEpisodePanelFocusDom()) {
-            this.renderEpisodePanel();
-          }
+          this.syncEpisodePanelFocusDom();
           return true;
         }
         // Android opens the episode options overlay on a long OK press and plays on
@@ -331,49 +327,6 @@ export function createPlayerScreenMethods66() {
         return true;
       }
 
-      return true;
-    },
-    syncEpisodePanelFocusDom() {
-      // VIDAA only: move the focus class in place instead of rebuilding the
-      // panel on every D-pad step. Other platforms keep the full re-render.
-      if (!Platform.isVidaa()) {
-        return false;
-      }
-      const panel = this.uiRefs?.root?.querySelector("#episodeSidePanel");
-      if (!panel || !this.episodePanelVisible || this.episodePanelMode === "streams") {
-        return false;
-      }
-
-      const zone = String(this.episodePanelFocusZone || "episodes");
-      let target = null;
-      if (zone === "close") {
-        target = panel.querySelector("[data-episode-action='close']");
-      } else if (zone === "seasons") {
-        target = panel.querySelector(`[data-episode-season-index="${Number(this.episodePanelSeasonIndex || 0)}"]`);
-      } else {
-        target = panel.querySelector(`[data-episode-index="${Number(this.episodePanelIndex || 0)}"]`);
-      }
-      if (!target) {
-        return false;
-      }
-
-      panel.querySelectorAll(".focused").forEach((node) => {
-        if (node !== target) {
-          node.classList.remove("focused");
-        }
-      });
-      target.classList.add("focused");
-
-      if (zone === "episodes") {
-        panel.querySelectorAll(".player-episode-item.selected").forEach((node) => {
-          if (node !== target) {
-            node.classList.remove("selected");
-          }
-        });
-        target.classList.add("selected");
-      }
-
-      this.scrollEpisodePanelIntoView();
       return true;
     },
     scrollEpisodePanelIntoView() {
@@ -411,8 +364,9 @@ export function createPlayerScreenMethods66() {
       const selected = panel.querySelector(".player-episode-item.focused") || panel.querySelector(".player-episode-item.selected");
       scrollVerticallyWithin(panel.querySelector(".player-episode-list"), selected);
 
-      const focusedSeason = panel.querySelector(".player-episode-season-tab.focused");
-      scrollHorizontallyWithin(panel.querySelector(".player-episode-season-tabs"), focusedSeason);
+      // Android keeps the selected season tab in view even while focus is on the episodes.
+      const selectedSeason = panel.querySelector(".player-episode-season-tab.selected");
+      scrollHorizontallyWithin(panel.querySelector(".player-episode-season-tabs"), selectedSeason);
 
       const focusedStream = panel.querySelector(".player-episode-stream-card.focused");
       scrollVerticallyWithin(panel.querySelector(".player-episode-stream-list"), focusedStream);

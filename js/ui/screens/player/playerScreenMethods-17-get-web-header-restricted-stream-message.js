@@ -1,31 +1,8 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
-import {
-  createWebPlaybackHeaderDiagnosticSnapshot,
-  getStandaloneWebPlaybackCompatibility
-} from "../../../core/player/webPlaybackHeaders.js";
-
-function playbackDiagnosticUrl(value) {
-  const raw = String(value || "");
-  if (!raw) return "";
-  try {
-    const url = new URL(raw);
-    return `${url.protocol}//${url.host}${url.pathname}`;
-  } catch (_) {
-    return raw.split(/[?#]/, 1)[0].replace(/\/\/[^/@\s]+@/, "//");
-  }
-}
 
 export function createPlayerScreenMethods17() {
-  const {
-    PlayerController,
-    Environment,
-    t,
-    cleanPlaybackDiagnosticValue,
-    pushPlaybackDiagnosticLine,
-    extractPlaybackHttpStatus,
-    streamDirectPlaybackUrl
-  } = internals;
+  const { PlayerController, Environment, t, cleanPlaybackDiagnosticValue, pushPlaybackDiagnosticLine, extractPlaybackHttpStatus } =
+    internals;
 
   return {
     resolvePlaybackHttpStatus(detail = "") {
@@ -40,7 +17,7 @@ export function createPlayerScreenMethods17() {
       }
       return extractPlaybackHttpStatus(PlayerController.getLastHlsErrorDetail?.());
     },
-    getWebHeaderRestrictedStreamMessage(streamCandidate = this.getCurrentStreamCandidate(), requestHeadersOverride = null) {
+    getWebHeaderRestrictedStreamMessage(streamCandidate = this.getCurrentStreamCandidate()) {
       // Tizen forwards declared request headers through the local playback proxy
       // (and AVPlay handles Cookie/User-Agent itself), so this is not a device
       // limitation there. Android likewise never blocks these sources.
@@ -51,33 +28,24 @@ export function createPlayerScreenMethods17() {
       const raw = candidate?.raw || {};
       const rawBehaviorHints = raw?.behaviorHints || {};
       const candidateBehaviorHints = candidate?.behaviorHints || {};
-      const requestHeaders =
-        requestHeadersOverride && typeof requestHeadersOverride === "object"
-          ? requestHeadersOverride
-          : rawBehaviorHints?.proxyHeaders?.request || candidateBehaviorHints?.proxyHeaders?.request;
+      const requestHeaders = rawBehaviorHints?.proxyHeaders?.request || candidateBehaviorHints?.proxyHeaders?.request;
       const notWebReadyValue = rawBehaviorHints?.notWebReady ?? candidateBehaviorHints?.notWebReady;
-      const compatibility = getStandaloneWebPlaybackCompatibility(requestHeaders, notWebReadyValue, {
-        playbackUrl: streamDirectPlaybackUrl(candidate) || streamDirectPlaybackUrl(raw)
-      });
-
-      if (!Environment.isVidaa()) {
-        if (!compatibility.notWebReady || !compatibility.declaredHeaderNames.length) {
-          return "";
-        }
-        return t(
-          "player_error_web_headers_unsupported",
-          {},
-          "This source is not compatible with this device's player because it requires special request headers. Try a different source or contact the add-on provider."
-        );
-      }
-
-      if (compatibility.compatible) {
+      const notWebReady =
+        notWebReadyValue === true ||
+        String(notWebReadyValue || "")
+          .trim()
+          .toLowerCase() === "true";
+      const hasRequiredHeaders =
+        requestHeaders &&
+        typeof requestHeaders === "object" &&
+        Object.entries(requestHeaders).some(([name, value]) => String(name || "").trim() && String(value ?? "").trim());
+      if (!notWebReady || !hasRequiredHeaders) {
         return "";
       }
       return t(
-        "player_error_vidaa_standalone_unsupported",
+        "player_error_web_headers_unsupported",
         {},
-        "This source requires network features that are not available on this device. Try a different source."
+        "This source is not compatible with this device's player because it requires special request headers. Try a different source or contact the add-on provider."
       );
     },
     getPlaybackErrorDetailLines({
@@ -96,16 +64,7 @@ export function createPlayerScreenMethods17() {
       const candidate =
         streamCandidate || this.getStreamCandidateByUrl(playbackUrl || this.activePlaybackUrl) || this.getCurrentStreamCandidate();
       const raw = candidate?.raw || {};
-      const rawBehaviorHints = raw?.behaviorHints || {};
-      const candidateBehaviorHints = candidate?.behaviorHints || {};
-      const requestHeaders = rawBehaviorHints?.proxyHeaders?.request || candidateBehaviorHints?.proxyHeaders?.request || null;
-      const notWebReadyValue = rawBehaviorHints?.notWebReady ?? candidateBehaviorHints?.notWebReady;
-      const activeUrl = playbackUrl || streamDirectPlaybackUrl(candidate) || streamDirectPlaybackUrl(raw) || this.activePlaybackUrl || "";
-      const headerDiagnostics = createWebPlaybackHeaderDiagnosticSnapshot(requestHeaders, {
-        notWebReady: notWebReadyValue,
-        playbackEngine: PlayerController.playbackEngine,
-        playbackUrl: activeUrl
-      });
+      const requestHeaders = raw?.behaviorHints?.proxyHeaders?.request || candidate?.behaviorHints?.proxyHeaders?.request || null;
       const headerNames =
         requestHeaders && typeof requestHeaders === "object" ? Object.keys(requestHeaders).filter(Boolean).join(", ") : "";
       const engineFs = candidate?.engineFs || raw?.engineFs || this.currentEngineFsStream || null;
@@ -121,18 +80,12 @@ export function createPlayerScreenMethods17() {
           .join(" ")
       );
       const runtimeDetail = detail || eventErrorDetail || error?.message || error?.name || error?.errorText || error?.status || "";
-      // Flattened stream IDs may contain the full playback URL and its secrets.
-      const diagnosticSourceId = /https?:\/\//i.test(String(candidate?.id || "")) ? "" : candidate?.id;
-      const sourceLabel = [candidate?.addonName, candidate?.name || candidate?.title || candidate?.description, diagnosticSourceId]
-        .filter(Boolean)
-        .join(" / ");
+      const sourceLabel = [candidate?.addonName, candidate?.name || candidate?.title || candidate?.description].filter(Boolean).join(" / ");
       const sourceType = [candidate?.mimeType, raw?.mimeType, candidate?.sourceType, raw?.sourceType, raw?.type].find(Boolean);
+      const activeUrl =
+        playbackUrl || this.activePlaybackUrl || candidate?.url || candidate?.externalUrl || raw?.url || raw?.externalUrl || "";
 
-      pushPlaybackDiagnosticLine(
-        lines,
-        "Platform",
-        Environment.isVidaa() ? "VIDAA" : Environment.isWebOS() ? "webOS" : Environment.isTizen() ? "Tizen" : "browser"
-      );
+      pushPlaybackDiagnosticLine(lines, "Platform", Environment.isWebOS() ? "webOS" : Environment.isTizen() ? "Tizen" : "browser");
       pushPlaybackDiagnosticLine(lines, "Reason", reason);
       pushPlaybackDiagnosticLine(lines, "Media code", this.getPlaybackErrorCodeLabel(mediaErrorCode));
       pushPlaybackDiagnosticLine(lines, "HTTP status", httpStatus);
@@ -177,40 +130,20 @@ export function createPlayerScreenMethods17() {
       pushPlaybackDiagnosticLine(lines, "HTML media error", mediaError?.message || mediaError?.code);
       pushPlaybackDiagnosticLine(lines, "Video readyState", video?.readyState);
       pushPlaybackDiagnosticLine(lines, "Video networkState", video?.networkState);
-      pushPlaybackDiagnosticLine(lines, "Current src", playbackDiagnosticUrl(video?.currentSrc || video?.src), 420);
+      pushPlaybackDiagnosticLine(lines, "Current src", video?.currentSrc || video?.src, 420);
       pushPlaybackDiagnosticLine(lines, "Playback engine", PlayerController.playbackEngine || "unknown");
       pushPlaybackDiagnosticLine(lines, "Source", sourceLabel);
       pushPlaybackDiagnosticLine(lines, "Source type", sourceType);
-      pushPlaybackDiagnosticLine(lines, "URL", playbackDiagnosticUrl(activeUrl), 420);
-      if (Environment.isVidaa()) {
-        pushPlaybackDiagnosticLine(
-          lines,
-          "Proxy headers declared",
-          headerDiagnostics.declaredHeaderNames.length ? headerDiagnostics.declaredHeaderNames.join(", ") : "none"
-        );
-        pushPlaybackDiagnosticLine(
-          lines,
-          "Browser-safe headers forwarded",
-          headerDiagnostics.forwardedHeaderNames.length ? headerDiagnostics.forwardedHeaderNames.join(", ") : "none"
-        );
-        pushPlaybackDiagnosticLine(
-          lines,
-          "Browser-restricted headers ignored",
-          headerDiagnostics.restrictedHeaderNames.length ? headerDiagnostics.restrictedHeaderNames.join(", ") : "none"
-        );
-        pushPlaybackDiagnosticLine(lines, "notWebReady", String(headerDiagnostics.notWebReady));
-        pushPlaybackDiagnosticLine(lines, "VIDAA standalone compatibility", headerDiagnostics.standaloneCompatibility);
-      } else {
-        pushPlaybackDiagnosticLine(lines, "Proxy header names", headerNames);
-      }
+      pushPlaybackDiagnosticLine(lines, "URL", activeUrl, 420);
+      pushPlaybackDiagnosticLine(lines, "Proxy header names", headerNames);
       pushPlaybackDiagnosticLine(lines, "Resolver status", resolverStatus);
       pushPlaybackDiagnosticLine(lines, "Resolver detail", resolverDetail);
       if (engineFs) {
         pushPlaybackDiagnosticLine(lines, "EngineFS infoHash", engineFs.infoHash);
         pushPlaybackDiagnosticLine(lines, "EngineFS fileIdx", engineFs.fileIdx);
         pushPlaybackDiagnosticLine(lines, "EngineFS base", engineFs.baseUrlKind);
-        pushPlaybackDiagnosticLine(lines, "EngineFS playbackUrl", playbackDiagnosticUrl(engineFs.playbackUrl || engineFs.url), 420);
-        pushPlaybackDiagnosticLine(lines, "EngineFS publicUrl", playbackDiagnosticUrl(engineFs.publicPlaybackUrl), 420);
+        pushPlaybackDiagnosticLine(lines, "EngineFS playbackUrl", engineFs.playbackUrl || engineFs.url, 420);
+        pushPlaybackDiagnosticLine(lines, "EngineFS publicUrl", engineFs.publicPlaybackUrl, 420);
       }
       return lines;
     },
@@ -254,8 +187,13 @@ export function createPlayerScreenMethods17() {
       ) {
         return;
       }
+      PlayerController?.cancelProxyRedirectObservation?.();
+      if (PlayerController) {
+        PlayerController.cancelProxyRedirectObservation = null;
+      }
       this.startupErrorMessage = String(message || "").trim() || t("player_error_playback_fallback", {}, "Playback error");
       this.startupErrorMediaCode = Number(mediaErrorCode || 0);
+      this.startupErrorFocusIndex = 0;
       this.startupErrorDetails = Array.isArray(details)
         ? details.map((line) => cleanPlaybackDiagnosticValue(line)).filter(Boolean)
         : this.getPlaybackErrorDetailLines({
@@ -297,6 +235,15 @@ export function createPlayerScreenMethods17() {
       this.seekOverlayVisible = false;
       this.seekPreviewSeconds = null;
       this.pauseOverlayVisible = false;
+      // After the first frame the controls and these panels can be open. Android hides them all on an error.
+      this.closeStreamInfo?.({ restore: false });
+      this.closeChaptersPanel?.({ restoreFocus: false });
+      this.closeSubtitleSyncPanel?.();
+      this.closePartyModalDialog?.();
+      this.renderPartyPanel?.();
+      if (this.controlsVisible) {
+        this.setControlsVisible(false);
+      }
       this.updateLoadingVisibility();
       this.renderControlButtons();
       this.renderSourcesPanel();
@@ -307,9 +254,6 @@ export function createPlayerScreenMethods17() {
       this.renderSpeedDialog();
       this.renderEpisodePanel();
       this.renderPauseOverlay();
-      if (this.presentStartupErrorInVidaaSources()) {
-        return;
-      }
       this.renderStartupErrorOverlay();
       this.focusStartupErrorButton();
     }

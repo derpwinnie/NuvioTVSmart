@@ -1,24 +1,21 @@
 import * as internals from "./homeScreenContext.js";
+import { detachTrailerVideoSource } from "../../../core/media/trailerVideoSource.js";
 import { getTrailerCleanupDelayMs } from "../../../platform/tvPerformancePolicy.js";
 
 export function createHomeScreenMethods12() {
-  const { getTvRuntimePerformanceProfile, firstNonEmpty, isCollectionFolderItem, normalizeCollectionFolderItem, bindExpandedBackdropLoad } =
-    internals;
+  const {
+    getTvRuntimePerformanceProfile,
+    firstNonEmpty,
+    isCollectionFolderItem,
+    normalizeCollectionFolderItem,
+    buildHeroBackdropSources,
+    buildExpandedPosterBrandMarkup
+  } = internals;
 
   return {
     syncCollectionHeroMedia(hero = null) {
       const heroLayer = this.container?.querySelector(".home-hero-trailer-layer");
       const heroMedia = this.container?.querySelector(".home-modern-hero-media");
-      if (this.isVidaaHomeRuntime?.()) {
-        // Collection hover media competes with remote navigation for the TV
-        // decoder. Keep the static collection artwork and folder action.
-        if (this.collectionHeroMediaKey || isCollectionFolderItem(hero)) {
-          this.collectionHeroMediaKey = "";
-          this.clearTrailerLayer(heroLayer);
-          this.setHeroTrailerActive(false, heroMedia);
-        }
-        return;
-      }
       const activeHero = isCollectionFolderItem(hero) ? normalizeCollectionFolderItem(hero) : null;
       const videoUrl = firstNonEmpty(activeHero?.heroVideoUrl);
       const playbackKey = videoUrl && activeHero ? `${activeHero.collectionId}:${activeHero.folderId}:${videoUrl}` : "";
@@ -28,6 +25,9 @@ export function createHomeScreenMethods12() {
           this.clearTrailerLayer(heroLayer);
           this.setHeroTrailerActive(false, heroMedia);
         }
+        return;
+      }
+      if (this.endedHeroTrailerKey === playbackKey) {
         return;
       }
       if (this.collectionHeroMediaKey === playbackKey && heroLayer.querySelector("video")) {
@@ -45,11 +45,32 @@ export function createHomeScreenMethods12() {
         }
       });
     },
+    // Android draws the expanded card from the enriched title, so it reuses the backdrop
+    // the hero already loaded. The card markup still holds the catalog's artwork.
+    syncExpandedPosterArtwork(node) {
+      const backdrop = node.querySelector(".home-poster-expanded-backdrop[data-src]");
+      // Android freezes the artwork of landscape cards.
+      if (this.layoutMode !== "modern" || !backdrop || node.classList.contains("is-landscape")) {
+        return;
+      }
+      const item = this.getNodeHeroSource(node);
+      if (!item?.heroMetaEnriched) {
+        return;
+      }
+      if (!node.classList.contains("has-landscape-artwork")) {
+        backdrop.dataset.src = buildHeroBackdropSources(item)[0] || backdrop.dataset.src;
+      }
+      const logo = node.querySelector(".home-poster-expanded-logo");
+      if (item.logo && item.logo !== logo?.dataset.src) {
+        node.querySelector(".home-poster-expanded-brand").innerHTML = buildExpandedPosterBrandMarkup(item);
+      }
+    },
     hydrateFocusedPosterAssets(node, { defer = false } = {}) {
-      if (!this.isModernPosterNode(node)) {
+      if (!this.isExpandablePosterNode(node)) {
         return;
       }
       const hydrate = () => {
+        this.syncExpandedPosterArtwork(node);
         const backdrop = node.querySelector(".home-poster-expanded-backdrop");
         if (backdrop?.tagName === "IMG") {
           const src = String(backdrop.dataset.src || backdrop.getAttribute("src") || "").trim();
@@ -70,15 +91,33 @@ export function createHomeScreenMethods12() {
             markBackdropReady();
           } else if (src) {
             markBackdropPending();
-            bindExpandedBackdropLoad(backdrop, {
-              onLoad: markBackdropReady,
-              onError: () => {
-                if (node.isConnected) {
-                  node.classList.remove("is-expanded-backdrop-ready");
-                }
-                backdrop.dataset.loadState = "error";
-              }
-            });
+            if (backdrop.dataset.loadBound !== "true") {
+              backdrop.dataset.loadBound = "true";
+              backdrop.addEventListener(
+                "load",
+                () => {
+                  markBackdropReady();
+                },
+                { once: true }
+              );
+              backdrop.addEventListener(
+                "error",
+                () => {
+                  if (node.isConnected) {
+                    node.classList.remove("is-expanded-backdrop-ready");
+                  }
+                  // Android retries failed expanded artwork with the original poster.
+                  const posterSrc = node.querySelector("img.content-poster")?.getAttribute("src");
+                  if (posterSrc && posterSrc !== backdrop.getAttribute("src")) {
+                    backdrop.setAttribute("src", posterSrc);
+                    return;
+                  }
+                  backdrop.dataset.loadState = "error";
+                  backdrop.dataset.loadBound = "false";
+                },
+                { once: true }
+              );
+            }
           } else {
             markBackdropPending();
           }
@@ -113,7 +152,7 @@ export function createHomeScreenMethods12() {
     },
     promotePosterCardAssets(node, { includeNeighbors = false } = {}) {
       const promoteCard = (card, isPrimary = false) => {
-        if (!this.isModernPosterNode(card)) {
+        if (!this.isExpandablePosterNode(card)) {
           return;
         }
         const poster = card.querySelector(".content-poster");
@@ -163,6 +202,7 @@ export function createHomeScreenMethods12() {
       if (!container) {
         return;
       }
+      this.homeTrailerHandoff = null;
       const pendingCleanup = this.homeTrailerLayerCleanupTimers?.get?.(container);
       const pendingHide = this.homeTrailerLayerHideTimers?.get?.(container);
       // Home mounts an empty trailer layer for every poster. Leaving Home used
@@ -170,6 +210,7 @@ export function createHomeScreenMethods12() {
       // avoidable on constrained TV runtimes. Keep handling active, populated,
       // and scheduled layers so trailer teardown semantics remain unchanged.
       if (!container.classList.contains("is-active") && !container.firstElementChild && !pendingCleanup) {
+        this.mountedHomeTrailerLayers?.delete(container);
         return;
       }
       if (pendingHide) {
@@ -183,6 +224,9 @@ export function createHomeScreenMethods12() {
         this.homeTrailerFrameCleanup?.get(activeFrame)?.();
         this.homeTrailerFrameCleanup?.delete(activeFrame);
         try {
+          activeFrame.remove?.();
+        } catch (_) {}
+        try {
           activeFrame.src = "about:blank";
         } catch (_) {}
         try {
@@ -191,6 +235,7 @@ export function createHomeScreenMethods12() {
       }
       const activeVideo = container.querySelector("video");
       if (activeVideo) {
+        detachTrailerVideoSource(activeVideo);
         try {
           activeVideo.removeAttribute("src");
           activeVideo.load?.();
@@ -198,6 +243,7 @@ export function createHomeScreenMethods12() {
       }
       container.innerHTML = "";
       container.classList.remove("is-active", "is-trailer-layer-idle-hidden");
+      this.mountedHomeTrailerLayers?.delete(container);
     },
     pauseTrailerLayer(container) {
       if (!container) {
@@ -246,8 +292,34 @@ export function createHomeScreenMethods12() {
       }, 520);
       this.homeTrailerLayerHideTimers.set(container, timer);
     },
+    getHomeTrailerLayers(selector, { activeOnly = false } = {}) {
+      if (this.mountedHomeTrailerLayers instanceof Set) {
+        const layers = [];
+        this.mountedHomeTrailerLayers.forEach((layer) => {
+          if (!layer || layer.isConnected === false) {
+            this.mountedHomeTrailerLayers.delete(layer);
+            return;
+          }
+          if (activeOnly && !layer.classList?.contains?.("is-active")) {
+            return;
+          }
+          layers.push(layer);
+        });
+        return layers;
+      }
+      if (
+        typeof this.container?.getElementsByTagName === "function" &&
+        this.container.getElementsByTagName("iframe").length === 0 &&
+        this.container.getElementsByTagName("video").length === 0
+      ) {
+        return [];
+      }
+      return Array.from(this.container?.querySelectorAll?.(selector) || []);
+    },
     pauseActiveTrailerLayersForNavigation() {
-      const layers = this.container?.querySelectorAll(".home-hero-trailer-layer.is-active, .home-poster-trailer-layer.is-active");
+      const layers = this.getHomeTrailerLayers(".home-hero-trailer-layer.is-active, .home-poster-trailer-layer.is-active", {
+        activeOnly: true
+      });
       layers?.forEach((layer) => {
         this.pauseTrailerLayer(layer);
         layer.classList.remove("is-active");
@@ -258,16 +330,21 @@ export function createHomeScreenMethods12() {
       if (!container) {
         return;
       }
-      this.pauseTrailerLayer(container);
       this.homeTrailerLayerCleanupTimers ||= new WeakMap();
       const pendingCleanup = this.homeTrailerLayerCleanupTimers.get(container);
+      // Home mounts an empty trailer layer per poster: arming a timer on those
+      // would only run clearTrailerLayer on nothing after every focus move.
+      if (!pendingCleanup && !container.classList.contains("is-active") && !container.firstElementChild) {
+        return;
+      }
+      this.pauseTrailerLayer(container);
+      container.classList.remove("is-active");
+      this.scheduleTrailerLayerHide(container);
+      // Never slide a pending deadline: every later focus move calls this
+      // through collapseFocusedPoster, which used to keep the paused player
+      // alive for the whole navigation.
       if (pendingCleanup) {
-        if (pendingCleanup.idleId) {
-          globalThis.cancelIdleCallback?.(pendingCleanup.idleId);
-        }
-        if (pendingCleanup.timeoutId) {
-          clearTimeout(pendingCleanup.timeoutId);
-        }
+        return;
       }
       const cleanupState = { idleId: 0, timeoutId: 0, completed: false };
       const cleanup = () => {
@@ -284,21 +361,37 @@ export function createHomeScreenMethods12() {
         this.homeTrailerLayerCleanupTimers.delete(container);
         this.clearTrailerLayer(container);
       };
-      cleanupState.timeoutId = setTimeout(() => {
-        cleanupState.timeoutId = 0;
-        if (typeof globalThis.requestIdleCallback === "function") {
-          cleanupState.idleId = globalThis.requestIdleCallback(cleanup, { timeout: 120 });
-          return;
-        }
-        cleanup();
-      }, getTrailerCleanupDelayMs(getTvRuntimePerformanceProfile()));
+      const scheduledAt = performance.now();
+      const getRemainingMs = () => {
+        const now = performance.now();
+        return getTrailerCleanupDelayMs(
+          getTvRuntimePerformanceProfile(),
+          now - scheduledAt,
+          now - Number(this.homeTrailerFocusMovedAt || scheduledAt)
+        );
+      };
+      const waitForCleanup = (delayMs) => {
+        cleanupState.timeoutId = setTimeout(() => {
+          cleanupState.timeoutId = 0;
+          const remainingMs = getRemainingMs();
+          if (remainingMs > 0) {
+            waitForCleanup(remainingMs);
+            return;
+          }
+          if (typeof globalThis.requestIdleCallback === "function") {
+            cleanupState.idleId = globalThis.requestIdleCallback(cleanup, { timeout: 120 });
+            return;
+          }
+          cleanup();
+        }, delayMs);
+      };
+      waitForCleanup(getRemainingMs());
       this.homeTrailerLayerCleanupTimers.set(container, cleanupState);
-      container.classList.remove("is-active");
-      this.scheduleTrailerLayerHide(container);
     },
     refreshPendingHomeTrailerCleanup() {
-      const layers = this.container?.querySelectorAll(".home-poster-trailer-layer, .home-hero-trailer-layer");
-      // A YouTube iframe that has not shown a frame yet is pure boot work on the
+      this.homeTrailerFocusMovedAt = performance.now();
+      const layers = this.getHomeTrailerLayers(".home-poster-trailer-layer, .home-hero-trailer-layer");
+      // A YouTube iframe that is still loading its player is pure boot work on the
       // app's thread: 2.4 s of long tasks on a 2025 OLED, far more on slow sets.
       // Once the user moves on nothing visible is lost by dropping it, on any TV.
       layers?.forEach((layer) => {
@@ -307,6 +400,13 @@ export function createHomeScreenMethods12() {
           return;
         }
         frame.dataset.trailerBootDrop = "true";
+        // Once the player has started, the boot work is spent and removing the
+        // iframe is the long task: pause it and leave it to the cleanup below,
+        // or the row freezes before its slide paints a frame (#2525).
+        if (frame.dataset.trailerPlayerReady === "true") {
+          this.scheduleTrailerLayerCleanup(layer);
+          return;
+        }
         // After the focus frame, not inside the key handler.
         setTimeout(() => {
           if (frame.isConnected !== false && layer.querySelector("iframe") === frame && frame.dataset.trailerRevealed !== "true") {
@@ -330,8 +430,26 @@ export function createHomeScreenMethods12() {
       });
     },
     clearHomeTrailerLayers() {
-      const layers = this.container?.querySelectorAll(".home-poster-trailer-layer, .home-hero-trailer-layer");
+      const layers = this.getHomeTrailerLayers(".home-poster-trailer-layer, .home-hero-trailer-layer");
       layers?.forEach((layer) => this.clearTrailerLayer(layer));
+      this.mountedHomeTrailerLayers?.clear();
+      this.endedHeroTrailerKey = "";
+    },
+    // Android stopHeroTrailer: Back ends a fullscreen hero trailer, which then stays off until focus moves.
+    stopFullscreenHeroTrailer() {
+      const heroLayer = this.container?.querySelector(".home-modern-fullscreen-backdrop .home-hero-trailer-layer.is-active");
+      if (!heroLayer) {
+        this.endedHeroTrailerKey = "";
+        return false;
+      }
+      this.endedHeroTrailerKey = this.heroTrailerPlaybackState?.key || this.collectionHeroMediaKey || "";
+      this.heroTrailerPlaybackState = null;
+      this.collectionHeroMediaKey = "";
+      this.homeTrailerHandoff = null;
+      this.cancelFocusedPosterFlow();
+      this.scheduleTrailerLayerCleanup(heroLayer);
+      this.setHeroTrailerActive(false);
+      return true;
     },
     setHeroTrailerActive(active = false, heroMedia = null) {
       const isActive = Boolean(active);
@@ -351,7 +469,7 @@ export function createHomeScreenMethods12() {
       }
     },
     restorePersistentHeroTrailer(node, options = {}) {
-      if (!this.isModernPosterNode(node)) {
+      if (!this.isExpandablePosterNode(node)) {
         return false;
       }
       const shouldExpand = Boolean(options?.shouldExpand);
@@ -361,7 +479,7 @@ export function createHomeScreenMethods12() {
       if (shouldExpand) {
         this.expandFocusedPoster(node);
       }
-      if (!shouldPreviewTrailer || trailerTarget !== "hero_media" || !flowKey) {
+      if (!shouldPreviewTrailer || !["hero_media", "hero_media_no_expand"].includes(trailerTarget) || !flowKey) {
         return false;
       }
       const cachedState = this.heroTrailerPlaybackState;
@@ -382,16 +500,26 @@ export function createHomeScreenMethods12() {
       return true;
     },
     getFocusedPosterFlowConfig(prefs = this.layoutPrefs || {}) {
+      if (this.layoutMode === "classic") {
+        // Android ContentCard: Classic expands the focused poster and plays its trailer inside it.
+        const shouldExpand = Boolean(prefs.focusedPosterBackdropExpandEnabled);
+        return {
+          shouldExpand,
+          shouldPreviewTrailer:
+            shouldExpand && Boolean(prefs.focusedPosterBackdropTrailerEnabled) && !this.shouldSuppressAutomaticTrailerPlayback(),
+          trailerTarget: "expanded_card"
+        };
+      }
       const useLandscapePosters = Boolean(prefs.modernLandscapePostersEnabled);
       const expandSettingEnabled = Boolean(prefs.focusedPosterBackdropExpandEnabled);
-      const requestedTrailerTarget =
-        String(prefs.focusedPosterBackdropTrailerPlaybackTarget || "hero_media").toLowerCase() === "expanded_card"
-          ? "expanded_card"
-          : "hero_media";
+      const storedTrailerTarget = String(prefs.focusedPosterBackdropTrailerPlaybackTarget || "hero_media").toLowerCase();
+      const requestedTrailerTarget = ["expanded_card", "hero_media_no_expand"].includes(storedTrailerTarget)
+        ? storedTrailerTarget
+        : "hero_media";
       const trailerEnabled = Boolean(prefs.focusedPosterBackdropTrailerEnabled) && !this.shouldSuppressAutomaticTrailerPlayback();
       const shouldPreviewTrailer = trailerEnabled && (useLandscapePosters || expandSettingEnabled);
       const landscapeExpandedCardMode = useLandscapePosters && shouldPreviewTrailer && requestedTrailerTarget === "expanded_card";
-      const suppressCardExpansionForHeroTrailer = shouldPreviewTrailer && requestedTrailerTarget === "hero_media";
+      const suppressCardExpansionForHeroTrailer = shouldPreviewTrailer && requestedTrailerTarget === "hero_media_no_expand";
       const shouldExpand =
         !suppressCardExpansionForHeroTrailer && ((expandSettingEnabled && !useLandscapePosters) || landscapeExpandedCardMode);
       return {

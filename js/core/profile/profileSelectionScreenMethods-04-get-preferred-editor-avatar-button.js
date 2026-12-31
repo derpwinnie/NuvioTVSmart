@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./profileSelectionScreen.js";
 import { focusWithoutScroll } from "../../ui/navigation/focusWithoutScroll.js";
 
@@ -77,13 +76,21 @@ export function createProfileSelectionScreenMethods04() {
         if (direction === "up") {
           target = navigationState.submitButton;
         } else if (direction === "down") {
+          target = navigationState.copySourceButton || navigationState.cancelButton || preferredCategoryButton;
+        } else if (direction === "right") {
+          target = preferredTabButton || preferredCategoryButton;
+        }
+      } else if (current === navigationState.copySourceButton) {
+        if (direction === "up" || direction === "left") {
+          target = navigationState.nameInput;
+        } else if (direction === "down") {
           target = navigationState.cancelButton || preferredCategoryButton;
         } else if (direction === "right") {
           target = preferredTabButton || preferredCategoryButton;
         }
       } else if (current === navigationState.cancelButton) {
         if (direction === "up") {
-          target = navigationState.nameInput;
+          target = navigationState.copySourceButton || navigationState.nameInput;
         } else if (direction === "right" || direction === "down") {
           target = preferredTabButton || preferredCategoryButton;
         } else if (direction === "left") {
@@ -170,7 +177,11 @@ export function createProfileSelectionScreenMethods04() {
         return false;
       }
       if (direction === "up" || direction === "down") {
-        return false;
+        // The cards sit in one row like Android, but the focused card is taller
+        // (scale + PRIMARY label), so geometric up/down would hop sideways.
+        // Keeping focus lets FocusEngine hand Up to the update banner.
+        event?.preventDefault?.();
+        return true;
       }
 
       const cards = Array.from(this.container?.querySelectorAll(".profile-card") || []);
@@ -279,10 +290,6 @@ export function createProfileSelectionScreenMethods04() {
           layer.innerHTML = "";
         });
       }
-    },
-    buildBackgroundStyle(colorHex) {
-      const accent = parseHexColor(colorHex, parseHexColor(getDefaultProfileColor()));
-      return this.buildBackgroundStyleFromColor(accent, this.getBackgroundThemeColors());
     },
     getBackgroundThemeColors() {
       if (this._bgThemeColors) {

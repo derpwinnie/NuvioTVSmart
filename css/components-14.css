@@ -33,7 +33,8 @@
    it back is cheap: with display:none a 15-card row cost a 50 ms frame on a
    2025 OLED at every step down. Older engines drop the children instead. */
 .home-screen-shell .home-row.home-row-parked,
-.home-screen-shell .home-grid-section.home-row-parked {
+.home-screen-shell .home-grid-section.home-row-parked,
+.search-results-row.home-row-parked {
   box-sizing: border-box;
   overflow: hidden;
   content-visibility: hidden;
@@ -41,7 +42,8 @@
 
 @supports not (content-visibility: hidden) {
   .home-screen-shell .home-row.home-row-parked > *,
-  .home-screen-shell .home-grid-section.home-row-parked > * {
+  .home-screen-shell .home-grid-section.home-row-parked > *,
+  .search-results-row.home-row-parked > * {
     display: none !important;
   }
 }
@@ -51,7 +53,7 @@
 }
 
 .home-screen-shell.home-layout-classic .home-row {
-  margin-bottom: 64px;
+  margin-bottom: 56px;
 }
 
 .home-screen-shell .home-row-head {
@@ -66,16 +68,19 @@
 .home-screen-shell .home-row-title {
   margin: 0;
   color: #fff;
-  font-size: 24px;
+  font-size: 48px; /* ATV headlineMedium 24sp -> 48px */
   font-weight: 600;
-  letter-spacing: -0.02em;
+  line-height: 64px; /* ATV headlineMedium lineHeight 32sp -> 64px */
+  letter-spacing: 0;
 }
 
 .home-screen-shell .home-row-subtitle {
-  margin-top: 2px;
+  margin-top: 8px; /* ATV spacing.xs 4dp -> 8px */
   color: rgba(255, 255, 255, 0.52);
-  font-size: 13px;
-  line-height: 1.33;
+  font-size: 24px; /* ATV labelMedium 12sp -> 24px */
+  font-weight: 500;
+  line-height: 32px; /* ATV labelMedium lineHeight 16sp -> 32px */
+  letter-spacing: 1px;
 }
 
 .home-screen-shell .home-track {
@@ -101,9 +106,8 @@
   border: 2px solid transparent;
   background: transparent;
   overflow: visible;
-  transition:
-    transform 120ms ease-out,
-    border-color 120ms ease;
+  contain: layout style;
+  transition: transform 120ms ease-out;
 }
 
 .home-screen-shell .home-content-card.focused {
@@ -137,9 +141,9 @@
   background-color: transparent;
   overflow: hidden;
   transition:
-    border-color 140ms ease,
-    box-shadow 140ms ease,
-    background-color 140ms ease;
+    border-color 120ms ease,
+    box-shadow 120ms ease,
+    background-color 120ms ease;
 }
 
 .home-screen-shell .home-poster-card.focused .home-poster-frame {
@@ -179,7 +183,7 @@
 }
 
 .home-screen-shell .home-poster-copy {
-  padding: 8px 2px 0;
+  padding: 16px 2px 0; /* ATV ContentCard labels padding top spacing.sm 8dp -> 16px */
 }
 
 .home-screen-shell .home-poster-expanded-gradient,
@@ -229,9 +233,10 @@
 
 .home-screen-shell .home-poster-landscape-title {
   color: #fff;
-  font-size: 18px;
-  line-height: 1.2;
-  font-weight: 600;
+  font-size: 32px; /* ATV titleMedium 16sp -> 32px */
+  line-height: 48px; /* ATV titleMedium lineHeight 24sp -> 48px */
+  font-weight: 500;
+  letter-spacing: 0.3px;
   text-shadow: 0 2px 18px rgba(0, 0, 0, 0.6);
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -242,8 +247,10 @@
 .home-screen-shell .home-poster-landscape-subtitle {
   margin-top: 4px;
   color: rgba(255, 255, 255, 0.78);
-  font-size: 12px;
-  line-height: 1.3;
+  font-size: 24px; /* ATV labelMedium 12sp -> 24px */
+  line-height: 32px; /* ATV labelMedium lineHeight 16sp -> 32px */
+  font-weight: 500;
+  letter-spacing: 1px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -252,9 +259,10 @@
 
 .home-screen-shell .home-poster-expanded-title {
   color: #fff;
-  font-size: 18px;
-  line-height: 1.2;
-  font-weight: 600;
+  font-size: 32px; /* ATV titleMedium 16sp -> 32px */
+  line-height: 48px; /* ATV titleMedium lineHeight 24sp -> 48px */
+  font-weight: 500;
+  letter-spacing: 0.3px;
   text-shadow: 0 2px 18px rgba(0, 0, 0, 0.6);
 }
 
@@ -269,19 +277,22 @@
 
 .home-screen-shell .home-poster-title {
   color: #fff;
-  font-size: 16px;
+  font-size: 32px; /* ATV titleMedium 16sp -> 32px */
   font-weight: 500;
-  line-height: 1.25;
+  line-height: 48px; /* ATV titleMedium lineHeight 24sp -> 48px */
+  letter-spacing: 0.3px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: clip;
 }
 
 .home-screen-shell .home-poster-subtitle {
-  margin-top: 2px;
+  margin-top: 4px; /* ATV 2dp -> 4px */
   color: rgba(255, 255, 255, 0.7);
-  font-size: 13px;
-  line-height: 1.3;
+  font-size: 24px; /* ATV labelMedium 12sp -> 24px */
+  font-weight: 500;
+  line-height: 32px; /* ATV labelMedium lineHeight 16sp -> 32px */
+  letter-spacing: 1px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: clip;
@@ -371,24 +382,21 @@
   flex-basis: var(--home-continue-width);
   min-width: var(--home-continue-width);
   max-width: var(--home-continue-width);
-  border-radius: 24px;
+  border-radius: var(--home-poster-radius);
 }
 
 .home-screen-shell .home-continue-media {
   position: relative;
   height: var(--home-continue-height);
   border: 0;
-  border-radius: 24px;
+  border-radius: var(--home-poster-radius);
   overflow: hidden;
   background:
     linear-gradient(180deg, rgba(28, 28, 28, 0.28) 0%, rgba(0, 0, 0, 0.74) 100%),
     linear-gradient(145deg, #393939, #111);
   background-position: center;
   background-size: cover;
-  transition:
-    border-color 140ms ease,
-    box-shadow 140ms ease,
-    background-color 140ms ease;
+  transition: none;
 }
 
 .home-screen-shell .home-continue-bg {
@@ -434,6 +442,56 @@
   pointer-events: none;
 }
 
+/* Pre-mount a GPU-composited opacity focus ring on modern non-constrained
+   unparked Continue Watching cards so focus moves animate smoothly without
+   repainting card tiles or re-blurring Next-Up artwork. */
+body:not(.performance-constrained)
+  .home-screen-shell.home-layout-modern
+  .home-row:not(.home-row-parked)
+  .home-continue-card:not(.home-continue-card-loading) {
+  position: relative;
+}
+
+body:not(.performance-constrained)
+  .home-screen-shell.home-layout-modern
+  .home-row:not(.home-row-parked)
+  .home-continue-card:not(.home-continue-card-loading)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  border-radius: var(--home-poster-radius);
+  box-shadow: inset 0 0 0 var(--home-focus-ring) var(--secondary-color);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateZ(0);
+  will-change: opacity;
+  transition: opacity 120ms ease;
+}
+
+body:not(.performance-constrained)
+  .home-screen-shell.home-layout-modern
+  .home-row:not(.home-row-parked)
+  .home-continue-card:not(.home-continue-card-loading).focused::after {
+  opacity: 1;
+}
+
+body:not(.performance-constrained)
+  .home-screen-shell.home-layout-modern
+  .home-row:not(.home-row-parked)
+  .home-continue-card:not(.home-continue-card-loading).focused
+  .home-continue-media {
+  background-color: transparent;
+}
+
+body:not(.performance-constrained)
+  .home-screen-shell.home-layout-modern:not(.depth-continue-watching)
+  .home-row:not(.home-row-parked)
+  .home-continue-card:not(.home-continue-card-loading).focused
+  .home-continue-media::before {
+  content: none;
+}
+
 .home-screen-shell .home-continue-media::after {
   content: "";
   position: absolute;
@@ -451,37 +509,58 @@
 .home-screen-shell .home-continue-badge {
   position: absolute;
   z-index: 2;
-  top: 8px;
-  right: 8px;
+  top: 16px;
+  right: 16px;
   display: inline-flex;
   align-items: center;
-  min-height: 24px;
-  padding: 4px 8px;
-  border-radius: 4px;
+  min-height: 28px;
+  padding: 8px 16px;
+  border-radius: 8px;
   background: rgba(19, 19, 19, 0.88);
   color: rgba(255, 255, 255, 0.94);
-  font-size: 11px;
+  font-size: 20px; /* ATV labelSmall 10sp -> 20px */
   font-weight: 500;
+  line-height: 28px; /* ATV labelSmall lineHeight 14sp -> 28px */
+  letter-spacing: 1px;
+}
+
+.home-screen-shell .home-continue-badge.is-premiere {
+  background: #7c3aed;
+}
+
+.home-screen-shell .home-continue-badge.is-new-season {
+  background: #b45309;
+}
+
+.home-screen-shell .home-continue-badge.is-new-episode {
+  background: #1d4ed8;
 }
 
 .home-screen-shell .home-continue-copy {
   position: absolute;
   z-index: 2;
-  left: 12px;
-  right: 12px;
-  bottom: 12px;
+  left: 24px;
+  right: 24px;
+  bottom: 24px;
 }
 
 .home-screen-shell .home-continue-kicker {
   color: rgba(255, 255, 255, 0.88);
-  font-size: 13px;
-  line-height: 1.33;
+  font-size: 24px; /* ATV labelMedium 12sp -> 24px */
+  font-weight: 500;
+  line-height: 32px; /* ATV labelMedium lineHeight 16sp -> 32px */
+  letter-spacing: 1px;
 }
 
+/* ATV FocusMarqueeText keeps the overlaid title on one line and ellipsizes it. */
 .home-screen-shell .home-continue-title {
-  margin-top: 2px;
+  margin-top: 0;
   color: #fff;
-  font-size: 17px;
-  line-height: 1.25;
+  font-size: 28px; /* ATV titleSmall 14sp -> 28px */
+  line-height: 40px; /* ATV titleSmall lineHeight 20sp -> 40px */
   font-weight: 500;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

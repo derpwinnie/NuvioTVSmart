@@ -8,7 +8,9 @@ import { PluginExecutionFlight } from "./pluginExecutionFlight.js";
 import { PluginServiceClient } from "../../platform/pluginServiceClient.js";
 import { Platform } from "../../platform/index.js";
 import { getPluginCapabilitySnapshot } from "./pluginPolicy.js";
+import { NUVIO_USER_AGENT, withNuvioUserAgentHeader } from "../network/nuvioClientHeaders.js";
 import { pluginBingeGroup } from "../streams/pluginBingeGroup.js";
+import { normalizeExpiresAtMs, registerExpiringStreams } from "../streams/expiringLinks.js";
 import { planPluginRun, pluginProviderPlayStats } from "./pluginProviderPriority.js";
 import {
   canonicalizePluginUrl,
@@ -24,6 +26,7 @@ import {
   randomPluginUuid,
   resolvePluginUrl,
   isPluginShortCode,
+  isPluginRepositoryTurnedOff,
   isVideoEasyScraper,
   isExternalDexRepository,
   sanitizePluginRepositoryInput,
@@ -31,6 +34,7 @@ import {
   stablePluginHash,
   PLUGIN_REPOSITORY_TYPES
 } from "./pluginModels.js";
+import { normalizeStreamAudioDelay } from "../streams/streamAudioDelay.js";
 import { PLUGIN_QUOTAS } from "./pluginPolicy.js";
 import { validatePluginUrl } from "./pluginSecurity.js";
 import { I18n } from "../../i18n/index.js";
@@ -41,7 +45,8 @@ const queuedExecutions = [];
 let runningExecutions = 0;
 let runtimeReadyPromise = null;
 let reconcileTail = Promise.resolve();
-export const ANDROID_PLUGIN_MANAGEMENT_USER_AGENT = "NuvioTV/1.0";
+const installedRefreshPromises = new Map();
+const STARTUP_REFRESH_MIN_AGE_MS = 6 * 60 * 60 * 1000;
 
 function withReconcileLock(task) {
   const previous = reconcileTail;
@@ -319,6 +324,8 @@ export function resultToStream(result = {}, scraper = {}) {
   const name = `${displayNameBase}${String(displayNameBase).includes(qualityLabel) ? "" : ` - ${qualityLabel}`}`;
   const displayTitle = baseTitle || baseName || scraper.name;
   const resultHeaders = normalizePluginResultHeaders(result.headers);
+  const audioDelay = normalizeStreamAudioDelay(result.behaviorHints);
+  const expiresAtMs = normalizeExpiresAtMs(result.expiresAt);
   const bingeGroup = pluginBingeGroup({
     scraperId: scraper.id,
     name: baseName,
@@ -336,16 +343,20 @@ export function resultToStream(result = {}, scraper = {}) {
     infoHash: androidResultString(result.infoHash),
     addonName: scraper.name,
     pluginSourceName: scraper.name,
-    addonLogo: null,
+    addonLogo: scraper.logo || null,
     behaviorHints: {
       notWebReady: null,
       // Android stamps every plugin stream so the next episode can continue the
       // same provider variant even when the episode title changes.
       bingeGroup: bingeGroup || null,
       countryWhitelist: null,
+      ...(audioDelay
+        ? { audioDelayMs: audioDelay.delayMs, audioDelayLanguage: audioDelay.language }
+        : {}),
       ...(resultHeaders ? { proxyHeaders: { request: resultHeaders, response: null } } : {})
     },
-    subtitles: normalizePluginSubtitles(result.subtitles)
+    subtitles: normalizePluginSubtitles(result.subtitles),
+    ...(expiresAtMs ? { expiresAtMs } : {})
   };
 }
 
@@ -360,6 +371,7 @@ async function mergeRepositoryScrapers(state, repository, manifest, profileId = 
     manifestScraperCount: Array.isArray(manifest?.scrapers) ? manifest.scrapers.length : 0,
     previousScraperCount: previous.length
   });
+  const repositoryTurnedOff = isPluginRepositoryTurnedOff(previous, manifest.scrapers);
   const scrapers = await Promise.all(
     manifest.scrapers.map(async (entry) => {
       const old = previousByKey.get(`${entry.id}`) || previousByKey.get(`${entry.filename}`) || {};
@@ -378,7 +390,9 @@ async function mergeRepositoryScrapers(state, repository, manifest, profileId = 
         enabled:
           old.enabled !== undefined
             ? old.enabled
-            : entry.enabled !== false && !isVideoEasyScraper(entry.id, entry.name, entry.filename),
+            : !repositoryTurnedOff &&
+              entry.enabled !== false &&
+              !isVideoEasyScraper(entry.id, entry.name, entry.filename),
         manifestEnabled: entry.enabled !== false,
         codeAvailable: Boolean(await PluginCodeStore.get(id, profileId)),
         codeUrl: resolvePluginUrl(entry.codeUrl || entry.filename, repository.url),
@@ -416,7 +430,11 @@ async function fetchJson(url, quota) {
   const response = await PluginServiceClient.fetch({
     url,
     method: "GET",
-    headers: { Accept: "application/json", "User-Agent": ANDROID_PLUGIN_MANAGEMENT_USER_AGENT },
+    headers: withNuvioUserAgentHeader({
+      Accept: "application/json",
+      "User-Agent": NUVIO_USER_AGENT,
+      "Cache-Control": "no-cache"
+    }),
     timeoutMs: quota.providerTimeoutMs,
     maxBodyBytes: quota.maxManifestBytes
   });
@@ -425,8 +443,8 @@ async function fetchJson(url, quota) {
   }
   try {
     return JSON.parse(response.body || "{}");
-  } catch (_) {
-    throw new Error("Plugin manifest is not valid JSON");
+  } catch (error) {
+    throw new Error("Plugin manifest is not valid JSON", { cause: error });
   }
 }
 
@@ -523,10 +541,10 @@ async function resolvePluginShortCode(code) {
     const response = await PluginServiceClient.fetch({
       url: shortUrl,
       method: "GET",
-      headers: {
+      headers: withNuvioUserAgentHeader({
         Accept: "text/html, application/xhtml+xml",
-        "User-Agent": ANDROID_PLUGIN_MANAGEMENT_USER_AGENT
-      },
+        "User-Agent": NUVIO_USER_AGENT
+      }),
       timeoutMs: quotaFor().providerTimeoutMs,
       maxBodyBytes: 16 * 1024,
       maxResponseBytes: 16 * 1024
@@ -785,10 +803,11 @@ async function downloadCode(scraper, repository, quota, profileId = null) {
     const response = await PluginServiceClient.fetch({
       url: scraper.codeUrl,
       method: "GET",
-      headers: {
+      headers: withNuvioUserAgentHeader({
         Accept: "application/javascript, text/javascript, */*",
-        "User-Agent": ANDROID_PLUGIN_MANAGEMENT_USER_AGENT
-      },
+        "User-Agent": NUVIO_USER_AGENT,
+        "Cache-Control": "no-cache"
+      }),
       timeoutMs: quota.providerTimeoutMs,
       maxBodyBytes: quota.maxCodeBytes
     });
@@ -1061,22 +1080,24 @@ async function runWithPool(task, quota, signal) {
     return await task();
   } finally {
     runningExecutions = Math.max(0, runningExecutions - 1);
-    // Keep the head of the queue in place while the pool is shrinking, so the
-    // provider order is preserved; a later completion frees its slot.
-    const next =
-      queuedExecutions.length &&
-      runningExecutions < PluginRuntime.allowedConcurrency(queuedExecutions[0].quota.maxConcurrent)
-        ? queuedExecutions.shift()
-        : null;
-    if (next) {
-      next.signal?.removeEventListener?.("abort", next.onAbort);
-      if (next.signal?.aborted) {
-        next.resolve([]);
-      } else {
-        runWithPool(next.task, next.quota, next.signal)
-          .then(next.resolve)
-          .catch(() => next.resolve([]));
+    while (queuedExecutions.length) {
+      const head = queuedExecutions[0];
+      if (head.signal?.aborted) {
+        queuedExecutions.shift();
+        head.signal?.removeEventListener?.("abort", head.onAbort);
+        head.resolve([]);
+        continue;
       }
+      // Keep the head of the queue in place while the pool is shrinking, so the
+      // provider order is preserved; a later completion frees its slot.
+      if (runningExecutions >= PluginRuntime.allowedConcurrency(head.quota.maxConcurrent)) {
+        break;
+      }
+      const next = queuedExecutions.shift();
+      next.signal?.removeEventListener?.("abort", next.onAbort);
+      runWithPool(next.task, next.quota, next.signal)
+        .then(next.resolve)
+        .catch(() => next.resolve([]));
     }
   }
 }
@@ -1154,10 +1175,6 @@ export const PluginManager = {
 
   get groupStreamsByRepository() {
     return currentState().settings.groupStreamsByRepository === true;
-  },
-
-  getEffectiveProfileId() {
-    return getEffectivePluginProfileId();
   },
 
   getCapabilitySnapshot() {
@@ -1245,7 +1262,10 @@ export const PluginManager = {
           throw error;
         });
     }
-    return runtimeReadyPromise;
+    const ready = await runtimeReadyPromise;
+    // Runtime readiness is app-wide, but its persisted status is per profile.
+    if (ready && currentState().runtime?.lastStatus !== "ready") markRuntime("ready", "");
+    return ready;
   },
 
   listRepositories() {
@@ -1326,6 +1346,10 @@ export const PluginManager = {
   },
 
   async addRepository(input) {
+    return withReconcileLock(() => this.addRepositoryLocked(input));
+  },
+
+  async addRepositoryLocked(input) {
     if (!canEdit()) throw new Error("Plugin settings are read-only for this profile");
     // Repository loading is asynchronous. Keep the operation bound to the
     // effective profile that authorized it so a profile switch while the
@@ -1475,9 +1499,14 @@ export const PluginManager = {
     throw new Error("Repository format is not supported");
   },
 
-  async refreshRepository(repositoryId) {
-    if (!canEdit()) throw new Error("Plugin settings are read-only for this profile");
-    const targetProfileId = getEffectivePluginProfileId();
+  async refreshRepository(repositoryId, profileId = null) {
+    const targetProfileId = getEffectivePluginProfileId(profileId == null ? undefined : profileId);
+    return withReconcileLock(() => this.refreshRepositoryLocked(repositoryId, targetProfileId));
+  },
+
+  async refreshRepositoryLocked(repositoryId, targetProfileId) {
+    if (!canEdit(targetProfileId))
+      throw new Error("Plugin settings are read-only for this profile");
     const state = currentState(targetProfileId);
     const repository = state.repositories.find((entry) => entry.id === repositoryId);
     if (!repository) throw new Error("Repository not found");
@@ -1564,7 +1593,67 @@ export const PluginManager = {
     return { ok: true };
   },
 
+  async refreshInstalledRepositories() {
+    if (!getPluginCapabilitySnapshot().candidate) return [];
+    const targetProfileId = getEffectivePluginProfileId();
+    const existing = installedRefreshPromises.get(targetProfileId);
+    if (existing) return existing;
+    const request = (async () => {
+      const state = currentState(targetProfileId);
+      const now = Date.now();
+      const repositoryIds = state.repositories
+        .filter((repository) => {
+          if (repository.type === PLUGIN_REPOSITORY_TYPES.UNKNOWN) return false;
+          const recent =
+            now - repository.lastUpdated >= 0 &&
+            now - repository.lastUpdated < STARTUP_REFRESH_MIN_AGE_MS;
+          if (!recent) return true;
+          const repositoryScrapers = state.scrapers.filter(
+            (scraper) => scraper.repositoryId === repository.id
+          );
+          // lastUpdated is written before code downloads finish, so retry
+          // recent repositories that still miss scraper rows or JS code.
+          if (repositoryScrapers.length < repository.scraperCount) return true;
+          return repositoryScrapers.some(
+            (scraper) =>
+              scraper.type === PLUGIN_REPOSITORY_TYPES.NUVIO_JS && scraper.codeAvailable !== true
+          );
+        })
+        .map((repository) => repository.id);
+      logPluginDiagnostic("startup repository refresh begin", {
+        targetProfileId: String(targetProfileId),
+        repositoryCount: repositoryIds.length
+      });
+      const results = [];
+      for (const repositoryId of repositoryIds) {
+        try {
+          results.push(await this.refreshRepository(repositoryId, targetProfileId));
+        } catch (error) {
+          logPluginDiagnostic("startup repository refresh failed", {
+            targetProfileId: String(targetProfileId),
+            repositoryId: String(repositoryId),
+            error: diagnosticError(error)
+          });
+          results.push({ ok: false, reason: String(error?.message || error || "refresh failed") });
+        }
+      }
+      return results;
+    })();
+    installedRefreshPromises.set(targetProfileId, request);
+    try {
+      return await request;
+    } finally {
+      if (installedRefreshPromises.get(targetProfileId) === request) {
+        installedRefreshPromises.delete(targetProfileId);
+      }
+    }
+  },
+
   async removeRepository(repositoryId) {
+    return withReconcileLock(() => this.removeRepositoryLocked(repositoryId));
+  },
+
+  async removeRepositoryLocked(repositoryId) {
     if (!canEdit()) return false;
     const targetProfileId = getEffectivePluginProfileId();
     const state = currentState(targetProfileId);
@@ -1601,21 +1690,6 @@ export const PluginManager = {
     // removals immediately so a subsequent pull cannot re-add them before the
     // debounced add/update sync runs.
     await PluginStore.flushCloudSync(targetProfileId);
-    return true;
-  },
-
-  setRepositoryEnabled(repositoryId, enabled) {
-    if (!canEdit()) return false;
-    const state = currentState();
-    const repository = state.repositories.find((entry) => entry.id === repositoryId);
-    if (!repository) return false;
-    PluginStore.replace({
-      ...state,
-      repositories: state.repositories.map((entry) =>
-        entry.id === repositoryId ? { ...entry, enabled: Boolean(enabled) } : entry
-      ),
-      syncDirty: true
-    });
     return true;
   },
 
@@ -2050,7 +2124,7 @@ export const PluginManager = {
       // when grouping is enabled. Keep that same distinction here.
       sourceId: this.groupStreamsByRepository ? repository.id : scraper.id,
       sourceName: this.groupStreamsByRepository ? repository.name : scraper.name,
-      sourceLogo: null,
+      sourceLogo: this.groupStreamsByRepository ? null : scraper.logo || null,
       repositoryId: repository.id,
       repositoryName: repository.name,
       streams: Array.isArray(streams) ? streams : []
@@ -2073,6 +2147,8 @@ export const PluginManager = {
         });
       }
     };
+    const rememberExpiringStreams = (scraper, repository, streams) =>
+      registerExpiringStreams(streams, () => executeOne(scraper, repository, args, quota, null));
     const stats = pluginProviderPlayStats(PluginProviderPlaysStore.get());
     const runPlan = planPluginRun(eligible, {
       id: (scraper) => scraper.id,
@@ -2087,6 +2163,7 @@ export const PluginManager = {
           await delayWithSignal(index * 60, signal);
           if (signal?.aborted || !repository) return;
           const streams = await executeOne(scraper, repository, args, quota, signal);
+          rememberExpiringStreams(scraper, repository, streams);
           const group = { scraper, repository, streams };
           // Android's Flow emits groups in completion order. Keep that order for
           // callers that consume the final list without the progressive callback.
@@ -2104,6 +2181,7 @@ export const PluginManager = {
         const streams = await executeOne(runPlan.preferred, repository, args, quota, signal);
         if (signal?.aborted) return [];
         if (Array.isArray(streams) && streams.length) {
+          rememberExpiringStreams(runPlan.preferred, repository, streams);
           const group = { scraper: runPlan.preferred, repository, streams };
           completedGroups.push(group);
           emitGroup(group);
@@ -2194,24 +2272,6 @@ export const PluginManager = {
     }
   },
 
-  setScraperSettings(scraperId, settings) {
-    if (!canEdit()) return false;
-    const state = currentState();
-    PluginStore.replace({
-      ...state,
-      settings: {
-        ...state.settings,
-        scraperSettings: {
-          ...state.settings.scraperSettings,
-          [scraperId]: settings && typeof settings === "object" ? settings : {}
-        }
-      },
-      // Per-scraper settings are local-only on Android and have no remote row.
-      syncDirty: state.syncDirty
-    });
-    return true;
-  },
-
   async clearCache() {
     await PluginCodeStore.clear(getEffectivePluginProfileId());
     PluginServiceClient.resetHealthCache();
@@ -2223,17 +2283,4 @@ export const PluginManager = {
       // repositories or provider settings.
     }
     return true;
-  },
-
-  addPluginSource(source) {
-    return PluginRuntime.addSource(source);
-  },
-
-  removePluginSource(sourceId) {
-    return PluginRuntime.removeSource(sourceId);
-  },
-
-  setPluginSourceEnabled(sourceId, enabled) {
-    return PluginRuntime.setSourceEnabled(sourceId, enabled);
-  }
-};
+  }};

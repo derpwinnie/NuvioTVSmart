@@ -1,20 +1,4 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
-
-const AUDIO_TRACK_FIELDS = ["id", "kind", "label", "language", "lang", "name", "enabled"];
-
-function toPlainAudioTrack(track) {
-  if (!track || typeof track !== "object") {
-    return track;
-  }
-  const plain = { ...track };
-  AUDIO_TRACK_FIELDS.forEach((field) => {
-    if (plain[field] === undefined && track[field] !== undefined) {
-      plain[field] = track[field];
-    }
-  });
-  return plain;
-}
 
 export function createPlayerScreenMethods41() {
   const {
@@ -50,8 +34,16 @@ export function createPlayerScreenMethods41() {
       return `subtitle-${fallbackIndex}`;
     },
     dedupeBuiltInSubtitleTracks(builtInTracks = [], embeddedSubtitleTracks = []) {
-      if (!Environment.isWebOS() || !embeddedSubtitleTracks.length || !builtInTracks.length) {
+      if ((!Environment.isWebOS() && !Environment.isVidaa?.()) || !embeddedSubtitleTracks.length || !builtInTracks.length) {
         return builtInTracks;
+      }
+      // VIDAA exposes the container's subtitle entries as empty native text
+      // tracks. They share no stable index with the extracted tracks (bitmap
+      // ones are omitted there), so the old signature matching left the French
+      // native shells in the menu next to the real embedded tracks. The
+      // extractor owns every embedded track on that platform.
+      if (Environment.isVidaa?.()) {
+        return [];
       }
 
       const embeddedNativeIndexes = new Set(
@@ -140,11 +132,7 @@ export function createPlayerScreenMethods41() {
         secondary: embeddedTrack.secondary || String(selectedLanguage || "").toUpperCase()
       };
     },
-    mergeEmbeddedAudioTrackMetadata(nativeTrack, index) {
-      // HTMLMediaElement AudioTrack fields are prototype getters, so `{ ...track }`
-      // copies nothing. Read them explicitly, or a track the browser names
-      // "English" shows up as "Audio 1" whenever no embedded metadata is known.
-      const track = toPlainAudioTrack(nativeTrack);
+    mergeEmbeddedAudioTrackMetadata(track, index) {
       let embeddedTrack = this.getEmbeddedAudioTrackByNativeIndex(index) || this.getEmbeddedAudioTrack(index);
       const trackLanguage = getUsableAudioTrackLanguageValue(track);
       let embeddedTrackLanguage = getUsableAudioTrackLanguageValue(embeddedTrack);
@@ -161,8 +149,11 @@ export function createPlayerScreenMethods41() {
         }
       }
       if (!embeddedTrack) {
+        // Native AudioTrack fields are prototype getters, which a spread drops.
         return {
           ...track,
+          label: track?.label || "",
+          language: track?.language || "",
           ...getAudioTrackSupportState(track)
         };
       }

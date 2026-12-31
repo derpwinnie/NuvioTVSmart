@@ -1,17 +1,13 @@
 import { Platform } from "../../../platform/index.js";
+import { hasVidaaRuntime } from "../../../platform/vidaa/companion.js";
 import { PluginServiceClient } from "../../../platform/pluginServiceClient.js";
 import { ProfileManager } from "../../../core/profile/profileManager.js";
 import { QrCodeGenerator } from "../../../core/qr/qrCodeGenerator.js";
 import { LayoutPreferences } from "../../../data/local/layoutPreferences.js";
 import { CUSTOM_POSTER_SCREENS } from "../../../core/poster/customPoster.js";
 import { I18n } from "../../../i18n/index.js";
-
-function escape(value) {
-  return String(value || "").replace(
-    /[&<>"']/g,
-    (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]
-  );
-}
+import { withRequestTimeout } from "../../../core/network/requestTimeout.js";
+import { phoneQrMessageHtml } from "./phoneConfigSession.js";
 
 export async function openCustomPosterPhoneConfig(screen) {
   const profileId = ProfileManager.getActiveProfileId();
@@ -24,28 +20,23 @@ export async function openCustomPosterPhoneConfig(screen) {
   const bytes = new Uint8Array(32);
   globalThis.crypto.getRandomValues(bytes);
   const token = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  const health = await PluginServiceClient.ensureReady();
+  const health = await PluginServiceClient.ensureReady({ force: true });
   if (!current()) return;
   const port = Number(health.port || (Platform.isWebOS() ? 2721 : 2711));
-  if (![2711, 2721].includes(port)) throw new Error("web_custom_poster_error_connection");
-  const control = async (action, extra = {}) => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
-    try {
+  if (![2711, 2721].includes(port) && !hasVidaaRuntime()) throw new Error("web_custom_poster_error_connection");
+  const control = async (action, extra = {}) =>
+    withRequestTimeout(async (signal) => {
       const response = await fetch(`http://127.0.0.1:${port}/poster-config`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, token, ...extra }),
-        signal: controller.signal
+        signal
       });
       if (!response.ok) throw new Error("web_custom_poster_error_connection");
       const result = await response.json();
       if (result.returnValue === false) throw new Error("web_custom_poster_error_connection");
       return result;
-    } finally {
-      clearTimeout(timeout);
-    }
-  };
+    }, 10000);
   const keys = {
     title: "title",
     subtitle: "subtitle",
@@ -91,7 +82,7 @@ export async function openCustomPosterPhoneConfig(screen) {
   const url = `http://${address}:${session.port}/${token}/`;
   const canvas = document.createElement("canvas");
   try {
-    QrCodeGenerator.generate(canvas, url, 420);
+    await QrCodeGenerator.generate(canvas, url, 420);
   } catch (error) {
     stop();
     throw error;
@@ -100,8 +91,14 @@ export async function openCustomPosterPhoneConfig(screen) {
   screen.closeCustomPosterPhoneConfig = stop;
   screen.openOptionDialog({
     title: I18n.t("layout_custom_poster_qr"),
-    messageHtml: `<p>${escape(I18n.t("custom_poster_qr_instruction"))}</p><img class="settings-trakt-qr" src="${escape(canvas.toDataURL("image/png"))}" alt="${escape(I18n.t("layout_custom_poster_qr"))}" />`,
-    options: [{ id: "close", label: I18n.t("action_back") }],
+    messageHtml: phoneQrMessageHtml({
+      instruction: I18n.t("custom_poster_qr_instruction"),
+      qrDataUrl: canvas.toDataURL("image/png"),
+      url,
+      alt: I18n.t("layout_custom_poster_qr")
+    }),
+    dialogClassName: "settings-phone-qr-dialog",
+    options: [{ id: "close", label: I18n.t("addon_qr_close", {}, "Close") }],
     selectedId: "close",
     returnFocusKey: "layout:customPosterPhone",
     onClose: stop

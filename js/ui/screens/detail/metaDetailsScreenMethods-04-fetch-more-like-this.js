@@ -1,6 +1,6 @@
 import { EpisodeShuffleStore } from "../../../data/local/episodeShuffleStore.js";
 import { selectShuffleEpisode } from "../../../core/player/episodeShuffleSelection.js";
-/* eslint-disable no-unused-vars */
+import { collectCompletedEpisodeSeeds, isActiveSeriesResume } from "../home/continueWatchingResumeRules.js";
 import * as internals from "./metaDetailsScreenContext.js";
 
 export function createMetaDetailsScreenMethods04() {
@@ -18,7 +18,10 @@ export function createMetaDetailsScreenMethods04() {
     TRAKT_COMMENTS_LIMIT,
     t,
     isDetailProgressCompleted,
+    isWatchProgressInProgress,
+    LayoutPreferences,
     isSeriesDetailMeta,
+    isSeriesLikeType,
     buildDetailContentReference,
     resolveMetaImdbId,
     normalizePreviewItem,
@@ -135,7 +138,7 @@ export function createMetaDetailsScreenMethods04() {
       const type = String(meta?.type || meta?.apiType || this.params?.itemType || "")
         .trim()
         .toLowerCase();
-      return ["movie", "series", "tv", "show"].includes(type) || isSeriesDetailMeta(meta, this.episodes);
+      return type === "movie" || isSeriesLikeType(type, { includeAnime: false }) || isSeriesDetailMeta(meta, this.episodes);
     },
     resolveTraktCommentsTarget(meta = this.meta) {
       if (!this.supportsTraktComments(meta)) return null;
@@ -268,10 +271,6 @@ export function createMetaDetailsScreenMethods04() {
         }
       }
     },
-    hasAvailableSeason(season, episodes = this.episodes) {
-      const wanted = Number(season || 0);
-      return wanted >= 0 && this.getAvailableSeasons(episodes).includes(wanted);
-    },
     findEpisodeFromProgress(progress = {}) {
       if (!this.episodes?.length || !progress) {
         return null;
@@ -342,7 +341,50 @@ export function createMetaDetailsScreenMethods04() {
         }
         candidates.push(entry);
       });
-      return candidates.sort((left, right) => Number(right?.updatedAt || 0) - Number(left?.updatedAt || 0))[0] || null;
+      if (!candidates.length) {
+        return null;
+      }
+
+      // Android resolveNextToWatchLatestProgress: the newest partial episode wins unless one was
+      // finished after it, the same rule as Continue Watching. With "next up from furthest" only an
+      // episode at or past it counts, so watching an earlier one again keeps the resume.
+      const nextUpFromFurthest = LayoutPreferences.get().nextUpFromFurthestEpisode !== false;
+      const byEpisode = (left, right) =>
+        Number(right?.season || 0) - Number(left?.season || 0) || Number(right?.episode || 0) - Number(left?.episode || 0);
+      candidates.sort((left, right) => Number(right?.updatedAt || 0) - Number(left?.updatedAt || 0) || byEpisode(left, right));
+      // Every candidate is this show, whichever id or type its source gave it.
+      const asSeries = (entry) => ({ ...entry, contentId, contentType: "series" });
+      const seeds = collectCompletedEpisodeSeeds(candidates.map(asSeries));
+      const resume = candidates.find(
+        (entry) => isWatchProgressInProgress(entry) && isActiveSeriesResume(asSeries(entry), seeds, nextUpFromFurthest)
+      );
+      const finished = candidates.filter((entry) => isDetailProgressCompleted(entry));
+      return resume || (nextUpFromFurthest ? finished.sort(byEpisode)[0] : finished[0]) || candidates[0];
+    },
+    // Android returnFocusSeason/Episode: the calendar opens the exact episode,
+    // not just its season.
+    applyPreferredEpisodeFocus() {
+      if (this.preferredEpisodeFocusApplied) {
+        return false;
+      }
+      const season = Number(this.params?.preferredSeason ?? this.params?.returnFocusSeason ?? this.params?.resumeSeason);
+      const episode = Number(this.params?.preferredEpisode ?? this.params?.returnFocusEpisode);
+      if (!(season >= 0) || !(episode > 0)) {
+        return false;
+      }
+      if (Number(this.selectedSeason) !== season) {
+        this.selectedSeason = season;
+      }
+      const episodes = this.getSelectedSeasonEpisodes();
+      const index = episodes.findIndex((entry) => Number(entry?.season) === season && Number(entry?.episode) === episode);
+      if (index < 0) {
+        return false;
+      }
+      const focused = this.focusEpisodeByIndex(index, { preserveVerticalScroll: true });
+      if (focused) {
+        this.preferredEpisodeFocusApplied = true;
+      }
+      return focused;
     },
     resolvePreferredSeasonFromProgress(progress = null, progressItems = []) {
       const routeSeasonRaw = this.params?.preferredSeason ?? this.params?.resumeSeason ?? this.params?.initialSeason;
@@ -351,7 +393,8 @@ export function createMetaDetailsScreenMethods04() {
         return routeSeason;
       }
 
-      const latestProgress = this.getLatestSeriesProgress(progress, progressItems);
+      // Callers pass the already resolved anchor; only scan when there is none.
+      const latestProgress = progress || this.getLatestSeriesProgress(null, progressItems);
       const progressEpisode = this.findEpisodeFromProgress(latestProgress);
       if (progressEpisode) {
         if (isDetailProgressCompleted(latestProgress)) {

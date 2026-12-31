@@ -13,8 +13,14 @@ import { I18n } from "../../../i18n/index.js";
 import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
 import { Platform } from "../../../platform/index.js";
 import { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
-import { animateVidaaFocusScroll } from "../../navigation/vidaaFocusScroll.js";
+import { formatCatalogRowTitle } from "../home/homeUtils.js";
 import { MODERN_HOME_CONSTANTS } from "../home/modernHomeLayout.js";
+import {
+  createHomeRowWindow,
+  getHomeTrackScrollLeft,
+  isHomeRowWindowSupported,
+  SEARCH_ROW_WINDOW_SELECTOR
+} from "../home/homeRowWindow.js";
 import { allowDpadRepeat, resetDpadRepeat } from "../../navigation/dpadRepeatThrottle.js";
 import {
   activateLegacySidebarAction,
@@ -37,8 +43,10 @@ import {
 import {
   buildWatchedTitleIdSet,
   isTitleItemWatched,
+  renderTitleStatusBadge,
   renderTitleWatchedBadge
 } from "../../components/watchedTitleBadge.js";
+import { searchPosterStyle } from "../../components/posterGrid.js";
 import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
 import { filterReleasedItems } from "../../../core/util/releaseInfoUtils.js";
 import {
@@ -69,8 +77,11 @@ export {
   contentTextDirection,
   Platform,
   getTvRuntimePerformanceProfile,
-  animateVidaaFocusScroll,
   MODERN_HOME_CONSTANTS,
+  createHomeRowWindow,
+  getHomeTrackScrollLeft,
+  isHomeRowWindowSupported,
+  SEARCH_ROW_WINDOW_SELECTOR,
   allowDpadRepeat,
   resetDpadRepeat,
   activateLegacySidebarAction,
@@ -89,8 +100,10 @@ export {
   posterItemFromNode,
   buildWatchedTitleIdSet,
   isTitleItemWatched,
+  renderTitleStatusBadge,
   renderTitleWatchedBadge,
   renderLoadingIndicator,
+  searchPosterStyle,
   filterReleasedItems,
   buildSearchScheduleIndices,
   buildSearchTargets,
@@ -104,13 +117,11 @@ export {
   SEARCH_CATALOG_BATCH_SIZE_CONSTRAINED,
   SEARCH_CATALOG_TIMEOUT_MS_DEFAULT,
   SEARCH_CATALOG_TIMEOUT_MS_CONSTRAINED,
+  SEARCH_ROW_PUBLISH_THROTTLE_MS,
   clamp,
   escapeHtml,
-  toTitleCase,
-  formatTypeLabel,
   trimLeadingWhitespace,
   t,
-  escapeRegExp,
   escapeSelectorValue,
   formatCatalogRowTitle,
   isSearchableCatalogType,
@@ -134,6 +145,9 @@ const SEARCH_DISCOVER_RESULTS_PER_ROW_CONSTRAINED = 10;
 const SEARCH_CATALOG_BATCH_SIZE_CONSTRAINED = 3;
 const SEARCH_CATALOG_TIMEOUT_MS_DEFAULT = 3500;
 const SEARCH_CATALOG_TIMEOUT_MS_CONSTRAINED = 6500;
+// Android folds catalog-row updates into one paint while responses are still
+// pending; 250 ms keeps that cadence without rebuilding the row markup nonstop.
+const SEARCH_ROW_PUBLISH_THROTTLE_MS = 250;
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -148,21 +162,6 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-function toTitleCase(value) {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-  return raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
-}
-
-function formatTypeLabel(value) {
-  const normalized = String(value || "")
-    .trim()
-    .toLowerCase();
-  if (!normalized) return "Movie";
-  if (normalized === "tv") return "TV";
-  return toTitleCase(normalized) || "Movie";
-}
-
 function trimLeadingWhitespace(value) {
   const text = String(value || "");
   if (typeof text.trimStart === "function") {
@@ -175,35 +174,12 @@ function t(key, params = {}, fallback = key) {
   return I18n.t(key, params, { fallback });
 }
 
-function escapeRegExp(value) {
-  return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function escapeSelectorValue(value = "") {
   const raw = String(value ?? "");
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(raw);
   }
   return raw.replace(/["\\]/g, "\\$&");
-}
-
-function formatCatalogRowTitle(catalogName, addonName, type, showTypeSuffix = true) {
-  const typeLabel = formatTypeLabel(type);
-  let base = String(catalogName || "").trim();
-  if (!base) return typeLabel;
-  const addon = String(addonName || "").trim();
-  const cleanedAddon = addon.replace(/\baddon\b/i, "").trim();
-  [addon, cleanedAddon, "The Movie Database Addon", "TMDB Addon", "Addon"]
-    .filter(Boolean)
-    .forEach((term) => {
-      const regex = new RegExp(`\\s*-?\\s*${escapeRegExp(term)}\\s*`, "ig");
-      base = base.replace(regex, " ");
-    });
-  base = base.replace(/\s{2,}/g, " ").trim();
-  if (!base) return typeLabel;
-  if (!showTypeSuffix) return base;
-  const endsWithType = new RegExp(`\\b${escapeRegExp(typeLabel)}$`, "i").test(base);
-  return endsWithType ? base : `${base} - ${typeLabel}`;
 }
 
 function isSearchableCatalogType(type) {
@@ -347,15 +323,7 @@ async function withTimeout(promise, ms, fallbackValue, onTimeout = null) {
 }
 
 function buildRowStateKey(row = {}, rowIndex = 0) {
-  const parts = [
-    row.addonBaseUrl,
-    row.addonId,
-    row.catalogId,
-    row.catalogName,
-    row.type,
-    row.title,
-    rowIndex
-  ]
+  const parts = [row.addonBaseUrl, row.addonId, row.catalogId, row.catalogName, row.type, row.title]
     .map((value) => String(value || "").trim())
     .filter(Boolean);
   return parts.join("|") || `row:${rowIndex}`;

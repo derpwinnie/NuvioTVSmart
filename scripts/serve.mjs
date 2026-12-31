@@ -55,12 +55,25 @@ function getLanUrls() {
 }
 
 function resolveRequestPath(urlPathname) {
-  let pathname = decodeURIComponent(String(urlPathname || "/"));
+  let pathname;
+  try {
+    pathname = decodeURIComponent(String(urlPathname || "/"));
+  } catch (_) {
+    return null;
+  }
   if (pathname === "/") {
     pathname = "/index.html";
   }
   const normalized = path.normalize(pathname).replace(/^(\.\.[/\\])+/, "");
-  return path.join(rootDir, normalized);
+  const segments = normalized.split(/[\\/]+/).filter(Boolean);
+  if (segments.some((segment) => segment.startsWith("."))) {
+    return null;
+  }
+  const resolved = path.resolve(rootDir, normalized.replace(/^[\\/]+/, ""));
+  if (resolved !== rootDir && !resolved.startsWith(rootDir + path.sep)) {
+    return null;
+  }
+  return resolved;
 }
 
 function resolveDistPathForRootFile(rootFilePath) {
@@ -71,28 +84,11 @@ function resolveDistPathForRootFile(rootFilePath) {
   return path.join(distDir, relativePath);
 }
 
-// The server listens on every interface so a TV on the LAN can reach it, which
-// also exposes the repo root. Keep git data, dotfiles, local config and
-// dependencies off the network.
-function isPrivatePath(urlPathname) {
-  let pathname = "";
-  try {
-    pathname = decodeURIComponent(String(urlPathname || "/"));
-  } catch (_) {
-    return true;
-  }
-  const segments = pathname.split(/[/\\]+/).filter(Boolean);
-  return segments.some(
-    (segment) =>
-      segment.startsWith(".") ||
-      segment === "node_modules" ||
-      segment === "local.properties" ||
-      segment === "local.example.properties"
-  );
-}
-
 async function resolveRequestFile(pathname) {
   const rootPath = resolveRequestPath(pathname);
+  if (!rootPath) {
+    return { invalid: true, filePath: "", fileStat: null };
+  }
   const rootStat = await stat(rootPath).catch(() => null);
   const distPath = resolveDistPathForRootFile(rootPath);
   const distStat = distPath ? await stat(distPath).catch(() => null) : null;
@@ -217,9 +213,7 @@ const server = http.createServer(async (request, response) => {
         "Cache-Control": "no-store",
         "Content-Type": "application/javascript; charset=utf-8"
       });
-      // Only this dev server proxies /tracks/<media-url>; static hosting must not
-      // receive stream URLs, so the app probes it only when this flag is set.
-      response.end(buildRuntimeEnvScript(env, { NUVIO_LOCAL_TRACKS_ENDPOINT: true }));
+      response.end(buildRuntimeEnvScript(env));
       return;
     }
 
@@ -232,13 +226,13 @@ const server = http.createServer(async (request, response) => {
       return;
     }
 
-    if (isPrivatePath(requestUrl.pathname)) {
-      response.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      response.end("Not found");
+    let { invalid, filePath, fileStat } = await resolveRequestFile(requestUrl.pathname);
+
+    if (invalid) {
+      response.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      response.end("Bad request");
       return;
     }
-
-    let { filePath, fileStat } = await resolveRequestFile(requestUrl.pathname);
 
     if (fileStat?.isDirectory()) {
       filePath = path.join(filePath, "index.html");
@@ -278,24 +272,9 @@ server.listen(port, host, async () => {
       ? `Local media tracks endpoint: http://${localHost}:${port}/tracks/<media-url> -> 127.0.0.1:${mediaPort}`
       : "Local media tracks endpoint unavailable. Install/enable the media runtime to inspect internal tracks."
   );
-  const isVidaa = process.argv.includes("--vidaa");
-  if (isVidaa) {
-    console.log("\n=======================================================");
-    console.log("  Nuvio TV - VIDAA OS Testing Server Ready!");
-    console.log("=======================================================");
-    console.log("  To test on your Hisense U7Q / VIDAA TV:");
-    console.log("  1. Connect your TV to the same Wi-Fi / LAN network.");
-    console.log("  2. Open the TV Internet Browser (Globe icon in Apps).");
-    for (const lanUrl of getLanUrls()) {
-      console.log(`  3. Navigate to: ${lanUrl}?wrapper=vidaa`);
-    }
-    console.log("  4. Bookmark the page on your TV for 1-click access!");
-    console.log("=======================================================\n");
-  } else {
-    console.log(
-      "Use one of the URLs above if you want to test the app over http(s) during development."
-    );
-  }
+  console.log(
+    "Use one of the URLs above if you want to test the app over http(s) during development."
+  );
 });
 
 function stopMediaRuntime() {

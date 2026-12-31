@@ -129,8 +129,8 @@ async function requestTizenSubtitleTimeline({ path, url, trackNumber, trackOrdin
     const parsed = new URL(baseUrl);
     parsed.port = String(TIZEN_TX3G_PORT);
     endpoint = `${parsed.origin}${path}`;
-  } catch (_) {
-    throw new Error("Tizen subtitle service URL unavailable");
+  } catch (error) {
+    throw new Error("Tizen subtitle service URL unavailable", { cause: error });
   }
 
   const query = [`url=${encodeURIComponent(String(url || ""))}`];
@@ -197,11 +197,13 @@ async function requestTizenEmbeddedTextWindow({ url, trackOrdinal, startSeconds,
     payload = null;
   }
   if (!response.ok || payload?.returnValue === false) {
-    throw new Error(
+    const error = new Error(
       payload?.errorText ||
         payload?.errorCode ||
         `Tizen embedded text subtitle request failed with HTTP ${response.status}`
     );
+    error.errorCode = payload?.errorCode;
+    throw error;
   }
   return payload || {};
 }
@@ -238,7 +240,8 @@ export const localMediaEmbeddedSubtitleRepository = {
                 url: targetUrl,
                 trackNumber: hasTrackNumber ? targetTrack : undefined,
                 trackOrdinal: hasTrackOrdinal ? targetOrdinal : undefined
-              }
+              },
+              timeoutMs: REQUEST_TIMEOUT_MS
             }),
         REQUEST_TIMEOUT_MS
       );
@@ -317,7 +320,8 @@ export const localMediaEmbeddedSubtitleRepository = {
                 startSeconds: Math.max(0, Number(startSeconds) || 0),
                 endSeconds: Math.max(1, Number(endSeconds) || 0),
                 includeAssBody: Boolean(includeAssBody)
-              }
+              },
+              timeoutMs: REQUEST_TIMEOUT_MS
             }),
         REQUEST_TIMEOUT_MS
       );

@@ -2,12 +2,10 @@ import { ProfileManager } from "../../../core/profile/profileManager.js";
 import { LocalStore } from "../../../core/storage/localStore.js";
 import { EpisodeShuffleStore } from "../../../data/local/episodeShuffleStore.js";
 import { selectShuffleEpisode } from "../../../core/player/episodeShuffleSelection.js";
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
-import { getVidaaPlayerBackTarget } from "../../../platform/vidaa/vidaaBackNavigation.js";
 
 export function createPlayerScreenMethods21() {
-  const { PlayerController, Router, Environment, ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS, normalizeItemType, isSeriesItemType } = internals;
+  const { PlayerController, Router, ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS, normalizeItemType, isSeriesItemType } = internals;
 
   return {
     resolveNextEpisodeInfo() {
@@ -225,105 +223,123 @@ export function createPlayerScreenMethods21() {
         preferredSeason: preferredSeasonRaw != null && Number.isFinite(preferredSeason) && preferredSeason >= 0 ? preferredSeason : null
       };
     },
-    buildStreamRouteParamsForEpisode(episode = null) {
-      const itemType = normalizeItemType(this.params?.itemType || "movie");
-      const seriesItem = isSeriesItemType(itemType);
-      const targetEpisode = episode || null;
-      const title = this.params?.playerTitle || this.params?.itemTitle || this.params?.itemId || "Untitled";
-      const backdrop = this.params?.playerBackdropUrl || this.params?.backdrop || this.params?.poster || null;
-      const logo = this.params?.playerLogoUrl || this.params?.logo || null;
-      return {
-        itemId: this.params?.itemId || null,
-        itemType,
-        imdbId: this.params?.imdbId || null,
-        tmdbId: this.params?.tmdbId || this.params?.tmdb_id || null,
-        traktId: this.params?.traktId || this.params?.trakt_id || null,
-        returnToDetail: true,
-        fromDetailRoute: Boolean(this.params?.fromDetailRoute),
-        itemTitle: title,
-        itemSubtitle: seriesItem ? "" : this.params?.playerSubtitle || "",
-        year: this.params?.playerReleaseYear || this.params?.year || "",
-        backdrop,
-        poster: this.params?.poster || backdrop,
-        logo,
-        parentalWarnings: this.params?.parentalWarnings || null,
-        parentalGuide: this.params?.parentalGuide || null,
-        videoId: targetEpisode?.videoId || targetEpisode?.id || null,
-        season: targetEpisode?.season == null ? null : Number(targetEpisode.season),
-        episode: targetEpisode?.episode == null ? null : Number(targetEpisode.episode),
-        episodeTitle: seriesItem ? targetEpisode?.episodeTitle || targetEpisode?.title || "" : "",
-        episodes: Array.isArray(this.episodes) ? this.episodes : []
-      };
+    clearPlayerBackNavigationGuard() {
+      this.playerBackNavigationInProgress = false;
+      this.playerFallbackNavigationInFlight = false;
     },
-    navigateBackToStreamScreen({ forceDetail = false } = {}) {
+    navigateBackToStreamScreen({ forceDetail = false, forceSourceList = false } = {}) {
       if (this.playerBackNavigationInProgress) {
-        // The first Back already requested the browser pop that reveals the
-        // existing route. A duplicate Tizen key must not make FocusEngine call
-        // suppressNextPopstate(), otherwise it can swallow that traversal.
-        return "history";
+        if (Router.pendingHistoryReturn || Router.pendingPostPlayNavigation || this.playerFallbackNavigationInFlight) {
+          // The first Back already requested the browser pop or fallback route
+          // transition. A duplicate Tizen key must not make FocusEngine call
+          // suppressNextPopstate(), otherwise it can swallow that traversal.
+          return "history";
+        }
+        this.clearPlayerBackNavigationGuard();
       }
       this.playerBackNavigationInProgress = true;
-      this.releaseCurrentEngineFsStreamBestEffort("back-to-stream", {
-        removeTorrent: true,
-        deferRemoveMs: ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS
-      });
-      const streamParams = this.buildReturnStreamRouteParamsFromPlayer();
-      this.stopTrackingBeforeTeardown();
       try {
-        PlayerController.stop();
-      } catch (_) {
-        // Route cleanup will make a second best-effort stop if native teardown throws.
-      }
-      const shouldReturnToLibrary = !forceDetail && this.params?.returnToLibraryOnBack === true;
-      const shouldReturnToHome = !forceDetail && this.params?.returnToHomeOnBack === true;
-      const shouldReturnToStream = !shouldReturnToLibrary && !shouldReturnToHome && !forceDetail && this.shouldReturnToStreamOnBack();
-      const vidaaBackTarget = shouldReturnToStream && Environment.isVidaa() ? getVidaaPlayerBackTarget(Router.stack) : null;
-      if (
-        vidaaBackTarget &&
-        Router.popToExistingRoute?.(vidaaBackTarget.route, vidaaBackTarget.params, { allowSingleIntermediateRoute: true })
-      ) {
-        return "history";
-      }
-      const targetRoute = shouldReturnToHome
-        ? "home"
-        : shouldReturnToLibrary
-          ? "library"
-          : shouldReturnToStream
-            ? "stream"
-            : this.params?.itemId
-              ? "detail"
-              : "home";
-      const targetParams =
-        targetRoute === "library"
-          ? {}
-          : targetRoute === "stream"
-            ? streamParams
-            : targetRoute === "detail"
-              ? this.buildDetailRouteParamsFromPlayer()
-              : {};
+        try {
+          this.releaseCurrentEngineFsStreamBestEffort("back-to-stream", {
+            removeTorrent: true,
+            deferRemoveMs: ENGINEFS_NAVIGATION_CLEANUP_GRACE_MS
+          });
+        } catch (_) {
+          // Route cleanup will make a second best-effort release if needed.
+        }
+        const streamParams = this.buildReturnStreamRouteParamsFromPlayer();
+        try {
+          this.stopTrackingBeforeTeardown();
+        } catch (_) {
+          // Keep player exit working even if scrobble reporting throws.
+        }
+        try {
+          PlayerController.stop();
+        } catch (_) {
+          // Route cleanup will make a second best-effort stop if native teardown throws.
+        }
+        // Android onPlaybackErrorBack reopens the source list when the failed
+        // playback came from auto selection, which left no Stream entry behind.
+        const shouldReturnToSourceList = Boolean(
+          forceSourceList && this.params?.autoPlayNav && !forceDetail && (streamParams?.itemId || streamParams?.videoId)
+        );
+        const shouldReturnToLibrary = !forceDetail && !shouldReturnToSourceList && this.params?.returnToLibraryOnBack === true;
+        // Android: an auto-played movie opened from Continue Watching returns
+        // Home, because the transient Detail entry is not on the back stack.
+        const shouldReturnToHome =
+          !forceDetail &&
+          !shouldReturnToSourceList &&
+          (this.params?.returnToHomeOnBack === true ||
+            (this.params?.autoPlayNav === true &&
+              this.params?.streamRouteParams?.continueWatchingBackHome === true &&
+              !isSeriesItemType(normalizeItemType(this.params?.itemType || "movie"))));
+        const shouldReturnToStream =
+          !shouldReturnToLibrary && !shouldReturnToHome && !forceDetail && (shouldReturnToSourceList || this.shouldReturnToStreamOnBack());
+        const targetRoute = shouldReturnToHome
+          ? "home"
+          : shouldReturnToLibrary
+            ? "library"
+            : shouldReturnToStream
+              ? "stream"
+              : this.params?.itemId
+                ? "detail"
+                : "home";
+        const targetParams =
+          targetRoute === "library"
+            ? {}
+            : targetRoute === "stream"
+              ? shouldReturnToSourceList
+                ? { ...streamParams, manualSelection: true }
+                : streamParams
+              : targetRoute === "detail"
+                ? this.buildDetailRouteParamsFromPlayer()
+                : {};
 
-      // Android returns to the existing NavController destination with
-      // popBackStack(). Use the matching Web history/Router stack entry when it
-      // exists so the previous Sources/Library/Home/Detail screen is restored in
-      // place instead of being reconstructed with replaceHistory.
-      if (
-        Router.popToExistingRoute?.(targetRoute, targetParams, {
-          allowSingleIntermediateRoute: targetRoute === "detail"
-        })
-      ) {
-        return "history";
-      }
+        // Android returns to the existing NavController destination with
+        // popBackStack(). Use the matching Web history/Router stack entry when it
+        // exists so the previous Sources/Library/Home/Detail screen is restored in
+        // place instead of being reconstructed with replaceHistory.
+        if (
+          Router.popToExistingRoute?.(targetRoute, targetParams, {
+            allowSingleIntermediateRoute: targetRoute === "detail"
+          })
+        ) {
+          return "history";
+        }
 
-      // Keep a conservative fallback for direct-player and recovered sessions
-      // whose browser history no longer contains the expected destination.
-      // Router's back-navigation guard still protects this replacement from a
-      // late Tizen popstate without masking a legitimate history traversal.
-      void Router.navigate(targetRoute, targetParams, {
-        skipStackPush: true,
-        replaceHistory: true,
-        isBackNavigation: true
-      });
-      return true;
+        if (typeof Router.navigate !== "function") {
+          this.clearPlayerBackNavigationGuard();
+          return false;
+        }
+
+        // Keep a conservative fallback for direct-player and recovered sessions
+        // whose browser history no longer contains the expected destination.
+        // Router's back-navigation guard still protects this replacement from a
+        // late Tizen popstate without masking a legitimate history traversal.
+        this.playerFallbackNavigationInFlight = true;
+        void Promise.resolve(
+          Router.navigate(targetRoute, targetParams, {
+            skipStackPush: true,
+            replaceHistory: true,
+            isBackNavigation: true,
+            // The reopened source list replaces the failed player entry.
+            dropCurrentRoute: shouldReturnToSourceList
+          })
+        ).then(
+          () => {
+            this.playerFallbackNavigationInFlight = false;
+          },
+          (error) => {
+            this.clearPlayerBackNavigationGuard();
+            console.warn("Failed to navigate back from player", error);
+          }
+        );
+        return true;
+      } catch (error) {
+        this.clearPlayerBackNavigationGuard();
+        console.warn("Failed to navigate back from player", error);
+        return false;
+      }
     }
   };
 }

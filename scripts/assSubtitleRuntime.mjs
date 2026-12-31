@@ -17,7 +17,7 @@ export async function assSubtitleRuntimeSource(rootDir) {
   };
   replaceOnce(
     "  return dialogue;\n}",
-    "  applyAssSubtitlePlacement(dialogue, store);\n  store.actives.forEach((active) => applyAssSubtitlePlacement(active, store, dialogue));\n  return dialogue;\n}"
+    "  const placementBox = store.playerSubtitlePlacement ? store.box?.getBoundingClientRect?.() : null;\n  applyAssSubtitlePlacement(dialogue, store, null, placementBox);\n  store.actives.forEach((active) => applyAssSubtitlePlacement(active, store, dialogue, placementBox));\n  return dialogue;\n}"
   );
   replaceOnce(
     "  // addDialogue(dialogue) {",
@@ -25,10 +25,34 @@ export async function assSubtitleRuntimeSource(rootDir) {
     const previous = this.#store.playerSubtitlePlacement;
     if (previous && previous.viewportBottom === placement.viewportBottom && previous.overlayTop === placement.overlayTop && previous.userOffsetPx === placement.userOffsetPx) return;
     this.#store.playerSubtitlePlacement = placement;
-    this.#store.actives.forEach((dialogue) => applyAssSubtitlePlacement(dialogue, this.#store));
+    const placementBox = this.#store.box?.getBoundingClientRect?.() || null;
+    this.#store.actives.forEach((dialogue) => applyAssSubtitlePlacement(dialogue, this.#store, null, placementBox));
   }
 
   // addDialogue(dialogue) {`
+  );
+  // Some TVs serialize CSS decimals with the system language's comma ("50,9px").
+  // Registered numbers then break every calc() that reads them, styles read back
+  // through cssText lose their decimal lengths, and <use> drops its decimal size.
+  // Colors are not affected, so they stay registered and keep animating smoothly.
+  replaceOnce(
+    "if (window.CSS.registerProperty) {",
+    `const probeStyle = document.createElement("div").style;
+probeStyle.width = "0.5px";
+const decimalComma = probeStyle.width.includes(",");
+const useLength = (value) => (decimalComma ? Math.round(value) || 1 : value);
+if (window.CSS.registerProperty) {`
+  );
+  for (const tags of ["[...strokeTags, ...rotateTags, ...skewTags]", "scaleTags"]) {
+    const loop = `    ...${tags}.map((tag) => \`tag-\${tag}\`),\n  ].forEach((k) => {\n`;
+    replaceOnce(loop, `${loop}    if (decimalComma) return;\n`);
+  }
+  replaceOnce("['width', width * scaleX],", "['width', useLength(width * scaleX)],");
+  replaceOnce("['height', height * scaleY],", "['height', useLength(height * scaleY)],");
+  replaceOnce("$span.style.cssText = obj.cssText;", "cssText = obj.cssText + cssText;");
+  replaceOnce(
+    "node.style.cssText += `transform-origin:${tox}px ${toy}px;`;",
+    "node.style.transformOrigin = `${tox}px ${toy}px`;"
   );
   replaceOnce("export { ASS as default };", "globalThis.ASS = ASS;");
   return (

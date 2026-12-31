@@ -1,8 +1,7 @@
 import { saveReusableStreamLink } from "../../../core/streams/streamLinkReuse.js";
+import { hasClearKeys } from "../../../core/streams/clearKeys.js";
 import { streamProviderHeader } from "../../../core/streams/streamOrdering.js";
-/* eslint-disable no-unused-vars */
 import * as internals from "./streamScreen.js";
-import { readableStreamText } from "../../../core/streams/streamDisplayText.js";
 
 export function createStreamScreenMethods08() {
   const {
@@ -10,9 +9,8 @@ export function createStreamScreenMethods08() {
     contentTextDirection,
     getCachedAddonLogoDisplayUrl,
     hasFailedAddonLogo,
-    normalizeAddonLogoUrl,
     requestAddonLogo,
-    resolveAddonLogo,
+    resolveStreamLogo,
     Environment,
     WebOsLunaService,
     renderLoadingIndicator,
@@ -21,7 +19,6 @@ export function createStreamScreenMethods08() {
     escapeHtml,
     buildWebOsDlnaProtocolInfo,
     normalizeExternalLaunchFileName,
-    getAddonBadgeLabel,
     getStreamHeadline,
     getStreamDescriptionLines,
     renderStreamBadges,
@@ -74,6 +71,11 @@ export function createStreamScreenMethods08() {
     },
     async openStreamInNativePlayer(streamId) {
       if (!Environment.isWebOS() || !this.webOsNativePlayerAppId || !WebOsLunaService.isAvailable()) {
+        return;
+      }
+      const selectedStream = this.getFilteredStreams?.().find((stream) => stream.id === streamId) || this.getCurrentStreamCandidate?.();
+      if (hasClearKeys(selectedStream?.behaviorHints?.clearKeys || selectedStream?.raw?.behaviorHints?.clearKeys)) {
+        // The external LG player cannot be handed the ClearKey pairs.
         return;
       }
       if (this.nativePlayerPendingStreamId) {
@@ -164,6 +166,8 @@ export function createStreamScreenMethods08() {
         ScreenUtils.indexFocusables(this.container, ".focusable:not([hidden])");
         if (this.focusState?.zone === "filter") {
           this.applyFocus();
+        } else {
+          this.revealSourceChip();
         }
       }
       if (filterReset || !this.renderedStreamListStable || this.renderedStreamListStreams !== this.streams) {
@@ -180,8 +184,6 @@ export function createStreamScreenMethods08() {
       return true;
     },
     renderChip(name, selected, status) {
-      const label = name === "all" ? t("common.all", {}, "All") : name;
-      const readableLabel = readableStreamText(label, Environment);
       const chipStatus = String(status || "success");
       const classes = ["stream-route-chip", "focusable", selected ? "selected" : "", chipStatus !== "success" ? chipStatus : ""]
         .filter(Boolean)
@@ -190,7 +192,7 @@ export function createStreamScreenMethods08() {
       return `
           <button class="${classes}" data-action="setFilter" data-addon="${escapeHtml(name)}" aria-selected="${selected ? "true" : "false"}">
             ${spinner}
-            <span dir="${contentTextDirection(readableLabel)}">${escapeHtml(readableLabel)}</span>
+            <span dir="${contentTextDirection(name === "all" ? t("common.all", {}, "All") : name)}">${escapeHtml(name === "all" ? t("common.all", {}, "All") : name)}</span>
           </button>
         `;
     },
@@ -217,9 +219,7 @@ export function createStreamScreenMethods08() {
       const descriptionLines = getStreamDescriptionLines(stream);
       let addonIdentity = "";
       if (showAddonLogo) {
-        const addonName = stream.addonName || "Addon";
-        const readableAddonName = readableStreamText(addonName, Environment);
-        const addonLogoUrl = normalizeAddonLogoUrl(stream.addonLogo) || resolveAddonLogo(stream.addonName, this.addonLogoLookup);
+        const addonLogoUrl = resolveStreamLogo(stream, this.addonLogoLookup);
         const cachedAddonLogoUrl = getCachedAddonLogoDisplayUrl(addonLogoUrl);
         let displayAddonLogoUrl = cachedAddonLogoUrl || "";
         if (addonLogoUrl && !displayAddonLogoUrl && !hasFailedAddonLogo(addonLogoUrl)) {
@@ -228,19 +228,13 @@ export function createStreamScreenMethods08() {
             displayAddonLogoUrl = getCachedAddonLogoDisplayUrl(addonLogoUrl);
           }
         }
-        const addonBadgeLabel = escapeHtml(getAddonBadgeLabel(stream.addonName || ""));
-        // Tizen fast path: the old branch forced eager+sync decode on
-        // constrained runtimes (a decode storm mid-transition). Lazy+async
-        // everywhere: near-viewport logos still resolve immediately.
-        const addonLogoLoading = "lazy";
-        const addonLogoDecoding = "async";
         const addonBadge = displayAddonLogoUrl
-          ? `<img src="${escapeHtml(displayAddonLogoUrl)}" alt="${escapeHtml(readableAddonName)}" data-addon-logo="${escapeHtml(addonLogoUrl)}" decoding="${addonLogoDecoding}" loading="${addonLogoLoading}" referrerpolicy="no-referrer" /><span hidden>${addonBadgeLabel}</span>`
-          : `<span>${addonBadgeLabel}</span>`;
+          ? `<div class="stream-route-addon-badge"><img src="${escapeHtml(displayAddonLogoUrl)}" alt="" data-addon-logo="${escapeHtml(addonLogoUrl)}" decoding="async" loading="lazy" referrerpolicy="no-referrer" /></div>`
+          : "";
         addonIdentity = `
               <div class="stream-route-card-side">
-                <div class="stream-route-addon-badge">${addonBadge}</div>
-                <div class="stream-route-addon-name" dir="${contentTextDirection(readableAddonName)}">${escapeHtml(readableAddonName)}</div>
+                ${addonBadge}
+                <div class="stream-route-addon-name" dir="${contentTextDirection(stream.addonName || "Addon")}">${escapeHtml(stream.addonName || "Addon")}</div>
               </div>`;
       }
 

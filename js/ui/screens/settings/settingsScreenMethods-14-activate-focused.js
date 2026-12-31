@@ -1,5 +1,7 @@
-/* eslint-disable no-unused-vars */
+import { requestAppExit } from "../../navigation/appExit.js";
 import * as internals from "./settingsScreenContext.js";
+import { allowDpadRepeat } from "../../navigation/dpadRepeatThrottle.js";
+import { cancelReorder, confirmReorder, isReordering, moveReorderBy } from "../../components/reorderSession.js";
 
 export function createSettingsScreenMethods14() {
   const {
@@ -19,6 +21,11 @@ export function createSettingsScreenMethods14() {
       if (this.textDialog) {
         const current = this.container.querySelector(".focusable.focused");
         const action = current?.dataset?.textDialogAction || "";
+        if (current?.dataset?.textDialogPreset != null) {
+          this.applyTextDialogPreset(Number(current.dataset.textDialogPreset) || 0);
+          await this.render({ refreshModel: false });
+          return;
+        }
         if (action === "save") {
           await this.submitTextDialog();
           await this.render();
@@ -118,12 +125,43 @@ export function createSettingsScreenMethods14() {
       await action();
 
       if (Router.getCurrent() === "settings") {
-        await this.render({ refreshModel: !isSectionToggle });
+        await this.render({ refreshModel: !isSectionToggle, cacheOnly: role === "toggle" });
         this.focusZone = "content";
         this.applyFocus();
       }
     },
     async onKeyDown(event) {
+      if (isReordering(this.mdbReorderSession)) {
+        const reorderCode = Number(event?.keyCode || 0);
+        const session = this.mdbReorderSession;
+        const persist = () => {
+          const { MdbListSettingsStore } = internals;
+          MdbListSettingsStore.set({ ratingOrder: [...session.keys] });
+        };
+        if (reorderCode === 38 || reorderCode === 40) {
+          event?.preventDefault?.();
+          if (moveReorderBy(session, reorderCode === 38 ? -1 : 1)) {
+            persist();
+            this.contentFocusKey = `integration:mdblist:done:${session.movingKey}`;
+            await this.render();
+          }
+          return;
+        }
+        if (reorderCode === 37 || reorderCode === 39) {
+          event?.preventDefault?.();
+          return;
+        }
+        if (reorderCode === 13) {
+          event?.preventDefault?.();
+          event?.stopPropagation?.();
+          const movingKey = session.movingKey;
+          confirmReorder(session);
+          this.mdbReorderSession = null;
+          this.contentFocusKey = `integration:mdblist:reorder:${movingKey}`;
+          await this.render();
+          return;
+        }
+      }
       if (Platform.isBackEvent(event)) {
         event?.preventDefault?.();
         if (this.textDialog) {
@@ -141,8 +179,14 @@ export function createSettingsScreenMethods14() {
           await this.render({ refreshModel: false });
           return;
         }
+        // Android IntegrationSettingsContent: Back from a provider page returns to the list.
+        if (this.activeSection === "integration" && this.integrationView && this.integrationView !== "hub") {
+          this.actionMap.get("integration:back")?.();
+          await this.render({ refreshModel: false });
+          return;
+        }
         if (this.focusZone === "sidebar") {
-          Platform.exitApp();
+          requestAppExit();
         } else {
           await this.openSidebar();
         }
@@ -156,7 +200,18 @@ export function createSettingsScreenMethods14() {
         if ((code === 38 || code === 40) && !(activeField && this.textDialog.multiline)) {
           event?.preventDefault?.();
           const delta = code === 38 ? -1 : 1;
-          this.dialogFocusIndex = clamp(this.dialogFocusIndex + delta, 0, this.getTextDialogMaxFocusIndex());
+          this.dialogFocusIndex = clamp(
+            this.dialogFocusIndex + delta,
+            this.getTextDialogMinFocusIndex(),
+            this.getTextDialogMaxFocusIndex()
+          );
+          this.applyFocus();
+          return;
+        }
+        if ((code === 37 || code === 39) && this.dialogFocusIndex === -1) {
+          event?.preventDefault?.();
+          const last = this.textDialog.presets.length - 1;
+          this.textDialog.presetIndex = clamp((Number(this.textDialog.presetIndex) || 0) + (code === 37 ? -1 : 1), 0, last);
           this.applyFocus();
           return;
         }
@@ -183,6 +238,9 @@ export function createSettingsScreenMethods14() {
 
       if (this.optionDialog) {
         if (code === 38 || code === 40 || code === 37 || code === 39) {
+          if (!allowDpadRepeat(this, event)) {
+            return;
+          }
           event?.preventDefault?.();
           const count = this.optionDialog.options.length;
           const cols = Math.max(1, Number(this.optionDialog.optionColumns || 1));
@@ -206,6 +264,9 @@ export function createSettingsScreenMethods14() {
       }
 
       if (code === 38 || code === 40 || code === 37 || code === 39) {
+        if (!allowDpadRepeat(this, event)) {
+          return;
+        }
         event?.preventDefault?.();
 
         if (this.focusZone === "sidebar") {
@@ -326,6 +387,17 @@ export function createSettingsScreenMethods14() {
       await this.activateFocused();
     },
     consumeBackRequest() {
+      if (isReordering(this.mdbReorderSession)) {
+        const session = this.mdbReorderSession;
+        const movingKey = session.movingKey;
+        cancelReorder(session);
+        const { MdbListSettingsStore } = internals;
+        MdbListSettingsStore.set({ ratingOrder: [...session.keys] });
+        this.mdbReorderSession = null;
+        this.contentFocusKey = `integration:mdblist:reorder:${movingKey || session.keys[0] || ""}`;
+        void this.render();
+        return true;
+      }
       if (this.textDialog) {
         this.closeTextDialog();
         void this.render({ refreshModel: false });
@@ -341,8 +413,13 @@ export function createSettingsScreenMethods14() {
         void this.render({ refreshModel: false });
         return true;
       }
+      if (this.activeSection === "integration" && this.integrationView && this.integrationView !== "hub") {
+        this.actionMap.get("integration:back")?.();
+        void this.render({ refreshModel: false });
+        return true;
+      }
       if (this.focusZone === "sidebar") {
-        Platform.exitApp();
+        requestAppExit();
       } else {
         void this.openSidebar();
       }

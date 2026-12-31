@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./streamScreen.js";
 
 export function createStreamScreenMethods04() {
@@ -20,10 +19,26 @@ export function createStreamScreenMethods04() {
     mergeStreamItems,
     ensureAddonLogoImageProxyReady,
     preloadMatchedStreamBadgeImages,
-    sortStreamsByAddonOrder
+    sortStreamsByAddonOrder,
+    TizenStreamingServerResolver,
+    DirectDebridResolver
   } = internals;
 
   return {
+    // Android composes the source list, badges and logos included, only when the
+    // loading overlay is gone: a source that plays by itself never needs them.
+    warmPickerImages(streams = this.streams, badgeSettings = StreamBadgeSettingsStore.snapshot()) {
+      if (this.shouldRenderStreamLoadingOverlay()) {
+        this.pickerImagesDeferred = true;
+        return;
+      }
+      void Promise.all([
+        preloadMatchedStreamBadgeImages(streams, badgeSettings),
+        ...(badgeSettings.showAddonLogo === true ? [preloadAddonLogoImages(streams, this.addonLogoLookup)] : [])
+      ]).catch((error) => {
+        console.warn("Stream badge/logo warmup failed", error);
+      });
+    },
     async loadStreams({ preserveResults = false, forceRefresh = false } = {}) {
       this.streamLoadAbortController?.abort?.();
       const loadAbortController = typeof AbortController === "function" ? new AbortController() : null;
@@ -166,13 +181,20 @@ export function createStreamScreenMethods04() {
         // Android publishes the completed source group before badge/logo work.
         // Keep those image warmups off the critical path so a slow image or
         // proxy cannot delay the first usable stream card on Tizen.
-        void Promise.all([
-          preloadMatchedStreamBadgeImages(chunkStreams, badgeSettings),
-          ...(showAddonLogo ? [preloadAddonLogoImages(chunkStreams, this.addonLogoLookup)] : [])
-        ]).catch((error) => {
-          console.warn("Stream badge/logo warmup failed", error);
-        });
+        this.warmPickerImages(chunkStreams, badgeSettings);
         this.streams = mergeStreamItems(this.streams, chunkStreams);
+        if (this.p2pWarmUpToken !== token) {
+          // The player resolves torrents through debrid first; only those debrid
+          // cannot resolve use P2P, so only those start the service early.
+          const resolveContext = {
+            season: this.params?.season == null ? null : Number(this.params.season),
+            episode: this.params?.episode == null ? null : Number(this.params.episode)
+          };
+          const p2pOnlyStreams = chunkStreams.filter((stream) => !DirectDebridResolver.canResolveStream(stream, resolveContext));
+          if (TizenStreamingServerResolver.warmUpForStreams(p2pOnlyStreams)) {
+            this.p2pWarmUpToken = token;
+          }
+        }
         markSuccessfulSources(
           groups.map((group) => ({
             name: group?.addonName || "",
@@ -251,18 +273,13 @@ export function createStreamScreenMethods04() {
           return key && !existingKeys.has(key);
         });
         if (missingStreams.length) {
-          void Promise.all([
-            preloadMatchedStreamBadgeImages(missingStreams, badgeSettings),
-            ...(showAddonLogo ? [preloadAddonLogoImages(missingStreams, this.addonLogoLookup)] : [])
-          ]).catch((error) => {
-            console.warn("Stream badge/logo warmup failed", error);
-          });
+          this.warmPickerImages(missingStreams, badgeSettings);
           this.streams = mergeStreamItems(this.streams, missingStreams);
         }
         markSuccessfulSources(this.streams.map((stream) => stream.addonName));
         this.streams = sortStreamsByAddonOrder(this.streams, this.sourceChips);
         this.scheduleDebridPreparation();
-        if (this.streams.length && showAddonLogo) {
+        if (this.streams.length && showAddonLogo && !this.pickerImagesDeferred) {
           void preloadAddonLogoImages(this.streams, this.addonLogoLookup).catch((error) => {
             console.warn("Stream addon logo warmup failed", error);
           });
@@ -283,6 +300,9 @@ export function createStreamScreenMethods04() {
             const prefIdx = visibleStreams.findIndex((s) => String(s?.id || "") === preferred);
             if (prefIdx >= 0) {
               initialIndex = prefIdx;
+              // prefIdx already indexes the new list; do not remap it by the
+              // streams of the previous eager render.
+              this.renderedStreamFocusStreams = null;
             }
           }
           const rowIndex = clamp(initialIndex, 0, this.streams.length - 1);
@@ -299,18 +319,20 @@ export function createStreamScreenMethods04() {
         this.scheduleErrorChipCleanup();
         this.maybeAutoResumeStream({ allLoaded: true });
         this.maybeAutoPlayStream({ allLoaded: true });
-        if (!this.autoPlayLaunching && !this.autoPlayCountdown) {
-          // No automatic pick (none matched or nothing found): show the list.
-          this.endVidaaAutoPlaySelecting();
-        }
       } catch (error) {
         if (token !== this.loadToken) {
           return;
         }
         this.streamSearchCompleted = true;
         this.loading = false;
+        this.autoResumeAttempted = true;
         this.autoResumeUiActive = false;
-        this.vidaaAutoPlayUiActive = false;
+        this.directAutoPlayFlowEnabled = false;
+        this.directAutoPlayOverlayActive = false;
+        this.directAutoPlayMessage = "";
+        this.autoPlayAttempted = true;
+        this.cancelAutoPlaySelectionWait();
+        this.cancelAutoPlayHardTimeout();
         this.error = error?.message || "Failed to load streams.";
         this.sourceChips = this.sourceChips.map((chip) => (chip.status === "loading" ? { ...chip, status: "error" } : chip));
         this.requestRender();

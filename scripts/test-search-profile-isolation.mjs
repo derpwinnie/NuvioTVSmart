@@ -68,6 +68,33 @@ async function setup(platform = "browser") {
       }
     }
   };
+  for (const name of [
+    "Player",
+    "Settings",
+    "Trakt",
+    "SupportersContributors",
+    "Detail",
+    "Stream",
+    "Library",
+    "Calendar",
+    "Search",
+    "Discover",
+    "CastDetail",
+    "CatalogSeeAll",
+    "TmdbEntityBrowse",
+    "FolderDetail",
+    "Collections",
+    "CollectionEditor",
+    "WatchParty",
+    "DebugConsole",
+    "Plugin",
+    "Plugins",
+    "CatalogOrder",
+    "AddonOrder",
+    "LicensesAttributions"
+  ]) {
+    fixtures[`create${name}Route`] = () => emptyScreen;
+  }
   const bundle = await build({
     stdin: {
       resolveDir: process.cwd(),
@@ -93,7 +120,7 @@ async function setup(platform = "browser") {
             contents: (await readFile(path, "utf8")).replace(
               /import\s+(\{[^}]+\})\s+from\s+["']([^"']+)["'];/g,
               (statement, bindings, source) =>
-                /\/(?:searchScreen(?:Methods-[^/]+)?|searchCatalogTargets|launchDeepLink|router(?:Methods-[^/]+|State)?|routeStateStore|profileManager|searchHistoryStore|localStore)\.js$/.test(
+                /\/(?:searchScreen(?:Methods-[^/]+)?|searchCatalogTargets|homeUtils|launchDeepLink|router(?:Methods-[^/]+|State)?|routeStateStore|profileManager|searchHistoryStore|localStore)\.js$/.test(
                   source
                 )
                   ? statement
@@ -116,6 +143,25 @@ async function setup(platform = "browser") {
               export const PluginStore = { clearProfile() {} };
               export const HomeCatalogSettingsSyncService = { clearProfile() {} };
               export const cancelProfileSettingsCloudSync = () => {};
+              const profileStores = {};
+              export const createProfileScopedStore = ({ key, normalize = (value) => value }) => {
+                const bucket = () => profileStores[key] || (profileStores[key] = {});
+                const read = (profileId) => normalize(bucket()[String(profileId)] || {});
+                const write = (profileId, value) => {
+                  bucket()[String(profileId)] = value;
+                  return value;
+                };
+                return {
+                  get: () => read("1"),
+                  getForProfile: (profileId) => read(profileId),
+                  set: (partial) => write("1", { ...read("1"), ...partial }),
+                  setForProfile: (profileId, partial) =>
+                    write(profileId, { ...read(profileId), ...partial }),
+                  replaceForProfile: (profileId, value) => write(profileId, value),
+                  subscribe: () => () => {},
+                  clearProfileData: async (profileId) => delete bucket()[String(profileId)]
+                };
+              };
             `,
               loader: "js"
             })
@@ -159,6 +205,9 @@ async function setup(platform = "browser") {
   });
   vm.runInContext(bundle.outputFiles[0].text, context);
   const { Router, SearchScreen, ProfileManager, SearchHistoryStore } = context.subject;
+  // Search is a lazy route descriptor in production; this harness exports the
+  // real screen directly, so attach it instead of the empty mocked descriptor.
+  Router.routes.search = SearchScreen;
   const visible = () =>
     plain({
       query: SearchScreen.query,

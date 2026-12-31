@@ -1,11 +1,114 @@
-/* eslint-disable no-unused-vars */
+import { requestAppExit } from "./appExit.js";
 import * as internals from "./router.js";
+
+// A requested history traversal normally resolves in a few frames. If its
+// popstate never arrives, complete the Android-style return in place instead
+// of leaving every later Back blocked behind the pending state.
+const PENDING_NAVIGATION_FALLBACK_MS = 400;
+
+function getTimerApi() {
+  const schedule =
+    typeof globalThis?.setTimeout === "function"
+      ? globalThis.setTimeout
+      : typeof window?.setTimeout === "function"
+        ? window.setTimeout.bind(window)
+        : null;
+  const cancel =
+    typeof globalThis?.clearTimeout === "function"
+      ? globalThis.clearTimeout
+      : typeof window?.clearTimeout === "function"
+        ? window.clearTimeout.bind(window)
+        : null;
+  return { schedule, cancel };
+}
 
 export function createRouterMethods01() {
   const { Platform, RouteStateStore, NON_BACKSTACK_ROUTES, getStackEntryRoute, getStackEntryParams, resolvePendingHistoryReturnParams } =
     internals;
 
   return {
+    cancelPendingNavigationFallback() {
+      if (!this._pendingNavigationFallbackTimer) {
+        return;
+      }
+      const { cancel } = getTimerApi();
+      try {
+        cancel?.(this._pendingNavigationFallbackTimer);
+      } catch (_) {}
+      this._pendingNavigationFallbackTimer = null;
+    },
+    armPendingNavigationFallback(pending, kind) {
+      this.cancelPendingNavigationFallback();
+      const active = kind === "history" ? this.pendingHistoryReturn : this.pendingPostPlayNavigation;
+      const { schedule } = getTimerApi();
+      if (typeof schedule !== "function" || !pending || active !== pending) {
+        return;
+      }
+      this._pendingNavigationFallbackTimer = schedule(async () => {
+        this._pendingNavigationFallbackTimer = null;
+        const stillPending = kind === "history" ? this.pendingHistoryReturn : this.pendingPostPlayNavigation;
+        if (stillPending !== pending || this.current !== pending.sourceRoute) {
+          return;
+        }
+        try {
+          let targetParams = pending.params || {};
+          if (kind === "history") {
+            const state = window?.history?.state || null;
+            if (state?.route === pending.route && (await this.consumePendingHistoryReturn(state))) {
+              return;
+            }
+            this.pendingHistoryReturn = null;
+            if (this.current === pending.route) {
+              return;
+            }
+            // A lost traversal leaves browser state on the source route, so only
+            // the target's own state may contribute params. The stack entry is
+            // the Android back stack destination being restored; the pending
+            // params carry the live return fields and win over both.
+            targetParams = resolvePendingHistoryReturnParams(pending, state?.route === pending.route ? state : null, pending.stackEntry);
+            const targetStackIndex = Number.isInteger(pending.targetStackIndex) ? pending.targetStackIndex : -1;
+            if (
+              targetStackIndex >= 0 &&
+              this.stack.length === Number(pending.stackLength) &&
+              getStackEntryRoute(this.stack[targetStackIndex]) === pending.route
+            ) {
+              this.stack.splice(targetStackIndex);
+            }
+          } else {
+            const state = window?.history?.state || null;
+            if (state?.route === pending.expectedRoute && (await this.consumePendingPostPlayNavigation(state))) {
+              return;
+            }
+            this.pendingPostPlayNavigation = null;
+            // The browser never applied the traversal, so the entry Android's
+            // popUpTo keeps cannot be reached. Rewrite the Player entry as that
+            // route; the pending push then mounts the recommendation on top of
+            // it, leaving Back on the same root as the popUpTo would.
+            if (pending.expectedRoute && typeof window?.history?.replaceState === "function") {
+              window.history.replaceState(
+                {
+                  route: pending.expectedRoute,
+                  params: pending.expectedParams || {},
+                  previousRoute: null,
+                  stackDepth: this.stack.length - 1
+                },
+                ""
+              );
+            }
+          }
+          this.suppressNextPopstate?.();
+          await this.navigate(
+            pending.route,
+            targetParams,
+            kind === "postPlay"
+              ? pending.options || { skipStackPush: true, isBackNavigation: true }
+              : { skipStackPush: true, replaceHistory: true, isBackNavigation: true }
+          );
+        } catch (error) {
+          console.warn("Failed to complete pending navigation", pending.route, error);
+        }
+      }, PENDING_NAVIGATION_FALLBACK_MS);
+    },
     getRouteStateKey(routeName, params = {}) {
       const screen = this.routes[routeName];
       if (!screen?.getRouteStateKey) {
@@ -58,6 +161,7 @@ export function createRouterMethods01() {
       }
 
       this.pendingHistoryReturn = null;
+      this.cancelPendingNavigationFallback();
       // This history traversal is the transition we explicitly requested. Any
       // stale one-shot/timed suppression belongs to a previous event and must not
       // swallow the route that Android would have revealed with popBackStack().
@@ -114,18 +218,51 @@ export function createRouterMethods01() {
       if (!pending || this.current !== pending.sourceRoute) {
         return false;
       }
+      const completeInPlace = async (state = null) => {
+        this.cancelPendingNavigationFallback();
+        this.pendingHistoryReturn = null;
+        this.skipConsumeNextPopstate = false;
+        if (this.current !== pending.sourceRoute || !this.routes[pending.route]) {
+          return false;
+        }
+        const targetStackIndex = Number.isInteger(pending.targetStackIndex) ? pending.targetStackIndex : -1;
+        if (
+          targetStackIndex >= 0 &&
+          this.stack.length === Number(pending.stackLength) &&
+          getStackEntryRoute(this.stack[targetStackIndex]) === pending.route
+        ) {
+          this.stack.splice(targetStackIndex);
+        }
+        this.suppressNextPopstate?.();
+        await this.navigate(
+          pending.route,
+          resolvePendingHistoryReturnParams(pending, state?.route === pending.route ? state : null, pending.stackEntry),
+          {
+            skipStackPush: true,
+            replaceHistory: true,
+            isBackNavigation: true
+          }
+        );
+        return true;
+      };
       const state = window?.history?.state || null;
       if (state?.route !== pending.sourceRoute) {
-        // The browser moved but its popstate was lost.
-        return this.consumePendingHistoryReturn(state);
+        // The browser moved but its popstate was lost, or history drifted.
+        const consumed = await this.consumePendingHistoryReturn(state);
+        return consumed ? true : completeInPlace(state);
       }
       const historySteps = this.stack.length - pending.targetStackIndex;
       if (this.stack.length !== Number(pending.stackLength) || historySteps < 1) {
-        this.pendingHistoryReturn = null;
-        return false;
+        return completeInPlace();
       }
-      window.history.go(-historySteps);
-      return true;
+      try {
+        window.history.go(-historySteps);
+        this.armPendingNavigationFallback(pending, "history");
+        return true;
+      } catch (error) {
+        console.warn("Failed to resume pending history return", pending.route, error);
+        return completeInPlace();
+      }
     },
     restoreCurrentHistoryState(previousState = null) {
       if (!window?.history) {
@@ -139,9 +276,12 @@ export function createRouterMethods01() {
           ? previousState.previousRoute || null
           : previousState?.route === this.current
             ? null
-            : previousState?.route || null
+            : previousState?.route || null,
+        stackDepth: this.stack.length
       };
-      if (previousState?.route === currentState.route && typeof window.history.replaceState === "function") {
+      // Two consecutive movies share the route but are separate visits.
+      const isEarlierVisit = previousState?.stackDepth < currentState.stackDepth;
+      if (previousState?.route === currentState.route && !isEarlierVisit && typeof window.history.replaceState === "function") {
         // The browser already points at this route. Replace only the params so a
         // duplicate popstate does not append another identical history entry.
         window.history.replaceState(currentState, "");
@@ -189,6 +329,11 @@ export function createRouterMethods01() {
           // sidebar.
           return;
         }
+        if (this._historyBackFallbackTimer && state?.route === this.current && state.stackDepth === this.stack.length) {
+          // This is the visit already on screen, restored earlier by the Back
+          // fallback. The armed fallback completes the Back still in progress.
+          return;
+        }
         const shouldSkipConsume = Boolean(this.skipConsumeNextPopstate);
         this.skipConsumeNextPopstate = false;
         const currentScreen = this.getCurrentScreen();
@@ -205,14 +350,15 @@ export function createRouterMethods01() {
           return;
         }
         if (this.current === "home" && (!state?.route || NON_BACKSTACK_ROUTES.has(state.route))) {
-          Platform.exitApp();
+          requestAppExit();
           return;
         }
         if (state?.route && this.routes[state.route]) {
           await this.navigate(state.route, state.params || {}, {
             fromHistory: true,
             skipStackPush: true,
-            isBackNavigation: true
+            isBackNavigation: true,
+            stackDepth: state.stackDepth
           });
           return;
         }
@@ -308,7 +454,7 @@ export function createRouterMethods01() {
         return false;
       }
 
-      this.pendingHistoryReturn = {
+      const pending = {
         route: targetRoute,
         params: fallbackParams && typeof fallbackParams === "object" ? fallbackParams : {},
         sourceRoute: this.current,
@@ -317,6 +463,7 @@ export function createRouterMethods01() {
         targetStackIndex,
         requestedAt: Date.now()
       };
+      this.pendingHistoryReturn = pending;
 
       try {
         if (historySteps === 1) {
@@ -324,8 +471,10 @@ export function createRouterMethods01() {
         } else {
           window.history.go(-historySteps);
         }
+        this.armPendingNavigationFallback(pending, "history");
         return true;
       } catch (error) {
+        this.cancelPendingNavigationFallback();
         this.pendingHistoryReturn = null;
         console.warn("Failed to return to existing route", targetRoute, error);
         return false;

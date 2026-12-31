@@ -1,3 +1,4 @@
+import { hasVidaaRuntime } from "../../platform/vidaa/companion.js";
 import { Platform } from "../../platform/index.js";
 import { TizenCapabilities } from "../../platform/tizen/tizenCapabilities.js";
 
@@ -106,6 +107,16 @@ export function getPluginCapabilitySnapshot() {
     });
   }
 
+  if (platform === "vidaa") {
+    const packaged = hasVidaaRuntime();
+    return {
+      ...snapshotFields(platform, PLUGIN_QUOTAS.limited, {
+        appSupported: true, normalAddonsSupported: true, candidate: packaged,
+        reason: packaged ? "Waiting for VIDAA runtime handshake" : "VIDAA service unavailable"
+      }),
+      precheckPassed: packaged, pluginServicePackaged: packaged
+    };
+  }
   if (platform === "tizen") {
     const capabilities = TizenCapabilities.get();
     const tizenVersion = parseVersion(capabilities.tizenVersion);
@@ -161,7 +172,7 @@ export function getPluginCapabilitySnapshot() {
         ...snapshotFields(platform, PLUGIN_QUOTAS.limited, {
           appSupported: false,
           normalAddonsSupported: false,
-          reason: "LG webOS 5.0 is the minimum packaged app version"
+          reason: "Plugin execution requires LG webOS 5.0"
         }),
         webOsMajorVersion: version,
         precheckPassed: false,
@@ -196,23 +207,10 @@ export function getPluginCapabilitySnapshot() {
     };
   }
 
-  if (platform === "vidaa") {
-    return {
-      ...snapshotFields(platform, PLUGIN_QUOTAS.modern, {
-        appSupported: true,
-        normalAddonsSupported: true,
-        candidate: true,
-        reason: "VIDAA OS runtime ready"
-      }),
-      precheckPassed: true,
-      pluginServicePackaged: true
-    };
-  }
-
   return {
     ...snapshotFields(platform, PLUGIN_QUOTAS.modern, {
-      appSupported: false,
-      normalAddonsSupported: false,
+      appSupported: platform === "vega",
+      normalAddonsSupported: platform === "vega",
       candidate: true,
       reason: "Waiting for the plugin runtime handshake"
     }),

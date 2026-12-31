@@ -237,18 +237,31 @@
   padding-bottom: 16px;
 }
 
+.library-type-section + .library-type-section {
+  margin-top: 48px;
+}
+
+.library-type-section-title {
+  margin: 0 0 24px;
+  padding: 0 4px;
+  font-size: 40px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-color);
+}
+
 .library-grid {
   display: grid;
-  /* Android TV uses GridCells.Adaptive(minSize = 126.dp): keep the poster
-     minimum, then distribute the remaining row width across the columns. */
-  grid-template-columns: repeat(auto-fill, minmax(var(--library-poster-width, 252px), 1fr));
+  /* Android TV uses GridCells.Adaptive(minSize = card width): the columns share
+     the remaining row width, while each card keeps the width from settings. */
+  grid-template-columns: repeat(auto-fill, minmax(var(--home-poster-width, 252px), 1fr));
   grid-gap: 32px 24px; /* Legacy Chromium/Tizen 5 fallback; Android spacing is 16/12dp. */
   gap: 32px 24px;
   align-content: start;
 }
 
 .library-grid-card {
-  width: 100%;
+  width: var(--home-poster-width, 252px);
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -283,8 +296,19 @@
   width: 100%;
   height: auto;
   aspect-ratio: 2 / 3;
-  border-radius: var(--library-poster-radius, 24px);
+  border-radius: var(--home-poster-radius, 24px);
   background: var(--card-bg);
+}
+
+/* Landscape Poster Mode: Android fills the column with a 1.78:1 card. */
+.library-grid-landscape .library-grid-card {
+  width: 100%;
+}
+
+.library-grid.library-grid-landscape .library-grid-poster {
+  height: 0;
+  aspect-ratio: auto;
+  padding-bottom: 56.18%;
 }
 
 /* Absolutely positioned because Tizen 5's aspect-ratio fallback leaves the
@@ -364,6 +388,29 @@
 .title-watched-badge-svg {
   width: 28px;
   height: 28px;
+  display: block;
+}
+
+.title-library-badge {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 4;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--player-accent-gradient, var(--secondary-color));
+  color: var(--on-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 14px 24px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+}
+
+.title-library-badge-svg {
+  width: 24px;
+  height: 24px;
   display: block;
 }
 
@@ -453,7 +500,7 @@
 }
 
 .library-dialog {
-  width: min(1240px, calc(100vw - 96px));
+  width: min(878px, calc(100vw - 96px));
   max-height: min(88vh, 1520px);
   overflow-y: auto;
   border-radius: 32px;

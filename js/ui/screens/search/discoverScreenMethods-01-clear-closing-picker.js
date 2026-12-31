@@ -1,12 +1,11 @@
-import { customPosterForItem, posterFallbackAttributes } from "../../../core/poster/customPoster.js";
-/* eslint-disable no-unused-vars */
+import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
+import { posterFallbackAttributes } from "../../../core/poster/customPoster.js";
+import { posterGridArtwork, renderPosterGridLogo } from "../../components/posterGrid.js";
 import * as internals from "./discoverScreen.js";
-import { isVidaaNavigationBusy } from "../../navigation/vidaaNavigationActivity.js";
 
 export function createDiscoverScreenMethods01() {
   const {
     Router,
-    Platform,
     ScreenUtils,
     addonRepository,
     watchedItemsRepository,
@@ -14,16 +13,18 @@ export function createDiscoverScreenMethods01() {
     LayoutPreferences,
     buildWatchedTitleIdSet,
     isTitleItemWatched,
+    renderTitleStatusBadge,
     renderTitleWatchedBadge,
+    updateRenderedTitleBadges,
     getSidebarProfileState,
     renderLoadingIndicator,
     catalogSkipStep,
     catalogSupportsExtra,
     PICKER_MENU_EXIT_MS,
     formatAddonTypeLabel,
+    formatGenreLabel,
     escapeHtml,
-    t,
-    extractReleaseYear
+    t
   } = internals;
   const DISCOVER_ITEM_WINDOW_SIZE = 40;
   const DISCOVER_ITEM_WINDOW_AHEAD = 8;
@@ -55,10 +56,6 @@ export function createDiscoverScreenMethods01() {
       }, PICKER_MENU_EXIT_MS);
     },
     cancelScheduledRender() {
-      if (this.vidaaDiscoverRenderTimer) {
-        clearTimeout(this.vidaaDiscoverRenderTimer);
-        this.vidaaDiscoverRenderTimer = null;
-      }
       if (this.renderFrame) {
         cancelAnimationFrame(this.renderFrame);
         this.renderFrame = null;
@@ -66,15 +63,6 @@ export function createDiscoverScreenMethods01() {
     },
     requestRender() {
       if (!this.container || Router.getCurrent() !== "discover") {
-        return;
-      }
-      if (this.isVidaaDiscoverLoadingBusy() && this.container.querySelector(".seeall-card")) {
-        if (!this.vidaaDiscoverRenderTimer) {
-          this.vidaaDiscoverRenderTimer = setTimeout(() => {
-            this.vidaaDiscoverRenderTimer = null;
-            this.requestRender();
-          }, 60);
-        }
         return;
       }
       if (this.renderFrame) {
@@ -85,19 +73,11 @@ export function createDiscoverScreenMethods01() {
         if (!this.container || Router.getCurrent() !== "discover") {
           return;
         }
-        if (this.isVidaaDiscoverLoadingBusy() && this.container.querySelector(".seeall-card")) {
-          this.requestRender();
-          return;
-        }
         this.render();
       });
     },
-    isVidaaDiscoverLoadingBusy() {
-      if (!Platform.isVidaa()) return false;
-      const scroller = this.getContentScroller();
-      return Boolean(isVidaaNavigationBusy() || this.discoverVerticalFastScrollState || this.scrollAnimations?.get(scroller)?.y);
-    },
     async refreshWatchedTitleIds(items = this.items) {
+      const refreshToken = (this.watchedRefreshToken = (this.watchedRefreshToken || 0) + 1);
       const watchedItems = await watchedItemsRepository.getAll(5000).catch(() => []);
       const projectedItems = await watchedTitleStateRepository
         .getTitleWatchedItems(Array.isArray(items) ? items : [], {
@@ -105,7 +85,14 @@ export function createDiscoverScreenMethods01() {
           limit: 5000
         })
         .catch(() => watchedItems);
+      // The first page may arrive before the history: the newest refresh knows more titles.
+      if (refreshToken !== this.watchedRefreshToken) {
+        return;
+      }
       this.watchedTitleIds = buildWatchedTitleIdSet(projectedItems);
+    },
+    updateRenderedWatchedBadges() {
+      updateRenderedTitleBadges(this.container, this.items, this.watchedTitleIds);
     },
     getRouteStateKey() {
       return "discover";
@@ -159,7 +146,8 @@ export function createDiscoverScreenMethods01() {
       this.sidebarExpanded = Boolean(this.layoutPrefs?.modernSidebar && snapshot.sidebarExpanded);
       this.sidebarFocusIndex = Number(snapshot.sidebarFocusIndex || 0);
       this.pillIconOnly = Boolean(snapshot.pillIconOnly);
-      this.loading = false;
+      // The screen was left before its first page arrived: load it again.
+      this.loading = !this.items.length && this.hasMore;
       this.updateCatalogOptions();
       this.pendingRestoreFocus = true;
       this.preserveViewportOnNextRender = false;
@@ -237,18 +225,23 @@ export function createDiscoverScreenMethods01() {
         this.sidebarProfile = profile;
       });
 
+      // Android watches the history next to the content load: a slow tracking service
+      // only delays the badges.
+      if (!hasRestoredRouteState) {
+        this.watchedTitleIds = new Set();
+      }
+      const watchedTitleIdsPromise = this.refreshWatchedTitleIds();
       void (async () => {
         try {
-          await this.refreshWatchedTitleIds();
-          if (routeLoadToken !== this.loadToken || Router.getCurrent() !== "discover") {
+          if (!hasRestoredRouteState || this.loading) {
+            await this.loadCatalogsAndContent();
             return;
           }
-          if (hasRestoredRouteState) {
+          await watchedTitleIdsPromise;
+          if (routeLoadToken === this.loadToken && Router.getCurrent() === "discover") {
             this.suppressInitialLoadingRenders = false;
             this.requestRender();
-            return;
           }
-          await this.loadCatalogsAndContent();
         } catch (err) {
           if (routeLoadToken !== this.loadToken || Router.getCurrent() !== "discover") {
             return;
@@ -271,16 +264,19 @@ export function createDiscoverScreenMethods01() {
       this.catalogs = [];
       addons.forEach((addon) => {
         addon.catalogs.forEach((catalog) => {
-          // Only skip catalogs that REQUIRE a search query (truly search-only).
-          // Catalogs that merely support optional search are still browsable and
-          // belong in Discover (e.g. some addons declare an optional search extra).
-          const isSearchOnly = (catalog.extra || []).some(
-            (extra) =>
-              String(extra?.name || "")
-                .trim()
-                .toLowerCase() === "search" && Boolean(extra?.isRequired)
-          );
-          if (isSearchOnly) return;
+          // Skip catalogs that require an extra parameter Discover cannot supply
+          // (such as search, calendarVideosIds, or similar). Discover only supplies
+          // genre and skip extras, while catalogs with optional extras remain browsable.
+          const hasUnsupportedRequiredExtra = (catalog.extra || []).some((extra) => {
+            if (!extra?.isRequired) {
+              return false;
+            }
+            const extraName = String(extra?.name || "")
+              .trim()
+              .toLowerCase();
+            return extraName !== "genre" && extraName !== "skip";
+          });
+          if (hasUnsupportedRequiredExtra) return;
           const type = String(catalog.apiType || "").trim();
           if (!type) return;
           this.catalogs.push({
@@ -334,11 +330,19 @@ export function createDiscoverScreenMethods01() {
       return this.catalogOptions.find((entry) => entry.key === this.selectedCatalogKey) || null;
     },
     getDiscoverContextLabel(selectedCatalog = null) {
-      return selectedCatalog
-        ? `${selectedCatalog.addonName || "Addon"} • ${formatAddonTypeLabel(selectedCatalog.type)}`
-        : "Choose a catalog to start browsing";
+      if (!selectedCatalog) {
+        return "";
+      }
+      const segments = [selectedCatalog.addonName || "Addon"];
+      if (this.layoutPrefs?.catalogTypeSuffixEnabled !== false) {
+        segments.push(formatAddonTypeLabel(selectedCatalog.type));
+      }
+      if (this.selectedGenre && this.selectedGenre !== "Default") {
+        segments.push(formatGenreLabel(this.selectedGenre));
+      }
+      return segments.join(" • ");
     },
-    renderDiscoverCards(selectedCatalog = null) {
+    renderDiscoverCards(selectedCatalog = null, startIndex = 0) {
       // Tizen fast path: paged catalogs accumulate hundreds of items across
       // loads. Render bounded windows and expand as focus or scrolling nears
       // the current end. Finite sets render fully.
@@ -353,43 +357,45 @@ export function createDiscoverScreenMethods01() {
           : allItems;
       return renderItems.length
         ? renderItems
-            .map((item) => customPosterForItem(item, "search"))
-            .map(
-              (item, index) => `
-                  <article class="discover-card seeall-card focusable"
+            .slice(startIndex)
+            .map((sourceItem, offset) => {
+              const { item, forced, shapeClass, image, logo } = posterGridArtwork(sourceItem, "search", this.layoutPrefs);
+              return `
+                  <article class="discover-card seeall-card focusable${shapeClass}"
                             data-action="openDetail"
-                            data-item-id="${item.id || ""}"
-                            data-item-type="${item.type || selectedCatalog?.type || "movie"}"
-                            data-item-title="${item.name || "Untitled"}"
+                            data-item-id="${escapeHtml(item.id || "")}"
+                            data-item-type="${escapeHtml(item.type || selectedCatalog?.type || "movie")}"
+                            data-item-title="${escapeHtml(item.name || "Untitled")}"
                             data-poster-src="${escapeHtml(item.poster || "")}"
                             data-backdrop-src="${escapeHtml(item.background || item.backdrop || "")}"
+                            data-logo-src="${escapeHtml(item.logo || "")}"
                             data-addon-base-url="${escapeHtml(selectedCatalog?.addonBaseUrl || item.addonBaseUrl || "")}"
                             data-addon-id="${escapeHtml(selectedCatalog?.addonId || item.addonId || "")}"
                             data-addon-name="${escapeHtml(selectedCatalog?.addonName || item.addonName || "")}"
                             data-catalog-type="${escapeHtml(selectedCatalog?.type || item.catalogType || "")}"
-                            data-focus-key="item:${item.id || index}"
-                            data-item-index="${index}">
+                            data-focus-key="${escapeHtml(`item:${item.id || startIndex + offset}`)}"
+                            data-item-index="${startIndex + offset}">
                      <div class="seeall-card-poster-wrap">
                        ${
-                         item.poster
-                           ? `<img class="seeall-card-poster-image" ${posterFallbackAttributes(item)} data-src="${escapeHtml(item.poster)}" alt="" loading="lazy" decoding="async" />`
+                         image
+                           ? `<img class="seeall-card-poster-image" ${posterFallbackAttributes(item, forced)} data-src="${escapeHtml(image)}" alt="" loading="lazy" decoding="async" />`
                            : `<div class="seeall-card-poster placeholder"></div>`
                        }
-                       ${isTitleItemWatched(item, this.watchedTitleIds) ? renderTitleWatchedBadge() : ""}
+                       ${renderPosterGridLogo(escapeHtml(logo))}
+                       ${
+                         typeof renderTitleStatusBadge === "function"
+                           ? renderTitleStatusBadge(item, this.watchedTitleIds)
+                           : isTitleItemWatched(item, this.watchedTitleIds)
+                             ? renderTitleWatchedBadge()
+                             : ""
+                       }
                      </div>
-                     ${
-                       this.layoutPrefs?.posterLabelsEnabled !== false
-                         ? `
-                       <div class="seeall-card-title">${escapeHtml(item.name || "Untitled")}</div>
-                       <div class="seeall-card-year">${escapeHtml(extractReleaseYear(item))}</div>
-                     `
-                         : ""
-                     }
+                     <div class="seeall-card-title" dir="${contentTextDirection(item.name)}">${escapeHtml(item.name || "Untitled")}</div>
                    </article>
-                 `
-            )
+                 `;
+            })
             .join("")
-        : `<div class="seeall-empty">${escapeHtml(t("catalog_see_all_empty_title", {}, "No items available"))}</div>`;
+        : "";
     },
     maybeExpandRenderedItems(index) {
       if (!this.hasMore || !ScreenUtils.shouldSkipRouteEnter(this)) {
@@ -412,14 +418,33 @@ export function createDiscoverScreenMethods01() {
       return true;
     },
     renderDiscoverLoadingMarkup() {
-      return this.loading
-        ? `
+      if (this.loading) {
+        return `
             <div class="seeall-loading">
               ${renderLoadingIndicator()}
               <span>${escapeHtml(t("discover_loading", {}, "Loading..."))}</span>
             </div>
-          `
-        : "";
+          `;
+      }
+      if (this.items.length) {
+        return "";
+      }
+      const [title, subtitle] = this.getSelectedCatalog()
+        ? [
+            t("discover_empty_no_content_title", {}, "No content found"),
+            t("discover_empty_no_content_subtitle", {}, "Try a different genre or catalog")
+          ]
+        : [
+            t("discover_empty_no_catalog_title", {}, "Select a catalog"),
+            t("discover_empty_no_catalog_subtitle", {}, "Choose a discover catalog to browse")
+          ];
+      return `
+            <div class="search-empty-state">
+              <span class="search-empty-icon material-icons" aria-hidden="true">search</span>
+              <h2>${escapeHtml(title)}</h2>
+              <p>${escapeHtml(subtitle)}</p>
+            </div>
+          `;
     }
   };
 }

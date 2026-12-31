@@ -20,49 +20,26 @@ export function normalizeSupporterMembers(rawMembers) {
     .filter(Boolean);
 }
 
+// Android GitHubContributorsRepository: the server's order, one card per account.
 export function normalizeContributors(rawContributors) {
   if (!Array.isArray(rawContributors)) return [];
 
+  const seenIds = new Set();
   return rawContributors
-    .map((contributor, index) => {
-      const name = String(contributor?.name || "").trim();
-      const totalContributions = Number(contributor?.total || 0);
-      if (!name || totalContributions <= 0) return null;
-
-      const rawProfile = typeof contributor?.profile === "string" ? contributor.profile : "";
-      const profileUrl = rawProfile.trim() ? rawProfile : null;
-      const profileParts = String(profileUrl || "").split("/");
-      const githubLogin = profileParts[profileParts.length - 1] || null;
-      const rawAvatar = typeof contributor?.avatar === "string" ? contributor.avatar : "";
+    .map((contributor) => {
+      const login = String(contributor?.login || "").trim();
+      const id = String(contributor?.id || "").trim() || login;
+      if (!login || !(Number(contributor?.contributions) > 0) || seenIds.has(id)) return null;
+      seenIds.add(id);
       return {
-        id: profileUrl || `${name}|${index}`,
-        name,
-        githubLogin,
-        avatarUrl: rawAvatar.trim() ? rawAvatar : null,
-        profileUrl,
-        totalContributions,
-        tvContributions: Number(contributor?.tv || 0),
-        mobileContributions: Number(contributor?.mobile || 0),
-        webContributions: Number(contributor?.web || 0)
+        id,
+        name: login,
+        githubLogin: login,
+        avatarUrl: String(contributor?.avatarUrl || "").trim() || null,
+        profileUrl: String(contributor?.profileUrl || "").trim() || null
       };
     })
-    .filter(Boolean)
-    .sort(
-      (left, right) =>
-        right.totalContributions - left.totalContributions ||
-        right.tvContributions - left.tvContributions ||
-        right.mobileContributions - left.mobileContributions ||
-        right.webContributions - left.webContributions ||
-        compareNames(left.name, right.name)
-    );
-}
-
-function compareNames(leftName, rightName) {
-  const left = leftName.toLowerCase();
-  const right = rightName.toLowerCase();
-  if (left < right) return -1;
-  if (left > right) return 1;
-  return 0;
+    .filter(Boolean);
 }
 
 export function parseSponsorNames(rawNames) {

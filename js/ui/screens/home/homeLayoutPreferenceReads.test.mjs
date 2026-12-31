@@ -21,18 +21,27 @@ function cardStubs(onRead) {
     customPosterUrlPattern: "https://posters.example/{imdb_id}",
     customPosterEnabledScreens: ["home", "continue_watching"]
   };
+  const LayoutPreferences = {
+    get() {
+      onRead();
+      return { ...prefs };
+    }
+  };
   return {
-    LayoutPreferences: {
-      get() {
-        onRead();
-        return { ...prefs };
-      }
-    },
+    LayoutPreferences,
+    // Like the real badge, it reads the preferences only when the setting is not passed (#2641).
+    renderTitleStatusBadge: (
+      _item,
+      _watched,
+      enabled = LayoutPreferences.get().showLibraryBadge
+    ) => (enabled ? "library-badge" : ""),
     Router: { getCurrent: () => "home" },
     isCollectionFolderItem: () => false,
+    posterShape: (_item, landscape) => (landscape ? "landscape" : "poster"),
     normalizeCatalogItem: (item) => item,
     firstNonEmpty: (...values) => values.find(Boolean) || "",
     buildPosterSubtitle: () => "",
+    cardSizedTmdbBackdropUrl: (value) => value,
     normalizeTmdbBackdropUrl: (value) => value,
     normalizeTmdbPosterUrl: (value) => value,
     isTitleItemWatched: () => false,
@@ -42,7 +51,12 @@ function cardStubs(onRead) {
     buildLazyImageAttributes: (src, { defer = false } = {}) =>
       defer ? `data-src="${src}"` : `src="${src}"`,
     getTvRuntimePerformanceProfile: () => ({ isTvRuntime: false, isPerformanceConstrained: false }),
-    buildModernRowKey: (row) => String(row?.catalogId || "row")
+    buildModernRowKey: (row) => String(row?.catalogId || "row"),
+    isMediaServerResumeRow: () => false,
+    Platform: { isTizen: () => false, isWebOS: () => false, isTv: () => false },
+    uniqueNonEmptyValues: (values) => Array.from(new Set(values.filter(Boolean))),
+    encodeHeroBackdropFallbacks: (sources) => sources.map(encodeURIComponent).join("|"),
+    buildImageFallbackErrorHandler: () => ""
   };
 }
 
@@ -152,6 +166,7 @@ test("a modern pagination chunk reads layout preferences once per append", async
   const context = vm.createContext({
     ...stubs,
     console,
+    posterLabelsEnabledForLayout: () => true,
     setTimeout: (callback) => {
       callback();
       return 1;

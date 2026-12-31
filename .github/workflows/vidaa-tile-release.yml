@@ -18,7 +18,6 @@ on:
     paths:
       - "tools/vidaa-tile/**"
       - "scripts/build-vidaa-tile.mjs"
-      - "tests/test-vidaa-tile-*.mjs"
       - ".github/workflows/vidaa-tile-release.yml"
 
 permissions:
@@ -34,7 +33,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run test:vidaa:tile
+      - run: npm ci
+        working-directory: tools/vidaa-tile
+      - run: npm test
+        working-directory: tools/vidaa-tile
 
   build:
     needs: test
@@ -54,6 +56,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm ci
+        working-directory: tools/vidaa-tile
       - run: node scripts/build-vidaa-tile.mjs
       # Smoke test: the built program starts, prints its help, and its bundled
       # mqtt library loads and builds a CONNECT packet (help alone never loads it).
@@ -91,6 +95,6 @@ jobs:
           gh release create "$tag" out/* \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
-            --latest \
+            --latest=false \
             --title "VIDAA tile tool ${tag#vidaa-tile-}" \
             --notes "Download the file for your computer and double-click it. The dashboard opens in your browser. Windows: nuvio-vidaa-tile-windows-x64.exe. Mac: arm64 for M-series, x64 for Intel (first launch: System Settings → Privacy & Security → Open Anyway). Linux: chmod +x, then run it."

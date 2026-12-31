@@ -4,6 +4,10 @@ import vm from "node:vm";
 import { build } from "esbuild";
 import { streamProviderHeader } from "../js/core/streams/streamOrdering.js";
 
+import { resolveStreamLogo } from "../js/core/media/addonLogoCache.js";
+import { resultToStream } from "../js/core/player/pluginManager.js";
+import { mapPluginStreamGroup } from "../js/core/player/pluginStreamMapping.js";
+
 const files = [
   [
     "stream/streamScreenHelpers-02-flatten-streams.js",
@@ -89,6 +93,8 @@ const bundle = await build({
 });
 let normalizeLayout;
 const fixtures = {
+  resolveStreamLogo,
+  getCachedAddonLogoDisplayUrl: (url) => url,
   LayoutPreferences: { get: () => ({ posterCardCornerRadiusDp: 12 }) },
   Environment: { isWebOS: () => false },
   renderStreamBadges: (_stream, _enabled, settings) =>
@@ -123,7 +129,8 @@ const fixtures = {
   normalizeEpisodeTitle: (value, fallback) => String(value || fallback || ""),
   EPISODE_TITLE_MARQUEE_VELOCITY_PX_PER_SECOND: 100,
   streamProviderHeader,
-  ScreenUtils: { indexFocusables() {} }
+  ScreenUtils: { indexFocusables() {} },
+  syncDetailArtworkBackground() {}
 };
 const context = vm.createContext({ fixtures, console });
 vm.runInContext(bundle.outputFiles[0].text, context);
@@ -148,6 +155,11 @@ fixtures.Environment.isWebOS = () => false;
 const streamCss = await readFile("css/components-50.css", "utf8");
 assert.match(streamCss, /\.stream-route-card-heading\s*\{[^}]*white-space:\s*pre-line;/);
 const streamBaseCss = await readFile("css/components-44.css", "utf8");
+assert.match(
+  streamBaseCss,
+  /\.stream-route-card-row\s*\{[^}]*flex-direction:\s*column;/,
+  "Provider labels must sit above stream cards so every card keeps the same width"
+);
 const ruleBody = (css, selector) =>
   css.match(
     new RegExp(selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\s*\\{([^}]*)\\}")
@@ -185,7 +197,7 @@ assert.doesNotMatch(
   /border-radius|padding:/
 );
 assert.doesNotMatch(ruleBody(streamCss, ".legacy-webos .stream-route-list"), /padding:/);
-// The constrained profile animates every property for 140ms. The manual
+// The constrained focus transition covers transform for 140ms. The manual
 // webOS scroller feeds focus scrolling from row rects right after the
 // transform, so it must move without a transition.
 assert.match(
@@ -256,6 +268,37 @@ const virtualGap = api.createStreamScreenMethods01().getStreamVirtualRowGap;
 assert.equal(virtualGap.call({ isLegacyWebOsRoute: () => false }), 40);
 assert.equal(virtualGap.call({ isLegacyWebOsRoute: () => true }), 40);
 
+{
+  const ensureVisible = api.createStreamScreenMethods07().ensureListItemVisible;
+  const list = { clientHeight: 500, scrollTop: 100, getBoundingClientRect: () => ({ top: 200 }) };
+  const screen = {
+    getListScrollTop: (node) => node.scrollTop,
+    setListScrollTop: (node, top) => {
+      node.scrollTop = top;
+    }
+  };
+  const row = {
+    dataset: { streamRow: "0" },
+    offsetHeight: 210,
+    getBoundingClientRect: () => ({ top: 148, bottom: 358 })
+  };
+  const card = { closest: () => row, getBoundingClientRect: () => ({ top: 184, bottom: 358 }) };
+  ensureVisible.call(screen, list, card);
+  assert.equal(
+    list.scrollTop,
+    0,
+    "returning to the first result restores the provider and top padding"
+  );
+  list.scrollTop = 500;
+  row.dataset.streamRow = "2";
+  ensureVisible.call(screen, list, card);
+  assert.equal(list.scrollTop, 432, "scroll up to the provider label above the card");
+  row.offsetHeight = 600;
+  list.scrollTop = 500;
+  ensureVisible.call(screen, list, card);
+  assert.equal(list.scrollTop, 468, "oversized rows keep the focused card in view");
+}
+
 const header = api.createStreamScreenMethods07().getHeaderMeta;
 for (const [runtime, expected] of [
   [22, "22m"],
@@ -307,7 +350,8 @@ function renderState(error, overrides = {}) {
     "hydrateVisibleStreamBadges",
     "bindAddonLogoFallbacks",
     "applyFocus",
-    "bindListScrollState"
+    "bindListScrollState",
+    "getStreamVirtualKeys"
   ])
     state[name] = () => {};
   Object.assign(state, overrides);
@@ -339,6 +383,36 @@ const stream = {
   addonName: "Addon",
   pluginSourceName: "<Provider>"
 };
+{
+  const logo = "https://example.org/logo.png";
+  const card = (item, showAddonLogo = true) =>
+    renderCard.call(
+      { isCardActionFocused: () => false, addonLogoLookup: { EasyStreams: logo } },
+      item,
+      0,
+      true,
+      { showAddonLogo }
+    );
+  const plugin = card({ ...stream, addonName: "EasyStreams" });
+  assert.match(plugin, />EasyStreams<\/div>/);
+  assert.doesNotMatch(plugin, /stream-route-addon-badge|<span>E<\/span>/);
+  const providerLogo = "https://example.org/provider.png";
+  const provider = resultToStream(
+    { title: "Movie", url: "https://example.org/movie.mp4", quality: "720p" },
+    { id: "one", name: "First", logo: providerLogo }
+  );
+  for (const sourceName of ["First", "EasyStreams"]) {
+    const group = mapPluginStreamGroup({ sourceName, streams: [provider] });
+    const html = card(group.streams[0]);
+    assert.ok(html.includes(`src="${providerLogo}"`));
+    assert.ok(html.includes(`>${sourceName}</div>`));
+    assert.ok(!card(group.streams[0], false).includes(providerLogo));
+  }
+  const addon = { ...stream, pluginSourceName: null };
+  assert.doesNotMatch(card(addon), /stream-route-addon-badge/);
+  assert.ok(card({ ...addon, addonLogo: logo }).includes(`src="${logo}"`));
+  assert.doesNotMatch(card({ ...addon, addonLogo: logo }, false), /stream-route-card-side/);
+}
 let stableListApplied = false;
 renderState(null, {
   streams: [stream],
@@ -565,6 +639,47 @@ for (const isWatched of [false, true])
     assert.equal(html.includes("series-episode-status idle"), !isWatched && !isUnavailable);
     assert.equal(html.includes('class="series-episode-unavailable"'), isUnavailable);
   }
+
+// Chromium 56 on Tizen 4 reports only the intersection ratio.
+{
+  const observed = new Set();
+  let notify;
+  context.IntersectionObserver = class {
+    constructor(callback) {
+      notify = callback;
+    }
+    observe(target) {
+      observed.add(target);
+    }
+    unobserve(target) {
+      observed.delete(target);
+    }
+  };
+  const attrs = new Map();
+  const target = {
+    style: {},
+    getAttribute: (name) => attrs.get(name),
+    removeAttribute: (name) => attrs.delete(name)
+  };
+  const screen = api.createMetaDetailsScreenMethods10();
+  screen.container = { querySelectorAll: () => [target] };
+  for (const visible of [
+    { intersectionRatio: 0.25 },
+    { isIntersecting: true, intersectionRatio: 0 }
+  ]) {
+    attrs.set("data-thumb", "episode.jpg");
+    target.style.backgroundImage = "";
+    screen.observeEpisodeThumbnails();
+    notify([{ target, intersectionRatio: 0 }]);
+    assert.equal(target.style.backgroundImage, "");
+    assert.ok(observed.has(target));
+    notify([{ target, ...visible }]);
+    assert.equal(target.style.backgroundImage, "url('episode.jpg')");
+    assert.ok(!attrs.has("data-thumb"));
+    assert.ok(!observed.has(target));
+  }
+  delete context.IntersectionObserver;
+}
 
 // Unwatched episode thumbnails must keep the shared Android TV/webOS blur on
 // Tizen instead of the old static-dim fast path.

@@ -60,7 +60,9 @@ function parseTrackEntries(bytes, element) {
         const field = find(id);
         if (!field) return "";
         if (field.end - field.start > 1024) throw new Error("Oversized track string");
-        return new TextDecoder("utf-8", { fatal: true })
+        // Legacy muxers still write Latin-1/CP1250 names. Decode with U+FFFD
+        // replacement like Android's UTF-8 decoder instead of dropping the file.
+        return new TextDecoder("utf-8")
           .decode(bytes.subarray(field.start, field.end))
           .replace(/\0+$/, "")
           .trim();
@@ -84,7 +86,7 @@ function parseTrackEntries(bytes, element) {
     .filter((track) => track.type === "audio" || track.type === "subtitle");
 }
 
-// Read one bounded header and, when indexed, one bounded Tracks range.
+// Read one bounded header and, when indexed, the bounded Tracks element.
 export function parseMatroskaTracks(bytes) {
   try {
     const header = readElement(bytes, 0, bytes.length);
@@ -165,7 +167,7 @@ export function matroskaTracksOffset(bytes) {
 
 export async function fetchMatroskaTracks(url) {
   if (!/^https?:\/\//i.test(url)) return [];
-  return runRangeProbe(PROBE_TIMEOUT_MS, async (probe) => {
+  const tracks = await runRangeProbe(PROBE_TIMEOUT_MS, async (probe) => {
     const header = await fetchRange(url, {}, 0, INITIAL_HEADER_BYTES, probe, PARTIAL_ONLY);
     // Skip the larger read for containers that cannot carry Matroska tracks.
     if (
@@ -181,25 +183,36 @@ export async function fetchMatroskaTracks(url) {
     const tracks = parseMatroskaTracks(header);
     if (tracks.length) return tracks;
     const offset = matroskaTracksOffset(header);
+    let start = 0;
+    let head = header;
+    let size = MAX_HEADER_BYTES;
     if (offset != null) {
-      const indexed = await fetchRange(url, {}, offset, INITIAL_HEADER_BYTES, probe, PARTIAL_ONLY);
+      start = offset;
+      head = await fetchRange(url, {}, offset, INITIAL_HEADER_BYTES, probe, PARTIAL_ONLY);
+      if (!head) return [];
       // The advertised position must contain Tracks, never another Segment or index.
-      if (!indexed || readElement(indexed, 0, indexed.length).id !== 0x1654ae6b) return [];
-      return parseMatroskaTracks(indexed);
+      const element = readElement(head, 0, head.length);
+      if (element.id !== 0x1654ae6b) return [];
+      if (element.end <= head.length) return parseMatroskaTracks(head);
+      // ASS tracks keep their styles in Tracks, which can outgrow the first chunk.
+      size = element.end;
     }
     // Large attachments can push Tracks past the first chunk.
-    if (header.length < INITIAL_HEADER_BYTES) return [];
+    if (head.length < INITIAL_HEADER_BYTES || size > MAX_HEADER_BYTES) return [];
     const tail = await fetchRange(
       url,
       {},
-      INITIAL_HEADER_BYTES,
-      MAX_HEADER_BYTES - INITIAL_HEADER_BYTES,
-      probe
+      start + head.length,
+      size - head.length,
+      probe,
+      PARTIAL_ONLY
     );
     if (!tail) return [];
-    const combined = new Uint8Array(header.length + tail.length);
-    combined.set(header);
-    combined.set(tail, header.length);
+    const combined = new Uint8Array(head.length + tail.length);
+    combined.set(head);
+    combined.set(tail, head.length);
     return parseMatroskaTracks(combined);
   });
+  // A probe that ran out of time still means "no tracks" for track discovery.
+  return tracks || [];
 }

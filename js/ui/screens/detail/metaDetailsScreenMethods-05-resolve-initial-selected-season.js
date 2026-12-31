@@ -1,14 +1,16 @@
 import { detailShuffleSettings, selectDetailShuffle, detailShuffleResume } from "./detailEpisodeShuffle.js";
-/* eslint-disable no-unused-vars */
+import { buildEpisodeWatchState } from "../../../data/repository/episodeWatchState.js";
 import * as internals from "./metaDetailsScreenContext.js";
 
 export function createMetaDetailsScreenMethods05() {
   const {
     Router,
-    watchedItemsShareIdentity,
+    PlayerSettingsStore,
+    StreamLinkCacheStore,
+    streamRepository,
+    resolvePlayableDetailType,
     TmdbMetadataService,
     TmdbSettingsStore,
-    detailProgressFraction,
     isDetailProgressCompleted,
     isSeriesDetailMeta,
     buildDetailContentReference,
@@ -108,71 +110,14 @@ export function createMetaDetailsScreenMethods05() {
       return episodes[currentIndex + 1] || episodes[currentIndex] || episodes[0];
     },
     buildEpisodeState(progressItems = [], watchedItems = [], remoteWatchedMap = null) {
-      const progressMap = new Map();
-      const watchedKeys = new Set();
-      const contentId = String(this.params?.itemId || "");
-      const contentReference = buildDetailContentReference(contentId, this.meta, this.params);
+      const contentReference = buildDetailContentReference(String(this.params?.itemId || ""), this.meta, this.params);
       this.enrichedWatchedState = remoteWatchedMap instanceof Map ? remoteWatchedMap : null;
-
-      (Array.isArray(progressItems) ? progressItems : []).forEach((entry) => {
-        if (!watchedItemsShareIdentity(entry, contentReference)) {
-          return;
-        }
-        const season = Number(entry?.season || 0);
-        const episode = Number(entry?.episode || 0);
-        if (!Number.isFinite(season) || season < 0 || !Number.isFinite(episode) || episode <= 0) {
-          return;
-        }
-        const key = `${season}:${episode}`;
-        progressMap.set(key, entry);
-        if (isDetailProgressCompleted(entry)) {
-          watchedKeys.add(key);
-        }
+      const { progressMap, watchedKeys } = buildEpisodeWatchState({
+        progressItems,
+        watchedItems,
+        contentReference,
+        episodes: this.episodes
       });
-
-      (Array.isArray(watchedItems) ? watchedItems : []).forEach((entry) => {
-        const season = Number(entry?.season || 0);
-        const episode = Number(entry?.episode || 0);
-        if (
-          watchedItemsShareIdentity(entry, contentReference) &&
-          Number.isFinite(season) &&
-          season >= 0 &&
-          Number.isFinite(episode) &&
-          episode > 0
-        ) {
-          watchedKeys.add(`${season}:${episode}`);
-        }
-      });
-
-      // A current Simkl playback session overrides an older watched marker until
-      // it reaches the same 80% completion threshold as Android TV.
-      progressMap.forEach((entry, key) => {
-        if (
-          String(entry?.source || "")
-            .trim()
-            .toLowerCase() === "simkl_playback" &&
-          detailProgressFraction(entry) > 0 &&
-          !isDetailProgressCompleted(entry)
-        ) {
-          watchedKeys.delete(key);
-        }
-      });
-
-      const animeWatchedKeys = new Set(
-        (Array.isArray(watchedItems) ? watchedItems : [])
-          .filter((entry) => entry?.episode != null)
-          .map((entry) => `${String(entry.contentId || "").toLowerCase()}:${Number(entry.episode || 0)}`)
-      );
-      (this.episodes || []).forEach((video) => {
-        const match = String(video?.id || "").match(/^(mal|anidb|anilist|kitsu):(\d+):(\d+)/i);
-        if (!match || !animeWatchedKeys.has(`${match[1].toLowerCase()}:${match[2]}:${Number(match[3])}`)) {
-          return;
-        }
-        const season = Number(video?.season || 0);
-        const episode = Number(video?.episode || 0);
-        if (season >= 0 && episode > 0) watchedKeys.add(`${season}:${episode}`);
-      });
-
       this.episodeProgressMap = progressMap;
       this.watchedEpisodeKeys = watchedKeys;
     },
@@ -214,7 +159,8 @@ export function createMetaDetailsScreenMethods05() {
       const resumeSeasonRaw = this.params?.resumeSeason;
       const resumeSeason = Number(resumeSeasonRaw);
       const resumeEpisode = Number(this.params?.resumeEpisode || 0);
-      if (resumeSeasonRaw != null && Number.isFinite(resumeSeason) && resumeSeason >= 0 && resumeEpisode > 0) {
+      const hasEpisodeNumber = resumeSeasonRaw != null && Number.isFinite(resumeSeason) && resumeSeason >= 0 && resumeEpisode > 0;
+      if (hasEpisodeNumber) {
         const episodeMatch = this.episodes.find(
           (entry) => Number(entry?.season || 0) === resumeSeason && Number(entry?.episode || 0) === resumeEpisode
         );
@@ -222,7 +168,51 @@ export function createMetaDetailsScreenMethods05() {
           return episodeMatch;
         }
       }
-      return this.nextEpisodeToWatch || this.episodes[0] || null;
+      // The addon may not list the episode: the card itself says what to play, as on Android,
+      // because the saved position belongs to no other episode. The bare tmdb: ID of a Trakt
+      // episode names no stream, so Android's content:season:episode replaces it.
+      const id =
+        hasEpisodeNumber && (!resumeVideoId || /^tmdb:\d+$/.test(resumeVideoId))
+          ? `${this.params?.itemId}:${resumeSeason}:${resumeEpisode}`
+          : resumeVideoId;
+      return id
+        ? { id, season: resumeSeasonRaw ?? null, episode: resumeEpisode || null, title: this.params?.resumeEpisodeTitle || "" }
+        : null;
+    },
+    // Android opens the sources of a Continue Watching card without waiting for the
+    // details. The sources screen joins this search through StreamSearchSessionCache.
+    searchContinueWatchingSources() {
+      const params = this.params || {};
+      if (!params.autoOpenContinueWatching || this.autoOpenedContinueWatchingStream || this.isBackNavigation) {
+        return;
+      }
+      const itemId = String(params.itemId || "").trim();
+      const type = resolvePlayableDetailType(params.itemType).toLowerCase();
+      let videoId = itemId;
+      let season = null;
+      let episode = null;
+      if (type !== "movie") {
+        videoId = String(params.resumeVideoId || "").trim();
+        season = params.resumeSeason ?? null;
+        episode = params.resumeEpisode ?? null;
+        // Without its own id, or after a tmdb: title became tt, only the details can name the episode.
+        const renamed = params.originalItemId && params.originalItemId !== itemId;
+        if (season == null || episode == null || videoId === itemId || renamed) return;
+      }
+      if (!itemId || !videoId) return;
+      const settings = PlayerSettingsStore.get();
+      // A remembered link plays without a search.
+      if (
+        settings.streamReuseLastLinkEnabled &&
+        !params.manualSelection &&
+        StreamLinkCacheStore.getValid({ itemType: type, videoId }, Number(settings.streamReuseLastLinkCacheHours || 24) * 3600000)
+      ) {
+        return;
+      }
+      streamRepository.setLocalPluginSearchPaused(false);
+      streamRepository
+        .getStreamsFromAllAddons(type, videoId, { itemId, season, episode })
+        .catch((error) => console.warn("Continue Watching source search failed", error));
     },
     maybeAutoOpenContinueWatchingStream() {
       if (!this.params?.autoOpenContinueWatching || this.autoOpenedContinueWatchingStream || this.isBackNavigation) {

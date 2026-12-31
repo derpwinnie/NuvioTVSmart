@@ -8,6 +8,12 @@ import { mapWithConcurrency } from "../../core/network/mapWithConcurrency.js";
 
 const META_TIMEOUT_MS = 2500;
 const META_CONCURRENCY = 2;
+const SERIES_MARKER_SOURCE = "trakt_fully_watched_series";
+const SERIES_MARKER_ID_FIELDS = ["imdbId", "tmdbId", "traktId", "slug"];
+
+// Home passes the previous result back in for every group of rows that loads. Only title
+// markers change between the two, so the episode index of the history stays valid.
+const episodeIndexByItems = new WeakMap();
 
 function withTimeout(promise, timeoutMs, fallback) {
   let timer = null;
@@ -195,8 +201,26 @@ function buildSyntheticSeriesMarker(item, remoteShows = []) {
     tmdbId: item.tmdbId || remote.tmdbId || null,
     traktId: item.traktId || remote.traktId || null,
     slug: item.slug || remote.slug || null,
-    source: "trakt_fully_watched_series"
+    source: SERIES_MARKER_SOURCE
   };
+}
+
+/**
+ * Rows can list the same series with different IDs attached. Keeping only the first
+ * copy made the badge depend on which row came first, so the IDs it lacks are taken
+ * from the later copies (#2700). The catalog item itself is left untouched.
+ */
+function withMissingIds(item, duplicate) {
+  let merged = item;
+  SERIES_MARKER_ID_FIELDS.forEach((field) => {
+    if (!merged[field] && duplicate[field]) {
+      if (merged === item) {
+        merged = { ...item };
+      }
+      merged[field] = duplicate[field];
+    }
+  });
+  return merged;
 }
 
 /**
@@ -206,13 +230,16 @@ function buildSyntheticSeriesMarker(item, remoteShows = []) {
  * projection runs for every watch-progress source, as Android does.
  */
 class WatchedTitleStateRepository {
-  async getTitleWatchedItems(items = [], { baseWatchedItems = null, limit = 2000 } = {}) {
+  async getTitleWatchedItems(
+    items = [],
+    { baseWatchedItems = null, limit = 2000, isStale = () => false } = {}
+  ) {
     const base = Array.isArray(baseWatchedItems)
       ? baseWatchedItems
       : await watchedItemsRepository.getAll(limit).catch(() => []);
 
     const catalogSeries = [];
-    const seenCatalogKeys = new Set();
+    const catalogIndexByKey = new Map();
     (Array.isArray(items) ? items : []).forEach((item) => {
       if (!item || !isSeriesType(item.type || item.apiType || item.contentType)) {
         return;
@@ -222,11 +249,13 @@ class WatchedTitleStateRepository {
         return;
       }
       const key = `${String(item.type || item.apiType || "series").toLowerCase()}:${contentId}`;
-      if (seenCatalogKeys.has(key)) {
+      const index = catalogIndexByKey.get(key);
+      if (index !== undefined) {
+        catalogSeries[index] = withMissingIds(catalogSeries[index], item);
         return;
       }
-      seenCatalogKeys.add(key);
-      catalogSeries.push({ ...item, id: contentId });
+      catalogIndexByKey.set(key, catalogSeries.length);
+      catalogSeries.push(item.id === contentId ? item : { ...item, id: contentId });
     });
     if (!catalogSeries.length) {
       return base;
@@ -242,7 +271,8 @@ class WatchedTitleStateRepository {
       }
       remoteIndex = buildRemoteShowIndex(remoteShows);
     } else {
-      watchedEpisodeIndex = buildWatchedEpisodeIndex(base);
+      watchedEpisodeIndex = episodeIndexByItems.get(base) || buildWatchedEpisodeIndex(base);
+      episodeIndexByItems.set(base, watchedEpisodeIndex);
       if (!watchedEpisodeIndex.size) {
         return base;
       }
@@ -252,6 +282,10 @@ class WatchedTitleStateRepository {
       catalogSeries,
       META_CONCURRENCY,
       async (catalogItem) => {
+        // The caller drops a replaced pass, so its remaining shows are not worth checking.
+        if (isStale()) {
+          return { catalogItem, state: "unknown" };
+        }
         const matches = useTrakt ? matchingRemoteShows(catalogItem, remoteIndex) : [];
         if (useTrakt && !matches.length) {
           return { catalogItem, state: "unknown" };
@@ -286,6 +320,10 @@ class WatchedTitleStateRepository {
       }
     );
 
+    if (isStale()) {
+      return base;
+    }
+
     const partialItems = evaluations
       .filter((evaluation) => evaluation.state === "partial")
       .map((evaluation) => evaluation.catalogItem);
@@ -298,7 +336,13 @@ class WatchedTitleStateRepository {
         )
       );
 
-    const withoutKnownPartialRoots = base.filter((entry) => {
+    // Home passes the previous result back in as rows load, so the markers added
+    // then are replaced here instead of piling up (#2694).
+    const markedIds = new Set(fullyWatchedMarkers.map((marker) => marker.contentId));
+    const keptItems = base.filter((entry) => {
+      if (entry?.source === SERIES_MARKER_SOURCE && markedIds.has(entry.contentId)) {
+        return false;
+      }
       if (
         entry?.season != null ||
         entry?.episode != null ||
@@ -308,7 +352,11 @@ class WatchedTitleStateRepository {
       }
       return !partialItems.some((catalogItem) => watchedItemsShareIdentity(entry, catalogItem));
     });
-    return [...withoutKnownPartialRoots, ...fullyWatchedMarkers];
+    const result = [...keptItems, ...fullyWatchedMarkers];
+    if (watchedEpisodeIndex) {
+      episodeIndexByItems.set(result, watchedEpisodeIndex);
+    }
+    return result;
   }
 }
 

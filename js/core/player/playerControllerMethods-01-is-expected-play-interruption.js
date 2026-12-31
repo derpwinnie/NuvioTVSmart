@@ -1,4 +1,4 @@
-/* eslint-disable no-unused-vars */
+import { INLINE_HLS_MIME_TYPE, isInlineHlsUrl } from "./inlineHlsPlaylist.js";
 import * as internals from "./playerController.js";
 
 export function createPlayerControllerMethods01() {
@@ -71,6 +71,9 @@ export function createPlayerControllerMethods01() {
       if (!raw) {
         return null;
       }
+      if (isInlineHlsUrl(raw)) {
+        return INLINE_HLS_MIME_TYPE;
+      }
 
       const inferByPath = (pathname = "", search = null) => {
         const path = String(pathname || "").toLowerCase();
@@ -118,6 +121,21 @@ export function createPlayerControllerMethods01() {
           return directMimeMap[extension] || null;
         }
         return null;
+      };
+
+      // Android's PlayerMediaSourceFactory.inferMimeTypeFromDelimitedToken, for
+      // playlists behind a path such as /m3u8_proxy/video.txt or /hls/<id>.
+      const inferByDelimitedToken = (path) => {
+        if (
+          /(^|[=/_.?&-])(m3u8|m3u)($|[=/_.?&-])/.test(path) ||
+          /\/(playlist|hls|manifest|master|vs)\/(?!stream$|list$|info$|details$)[a-z0-9_/-]+$/.test(path)
+        ) {
+          return "application/vnd.apple.mpegurl";
+        }
+        if (/(^|[=/_.?&-])mpd($|[=/_.?&-])/.test(path)) {
+          return "application/dash+xml";
+        }
+        return /(^|[=/_.?&-])(ism|isml)($|[=/_.?&-])/.test(path) ? "application/vnd.ms-sstr+xml" : null;
       };
 
       const inferFromNestedQueryValues = (search) => {
@@ -175,7 +193,11 @@ export function createPlayerControllerMethods01() {
 
       try {
         const parsed = new URL(raw);
-        return inferByPath(parsed.pathname, parsed.searchParams) || inferFromNestedQueryValues(parsed.searchParams);
+        return (
+          inferByPath(parsed.pathname, parsed.searchParams) ||
+          inferFromNestedQueryValues(parsed.searchParams) ||
+          inferByDelimitedToken(parsed.pathname.toLowerCase())
+        );
       } catch (_) {
         return inferByPath(raw, null);
       }
@@ -196,9 +218,11 @@ export function createPlayerControllerMethods01() {
       return this.normalizeMimeType(mimeType) === "application/vnd.ms-sstr+xml";
     },
     canUseHlsJs() {
+      if (this.video?.loadNativeSource) return false;
       return hlsJsEngine.isSupported();
     },
     canUseDashJs() {
+      if (this.video?.loadNativeSource) return false;
       return dashJsEngine.isSupported();
     },
     canPlayNatively(mimeType) {
@@ -274,7 +298,8 @@ export function createPlayerControllerMethods01() {
       return this.webosDeviceInfoPromise;
     },
     getWebOsUnsupportedAudioCodecs() {
-      return Array.from(this.webosUnsupportedAudioCodecs);
+      // Codecs this TV refused while playing a file (webOS 6: FLAC, Opus in MKV).
+      return Array.from(this.webosUnsupportedAudioCodecs).concat(Array.from(this.webOsRejectedAudioCodecs || []));
     },
     getWebOsUnsupportedAudioPenalty(text = "") {
       const unsupportedAudioCodecs = new Set(this.getWebOsUnsupportedAudioCodecs());
@@ -288,6 +313,12 @@ export function createPlayerControllerMethods01() {
         penalty -= 45;
       }
       if (unsupportedAudioCodecs.has("truehd") && /\b(truehd|true hd|dolby truehd|mlp fba|a truehd)\b/.test(normalizedText)) {
+        penalty -= 45;
+      }
+      if (unsupportedAudioCodecs.has("flac") && /\b(flac|a flac)\b/.test(normalizedText)) {
+        penalty -= 45;
+      }
+      if (unsupportedAudioCodecs.has("opus") && /\b(opus|a opus)\b/.test(normalizedText)) {
         penalty -= 45;
       }
       return penalty;

@@ -1,221 +1,3 @@
-import { PlayerController } from "../../../core/player/playerController.js";
-
-import {
-  audioTrackLabelConflictsWithCodec,
-  formatAudioCodecName,
-  getAuthoritativeAudioCodecValue,
-  getAudioTrackCodecCompatibilityText,
-  getAudioTrackLabelPrefix,
-  mapAudioTrackNativeIndexes
-} from "../../../core/player/audioTrackCodecMetadata.js";
-
-import {
-  canReleasePlayingNativeStartupAudioGate,
-  hasOnlyImplicitStartupAudioOptions,
-  selectStartupAudioFallbackOption,
-  shouldAllowNativePlaybackDuringStartupAudioGate
-} from "../../../core/player/startupAudioGatePolicy.js";
-
-import {
-  isRecoverableHlsFragmentTimeout,
-  isExpiredStreamUrl,
-  isTerminalHlsHttpStatus
-} from "../../../core/player/hlsNetworkErrorPolicy.js";
-
-import { deltaMsForKeyRepeat } from "../../../core/player/playerScrubRates.js";
-
-import {
-  ASPECT_MODE_DEFINITIONS,
-  aspectModeIndex,
-  normalizeAspectMode,
-  parseAspectRatio,
-  resolveAspectRender
-} from "../../../core/player/playerAspect.js";
-
-import { buildClockFormatOptions, resolveSystemHour12 } from "../../../core/player/clockFormat.js";
-
-import { calculateRemainingPlaybackMilliseconds } from "../../../core/player/playbackEndTime.js";
-
-import { resolveSubtitleStyleControlAvailability } from "../../../core/player/subtitlePresentationCapabilities.js";
-
-import { shouldTreatAsNaturalPlaybackCompletion } from "../../../core/player/naturalPlaybackCompletion.js";
-
-import { ensureWebOsImageProxyReady, normalizeImageUrl, onWebOsImageProxyReady } from "../../../core/media/imageProxy.js";
-
-import {
-  getCachedAddonLogoDisplayUrl,
-  hasFailedAddonLogo,
-  normalizeAddonLogoUrl,
-  preloadAddonLogoImages,
-  requestAddonLogo
-} from "../../../core/media/addonLogoCache.js";
-
-import { localMediaTracksRepository } from "../../../data/repository/localMediaTracksRepository.js";
-
-import { localMediaSubtitleRepository } from "../../../data/repository/localMediaSubtitleRepository.js";
-
-import { localMediaBitmapSubtitleRepository } from "../../../data/repository/localMediaBitmapSubtitleRepository.js";
-
-import { localMediaEmbeddedSubtitleRepository } from "../../../data/repository/localMediaEmbeddedSubtitleRepository.js";
-
-import { subtitleRepository } from "../../../data/repository/subtitleRepository.js";
-
-import { streamRepository } from "../../../data/repository/streamRepository.js";
-
-import { addonRepository } from "../../../data/repository/addonRepository.js";
-
-import { parentalGuideRepository } from "../../../data/repository/parentalGuideRepository.js";
-
-import { skipIntroRepository } from "../../../data/repository/skipIntroRepository.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import { DeviceLocalPlayerPreferences } from "../../../data/local/deviceLocalPlayerPreferences.js";
-
-import { StreamBadgeSettingsStore } from "../../../data/local/streamBadgeSettingsStore.js";
-
-import { TorrentSettingsStore } from "../../../data/local/torrentSettingsStore.js";
-
-import { matchStreamBadges } from "../../../core/streams/streamBadgeRules.js";
-
-import { hasReleaseToken } from "../../../core/streams/releaseToken.js";
-
-import { isAutoPlayEffectivelyEnabled, selectAutoPlayStream } from "../../../core/streams/streamAutoPlaySelector.js";
-
-import { orderStreamsByAddonOrder } from "../../../core/streams/streamOrdering.js";
-
-import { metaRepository } from "../../../data/repository/metaRepository.js";
-
-import { I18n } from "../../../i18n/index.js";
-
-import { Environment } from "../../../platform/environment.js";
-
-import { TizenCapabilities } from "../../../platform/tizen/tizenCapabilities.js";
-
-import { Router } from "../../navigation/routerState.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { DirectDebridResolver } from "../../../core/debrid/directDebridResolver.js";
-
-import { DebridStreamPresentation } from "../../../core/debrid/directDebridStreamPresentation.js";
-
-import { TrackingScrobbleService } from "../../../data/repository/trackingScrobbleService.js";
-
-import { WebOsEngineFsResolver } from "../../../core/p2p/webosEngineFsResolver.js";
-
-import { TizenStreamingServerResolver } from "../../../core/p2p/tizenStreamingServerResolver.js";
-
-import { TizenEngineFsService } from "../../../platform/tizen/tizenEngineFsService.js";
-
-import { requestWebOsCompanionService, subscribeWebOsCompanionService } from "../../../platform/webos/webosCompanionService.js";
-
-import { WebOsLunaService } from "../../../platform/webos/webosLunaService.js";
-
-import { StreamPreferencesStore } from "../../../data/local/streamPreferencesStore.js";
-
-import { buildStreamResumeIdentity } from "../../../core/streams/streamResumeIdentity.js";
-
-import { TrackPreferencesStore } from "../../../data/local/trackPreferencesStore.js";
-
-import { SubtitleDelayPreferencesStore } from "../../../data/local/subtitleDelayPreferencesStore.js";
-
-import {
-  SUBTITLE_AUTO_SYNC_MARGIN_MS,
-  SUBTITLE_AUTO_SYNC_MAX_VISIBLE_CUES,
-  SUBTITLE_DELAY_MAX_MS,
-  SUBTITLE_DELAY_MIN_MS,
-  SUBTITLE_DELAY_OVERLAY_TIMEOUT_MS,
-  SUBTITLE_DELAY_STEP_MS,
-  calculateSubtitleAutoSyncDelayMs,
-  formatSubtitleAutoSyncDelay,
-  formatSubtitleAutoSyncTimestamp,
-  sanitizeSubtitleAutoSyncCueText,
-  selectSubtitleAutoSyncVisibleCues
-} from "../../../core/player/subtitleAutoSync.js";
-
-import { buildSubtitleRequestHeaders } from "../../../core/player/subtitleRequestHeaders.js";
-
-import { normalizeSubtitleLanguageAlias } from "../../../core/player/subtitleLanguageAliases.js";
-
-import { mdbListRatingIcon } from "../../../core/util/mdbListRatingStatus.js";
-
-import {
-  hasEpisodeAired as hasEpisodeAiredRule,
-  shouldEnterStillWatchingPrompt,
-  shouldShowNextEpisodeCard as shouldShowNextEpisodeCardRule
-} from "./playerNextEpisodeRules.js";
-
-import {
-  findActiveSkipInterval as findActiveSkipIntervalRule,
-  findFollowingPostCreditsScene,
-  getSkipIntervalTargetSeconds
-} from "../../../core/player/skipIntervalRules.js";
-
-import { normalizePlaybackDisplayLineBreaks, resolvePlaybackSourceName } from "./playbackDisplayText.js";
-
-import { formatHeroRuntime } from "../detail/episodeCardMetadata.js";
-
-import { localizedGenreLabel } from "../../../i18n/genreLabels.js";
-
-import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
-
-import {
-  buildInlineYoutubePlayerUrl,
-  PostPlayRecommendationController,
-  POST_PLAY_IN_APP_TRAILER_PLAYBACK_ENABLED
-} from "./postPlayRecommendationController.js";
-
-import { normalizePlayerEpisodeMetadata, resolvePostPlayEpisodeMetadataResolved } from "../../../core/player/playerEpisodeMetadata.js";
-
-import {
-  buildHtmlSubtitleCue,
-  getSubtitleAssAlignment,
-  getSubtitleAssAlignmentSettings,
-  parseVttCueLayout
-} from "../../../core/player/subtitleCueLayout.js";
-
-import {
-  SUBTITLE_VERTICAL_OFFSET_DEFAULT,
-  SUBTITLE_VERTICAL_OFFSET_PLAYER_STEP,
-  formatSubtitleVerticalOffset,
-  getSubtitleVerticalOffsetVh,
-  getSubtitleVerticalResidualOffsetVh,
-  normalizeSubtitleVerticalOffset,
-  splitSubtitleVerticalOffset
-} from "../../../core/player/subtitleVerticalOffset.js";
-
-import {
-  SUBTITLE_TEXT_OPACITY_STEP,
-  normalizeSubtitleTextOpacity,
-  subtitleTextColorWithOpacity
-} from "../../../core/player/subtitleTextOpacity.js";
-
-import {
-  BitmapSubtitleDecoder,
-  normalizeBitmapSubtitleFormat,
-  supportsBitmapSubtitleDecoding,
-  warmBitmapSubtitleDecoder
-} from "../../../core/player/bitmapSubtitleDecoder.js";
-
-import { isAssSubtitle, convertAssBodyToVtt } from "../../../core/player/assSubtitle.js";
-
-import { createAssRenderer } from "../../../core/player/assRenderer.js";
-
-import { decodeSubtitleResponseBody } from "../../../core/player/subtitleCharsetDetector.js";
-
-import { sanitizeSubtitleMojibake } from "../../../core/player/subtitleMojibakeSanitizer.js";
-
-import {
-  SUBTITLE_VIRTUALIZATION_DEFAULT_ROW_EXTENT,
-  SUBTITLE_VIRTUALIZATION_MIN_WINDOW,
-  SUBTITLE_VIRTUALIZATION_OVERSCAN_PX,
-  SUBTITLE_VIRTUALIZATION_THRESHOLD,
-  buildSubtitleVirtualModel,
-  getSubtitleScrollTopForIndex,
-  getSubtitleVirtualWindow
-} from "./subtitleVirtualizer.js";
-
 import {
   isTruthyTrackFlag,
   getTrackLanguageValue,
@@ -383,6 +165,13 @@ export function getTrackDescriptorLabels(track = {}) {
   return descriptors;
 }
 
+// "FRC"/"FORC" only count as whole words; "forcé" is covered because é ends the word.
+const FORCED_NAME_PATTERN = /forced|forzat|forzad|forçad|erzwungen|(?:^|[^a-z0-9])(?:frc|forc)(?:[^a-z0-9]|$)/;
+
+function nameIndicatesForced(value) {
+  return FORCED_NAME_PATTERN.test(cleanDisplayText(value).toLowerCase());
+}
+
 export function isForcedSubtitleTrack(track = {}) {
   if (
     hasTruthyTrackFlag(track, [
@@ -402,7 +191,14 @@ export function isForcedSubtitleTrack(track = {}) {
     return true;
   }
   const searchText = getTrackMetadataStrings(track).join(" ").toLowerCase();
-  const hasForcedName = /\b(forced|forc|forzato|forzata|forzati|forzate)\b/.test(searchText);
+  // "frc" is also the Cajun French language code, so a label that only repeats
+  // the language is not a name.
+  const language = cleanDisplayText(getTrackLanguageValue(track)).toLowerCase();
+  const hasForcedName =
+    /\b(forced|forc)\b/.test(searchText) ||
+    [track?.name, track?.label, track?.title].some(
+      (value) => cleanDisplayText(value).toLowerCase() !== language && nameIndicatesForced(value)
+    );
   // Match Android TV: anime releases commonly label forced dialogue tracks as
   // "Songs & Signs" without exposing "forced" in the track name.
   const isSongsAndSigns = searchText.includes("songs") && searchText.includes("sign");
@@ -410,9 +206,7 @@ export function isForcedSubtitleTrack(track = {}) {
 }
 
 export function isForcedAddonSubtitle(subtitle = {}) {
-  return [subtitle?.id, subtitle?.url, subtitle?.addonName]
-    .map((value) => cleanDisplayText(value).toLowerCase())
-    .some((value) => value.includes("forced"));
+  return [subtitle?.id, subtitle?.url, subtitle?.addonName, subtitle?.title, subtitle?.label].some(nameIndicatesForced);
 }
 
 export function getSubtitleEntryLanguageSource(entry = {}) {

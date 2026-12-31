@@ -1,4 +1,5 @@
 import { ThemeStore } from "../data/local/themeStore.js";
+import { applyLayoutDirection, prepareLayoutDirection } from "./layoutDirection.js";
 import { decodeAndroidStringEscapes } from "./androidStringEscapes.js";
 
 const DEFAULT_LOCALE = "en";
@@ -273,6 +274,10 @@ const KEY_ALIASES = {
   "settings.layout.showTrailerButton.title": "layout_trailer_button",
   "settings.layout.showUnairedNextUp.subtitle": "layout_show_unaired_next_up_sub",
   "settings.layout.showUnairedNextUp.title": "layout_show_unaired_next_up",
+  "settings.layout.showPremieresInCw.subtitle": "layout_show_premieres_in_cw_sub",
+  "settings.layout.showPremieresInCw.title": "layout_show_premieres_in_cw",
+  "settings.layout.showLibraryBadge.subtitle": "layout_show_library_badge_sub",
+  "settings.layout.showLibraryBadge.title": "layout_show_library_badge",
   "settings.layout.trailerMuted.subtitle": "layout_trailer_muted_sub_preview",
   "settings.layout.trailerMuted.title": "layout_trailer_muted",
   "settings.layout.trailerMutedExpandedCard.subtitle": "layout_trailer_muted_sub_expanded",
@@ -281,6 +286,7 @@ const KEY_ALIASES = {
   "settings.layout.trailerTarget.title": "layout_trailer_location",
   "settings.layout.trailerTargets.expandedCard": "layout_trailer_expanded_card",
   "settings.layout.trailerTargets.heroMedia": "layout_trailer_hero_media",
+  "settings.layout.trailerTargets.heroMediaNoExpand": "layout_trailer_hero_media_no_expand",
   "settings.layout.useEpisodeThumbnailsInCw.subtitle": "layout_use_episode_thumbnails_cw_sub",
   "settings.layout.useEpisodeThumbnailsInCw.title": "layout_use_episode_thumbnails_cw",
   "settings.playback.nextEpisodeThresholdMinutes.subtitle": "autoplay_threshold_min_sub",
@@ -322,6 +328,8 @@ const KEY_ALIASES = {
   "settings.playback.groups.audioCompatibility.title": "audio_compatibility_advanced",
   "settings.playback.groups.general.subtitle": "playback_section_general_desc",
   "settings.playback.groups.general.title": "playback_section_general",
+  "settings.playback.groups.interface.subtitle": "playback_section_interface_desc",
+  "settings.playback.groups.interface.title": "playback_section_interface",
   "settings.playback.groups.stream.subtitle": "playback_section_player_desc",
   "settings.playback.groups.stream.title": "playback_section_player",
   "settings.playback.groups.subtitles.subtitle": "playback_section_subtitles_desc",
@@ -350,7 +358,7 @@ const KEY_ALIASES = {
   "settings.sections.appearance.subtitle": "appearance_subtitle",
   "settings.sections.contentDiscovery.label": "settings_content_discovery",
   "settings.sections.contentDiscovery.subtitle": "settings_content_discovery_subtitle",
-  "settings.contentDiscovery.addonsSubtitle": "settings_content_discovery_addons_subtitle",
+  "settings.contentDiscovery.addonsSubtitle": "settings_content_discovery_addons_list_subtitle",
   "settings.contentDiscovery.pluginsSubtitle": "settings_content_discovery_plugins_subtitle",
   "settings.sections.integration.label": "settings_integrations_section",
   "settings.sections.integration.subtitle": "settings_integrations_section_subtitle",
@@ -386,7 +394,6 @@ const KEY_ALIASES = {
   "auth.qr.continueWithoutAccount": "auth_qr_continue_without_account",
   "auth.qr.configureServer": "auth_qr_configure_server",
   "auth.qr.expired": "qr_login_expired",
-  "auth.qr.expires": "auth_qr_expires",
   "auth.qr.leftDescriptionSignedIn": "auth_qr_connected",
   "auth.qr.leftDescriptionSignedOut": "auth_qr_phone_hint",
   "auth.qr.manualInstruction": "auth_qr_manual_instruction",
@@ -624,6 +631,25 @@ async function loadBaseMessages() {
   return baseMessagesPromise;
 }
 
+// Vega WebView allows packaged scripts but blocks XHR to file:// assets.
+async function loadVegaMessages(locale) {
+  if (!/^[a-zA-Z0-9-]+$/.test(locale)) throw new Error("Invalid locale");
+  const url = globalThis.__NUVIO_VEGA_LOCALE__
+    ? await globalThis.__NUVIO_VEGA_LOCALE__(locale)
+    : "res/i18n/" + locale + ".js";
+  return new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = url;
+    script.onload = script.onerror = () => {
+      script.remove();
+      if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+      if (script.messages) resolve(script.messages);
+      else reject(new Error("Missing packaged locale: " + locale));
+    };
+    document.head.appendChild(script);
+  });
+}
+
 async function loadLocaleMessages(locale) {
   if (localeMessagesCache.has(locale)) {
     return await localeMessagesCache.get(locale);
@@ -631,6 +657,7 @@ async function loadLocaleMessages(locale) {
 
   const promise = (async () => {
     try {
+      if (globalThis.__NUVIO_PLATFORM__ === "vega") return await loadVegaMessages(locale);
       return await loadJsonFile(`i18n/${locale}.json`);
     } catch (_) {
       // Unbuilt development trees can still load the source XML files below.
@@ -667,6 +694,8 @@ function warnMissingKey(locale, key) {
   console.warn(`Missing translation for "${key}" in locale "${locale}"`);
 }
 
+let localeInitSeq = 0;
+
 export const I18n = {
   async init(preferred = null) {
     const locale = resolvePreferredLocale(preferred);
@@ -677,26 +706,34 @@ export const I18n = {
       return await initPromise;
     }
 
+    // The newest request wins: a slower earlier load must not overwrite the
+    // locale that a later init() already switched to.
+    const seq = ++localeInitSeq;
     currentLocale = locale;
     initPromise = (async () => {
-      activeMessages = await loadLocaleMessages(locale);
-      initialized = true;
+      const [loaded] = await Promise.all([
+        loadLocaleMessages(locale),
+        prepareLayoutDirection(this.isRtl(locale))
+      ]);
+      if (seq === localeInitSeq) {
+        activeMessages = loaded;
+        currentLocale = locale;
+        initialized = true;
+      }
       return currentLocale;
     })();
 
     try {
       return await initPromise;
     } finally {
-      initPromise = null;
+      if (seq === localeInitSeq) {
+        initPromise = null;
+      }
     }
   },
 
   getLocale() {
     return initialized ? currentLocale : resolvePreferredLocale();
-  },
-
-  resolveLocale(preferred = null) {
-    return resolvePreferredLocale(preferred);
   },
 
   isRtl(locale = this.getLocale()) {
@@ -729,6 +766,15 @@ export const I18n = {
     return interpolate(options?.fallback ?? key, params);
   },
 
+  /** The localized text without interpolating its placeholders, or the fallback. */
+  tTemplate(key, fallback = key) {
+    if (typeof activeMessages[key] === "string") return activeMessages[key];
+    const aliasedKey = KEY_ALIASES[key];
+    if (aliasedKey && typeof activeMessages[aliasedKey] === "string")
+      return activeMessages[aliasedKey];
+    return fallback;
+  },
+
   getQuantityString(key, count, params = [count]) {
     const locale = this.getLocale();
     let category = Number(count) === 1 ? "one" : "other";
@@ -746,6 +792,7 @@ export const I18n = {
     const locale = this.getLocale();
     if (typeof document !== "undefined" && document?.documentElement) {
       document.documentElement.lang = locale;
+      applyLayoutDirection(this.isRtl(locale));
     }
     return locale;
   }

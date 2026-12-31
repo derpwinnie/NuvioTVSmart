@@ -1,6 +1,8 @@
-import { renderBrandWordmarkImage } from "./brandWordmark.js";
 import { isModernTvProfile } from "../../platform/tvPerformancePolicy.js";
-import { getTvRuntimePerformanceProfile } from "../../platform/tvRuntimePerformance.js";
+import {
+  getTvArtworkPixelRatio,
+  getTvRuntimePerformanceProfile
+} from "../../platform/tvRuntimePerformance.js";
 
 let loadingIndicatorSequence = 0;
 
@@ -13,7 +15,7 @@ export function syncLoadingIndicatorPalette(palette) {
     /#[0-9a-f]{6}/gi
   ) || ["#f5f5f5"];
   if (nextColors.join(",") !== loadingAccentColors.join(",")) {
-    document.querySelectorAll(".home-loading-spinner.has-loader-sprite").forEach((node) => {
+    document.querySelectorAll(".has-loader-sprite").forEach((node) => {
       node.classList.remove("has-loader-sprite");
       node.style.removeProperty("--loader-sprite");
     });
@@ -36,11 +38,18 @@ export function syncLoadingIndicatorPalette(palette) {
   scheduleLoaderSprite();
 }
 
-// Home mounts a large DOM and lays it out in one long task, so an animation
-// that repaints stroke-dash data stalls exactly when the loader is visible.
-// The same Android frames are pre-rendered into a strip and scrolled with a
+// Home mounts a large DOM and lays it out in one long task, and a player seek
+// keeps the main thread busy too, so an animation that repaints stroke-dash
+// data stalls exactly when the loader is visible.
+// The same Android frames are pre-rendered into a sheet and scrolled with a
 // transform, which the compositor keeps running through that task.
 const LOADER_SPRITE_SIZE = 96;
+// Rows of 12 keep the sheet narrower than the screen: Tizen 4 draws only the
+// first 1920px of a wider one, stretched over its whole width.
+// components-06.css moves over the same grid.
+const LOADER_SPRITE_COLUMNS = 12;
+const LOADER_SPRITE_HOSTS = ["home-loading-spinner", "player-buffering-ring"];
+const LOADER_SPRITE_HOST_SELECTOR = LOADER_SPRITE_HOSTS.map((name) => `.${name}`).join(", ");
 // Modern TVs get a 60 fps strip; constrained and legacy TVs get half the
 // frames, which halves the decoded texture and still looks smooth on their
 // slower panels.
@@ -48,7 +57,9 @@ const LOADER_SPRITE_FRAMES_MODERN = 120;
 const LOADER_SPRITE_FRAMES_CONSTRAINED = 60;
 
 let loaderSprite = null;
-let loaderSpritePending = false;
+let loaderSpriteScheduled = false;
+let requestedLoaderSprite = null;
+const encodingLoaderSprites = new Set();
 
 function loadingIndicatorEase(value) {
   if (value <= 0) return 0;
@@ -71,11 +82,13 @@ function loadingIndicatorEase(value) {
 
 function drawLoaderSprite(colors, frames) {
   const size = LOADER_SPRITE_SIZE;
-  const ratio = Math.min(2, Math.max(1, Number(globalThis.devicePixelRatio) || 1));
+  const ratio = getTvArtworkPixelRatio();
   const canvas = document.createElement("canvas");
-  canvas.width = size * frames * ratio;
-  canvas.height = size * ratio;
-  const context = canvas.getContext("2d");
+  canvas.width = size * LOADER_SPRITE_COLUMNS * ratio;
+  canvas.height = size * (frames / LOADER_SPRITE_COLUMNS) * ratio;
+  // The strip is drawn once and read straight back by toBlob. Keep it in CPU
+  // memory: reading a large GPU canvas back blocked VIDAA for 21 s.
+  const context = canvas.getContext("2d", { willReadFrequently: true });
   if (!context || typeof canvas.toBlob !== "function") return Promise.resolve(null);
   context.scale(ratio, ratio);
   context.lineCap = "round";
@@ -94,7 +107,10 @@ function drawLoaderSprite(colors, frames) {
     const startAngle = -90 + (frame / 60) * 363 + start * 3.6;
     const sweep = (end - start) * 3.6;
     context.save();
-    context.translate(index * size, 0);
+    context.translate(
+      (index % LOADER_SPRITE_COLUMNS) * size,
+      Math.floor(index / LOADER_SPRITE_COLUMNS) * size
+    );
     context.beginPath();
     context.arc(
       center,
@@ -106,9 +122,7 @@ function drawLoaderSprite(colors, frames) {
     context.stroke();
     context.restore();
   }
-  return new Promise((resolve) => {
-    canvas.toBlob((blob) => resolve(blob ? URL.createObjectURL(blob) : null), "image/png");
-  });
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
 }
 
 export function resolveLoaderSpriteDelay(node) {
@@ -119,13 +133,16 @@ export function resolveLoaderSpriteDelay(node) {
 
 function applyLoaderSpriteToMounted() {
   if (!loaderSprite || typeof document === "undefined") return;
-  document.querySelectorAll(".home-loading-spinner").forEach((node) => {
+  document.querySelectorAll(LOADER_SPRITE_HOST_SELECTOR).forEach((node) => {
+    // A strip that becomes ready mid-loader must continue from the frame the
+    // SVG arc is already showing, not restart at frame 0. Read the arc before
+    // has-loader-sprite pauses it; an already paused strip keeps its offset.
+    if (!node.classList.contains("has-loader-sprite")) {
+      node.style.setProperty("--loader-sprite-delay", resolveLoaderSpriteDelay(node));
+    }
     node.classList.add("has-loader-sprite");
     node.classList.toggle("has-loader-sprite-60", loaderSprite.frames <= 60);
     node.style.setProperty("--loader-sprite", `url(${loaderSprite.url})`);
-    // A strip that becomes ready mid-loader must continue from the frame the
-    // SVG arc is already showing, not restart at frame 0.
-    node.style.setProperty("--loader-sprite-delay", resolveLoaderSpriteDelay(node));
   });
 }
 
@@ -135,40 +152,52 @@ export function loaderSpriteFramesFor(profile) {
     : LOADER_SPRITE_FRAMES_CONSTRAINED;
 }
 
+async function buildLoaderSprite() {
+  loaderSpriteScheduled = false;
+  // The theme can change between mounting the splash and the first idle callback.
+  const { key, frames } = requestedLoaderSprite;
+  if (loaderSprite?.key === key || encodingLoaderSprites.has(key)) return;
+
+  encodingLoaderSprites.add(key);
+  let url;
+  try {
+    const blob = await drawLoaderSprite(loadingAccentColors, frames);
+    if (!blob || key !== requestedLoaderSprite.key) return;
+    url = URL.createObjectURL(blob);
+  } catch {
+    // Keep the SVG running and let the next request retry.
+    return;
+  } finally {
+    encodingLoaderSprites.delete(key);
+  }
+  if (loaderSprite?.url) URL.revokeObjectURL(loaderSprite.url);
+  loaderSprite = { url, key, frames };
+  applyLoaderSpriteToMounted();
+}
+
 function scheduleLoaderSprite() {
-  if (typeof window === "undefined" || loaderSpritePending) return;
+  if (typeof window === "undefined") return;
   const profile = getTvRuntimePerformanceProfile();
   if (!profile?.isTvRuntime) return;
   const frames = loaderSpriteFramesFor(profile);
   const key = `${loadingAccentColors.join(",")}|${frames}`;
+  requestedLoaderSprite = { key, frames };
   if (loaderSprite?.key === key) {
     applyLoaderSpriteToMounted();
     return;
   }
-  loaderSpritePending = true;
-  const build = () => {
-    loaderSpritePending = false;
-    const currentKey = `${loadingAccentColors.join(",")}|${frames}`;
-    void drawLoaderSprite(loadingAccentColors, frames).then((url) => {
-      if (!url) return;
-      if (currentKey !== `${loadingAccentColors.join(",")}|${frames}`) {
-        URL.revokeObjectURL(url);
-        return;
-      }
-      if (loaderSprite?.url) URL.revokeObjectURL(loaderSprite.url);
-      loaderSprite = { url, key: currentKey, frames };
-      applyLoaderSpriteToMounted();
-    });
-  };
+  if (loaderSpriteScheduled || encodingLoaderSprites.has(key)) return;
+  loaderSpriteScheduled = true;
   if (typeof globalThis.requestIdleCallback === "function") {
-    globalThis.requestIdleCallback(build, { timeout: 2500 });
+    globalThis.requestIdleCallback(buildLoaderSprite, { timeout: 2500 });
   } else {
-    setTimeout(build, 1200);
+    setTimeout(buildLoaderSprite, 1200);
   }
 }
 
 function getLoaderSprite(className) {
-  if (!className.split(/\s+/).includes("home-loading-spinner")) return null;
+  const classes = className.split(/\s+/);
+  if (!LOADER_SPRITE_HOSTS.some((name) => classes.includes(name))) return null;
   return loaderSprite || null;
 }
 
@@ -187,16 +216,6 @@ function escapeAttribute(value = "") {
     .replace(/"/g, "&quot;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
-}
-
-export function renderLogoLoadingMarkup(options = {}) {
-  const className = String(options?.className || "").trim();
-  const label = String(options?.label || "Loading").trim() || "Loading";
-  return `
-    <div class="app-loading-screen${className ? ` ${escapeAttribute(className)}` : ""}" aria-label="${escapeAttribute(label)}">
-      ${renderBrandWordmarkImage({ className: "app-loading-logo" })}
-    </div>
-  `;
 }
 
 export function renderLoadingIndicator(options = {}) {
@@ -223,14 +242,4 @@ export function renderLoadingIndicator(options = {}) {
       </svg>
     </span>
   `;
-}
-
-export function createLoadingIndicator(text = "Loading...") {
-  const node = document.createElement("div");
-  node.className = "card";
-  node.innerHTML = `
-    ${renderLoadingIndicator({ label: text })}
-    <p>${text}</p>
-  `;
-  return node;
 }

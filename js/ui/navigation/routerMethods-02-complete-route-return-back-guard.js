@@ -1,5 +1,11 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./router.js";
+import { startSidebarExitTransition } from "./sidebarExitTransition.js";
+
+function notifyRouteChanged() {
+  if (typeof globalThis.dispatchEvent === "function" && typeof Event === "function") {
+    globalThis.dispatchEvent(new Event("nuvio-route-changed"));
+  }
+}
 
 export function createRouterMethods02() {
   const {
@@ -18,10 +24,43 @@ export function createRouterMethods02() {
     TIZEN_ROUTE_RETURN_BACK_GUARD_MS,
     WEBOS_NON_RESTORABLE_ROUTES,
     getStackEntryRoute,
-    resetVidaaNavigationActivity
+    getStackEntryParams
   } = internals;
 
   return {
+    async resolveRouteScreen(routeName) {
+      const route = this.routes ? this.routes[routeName] : null;
+      if (!route) {
+        return null;
+      }
+      if (!route.__nuvioChunkedRoute) {
+        return route;
+      }
+      if (!route.__nuvioLoadPromise) {
+        let loadPromise;
+        try {
+          loadPromise = Promise.resolve(route.load());
+        } catch (error) {
+          loadPromise = Promise.reject(error);
+        }
+        route.__nuvioLoadPromise = loadPromise
+          .then((screen) => {
+            if (!screen || typeof screen.mount !== "function") {
+              throw new Error(`Route chunk did not provide a screen for "${routeName}"`);
+            }
+            if (this.routes[routeName] === route) {
+              this.routes[routeName] = screen;
+            }
+            return screen;
+          })
+          .catch((error) => {
+            route.__nuvioLoadPromise = null;
+            console.warn(`Failed to load route screen "${routeName}"`, error);
+            return null;
+          });
+      }
+      return route.__nuvioLoadPromise;
+    },
     completeRouteReturnBackGuard(navigationId) {
       if (navigationId !== this.routeReturnBackGuardNavigationId || !this.routeReturnBackGuardActive) {
         return;
@@ -91,7 +130,7 @@ export function createRouterMethods02() {
       if (!Platform.isWebOS() || this.historyInitialized || !window?.history) {
         return false;
       }
-      const homeState = { route: "home", params: {}, previousRoute: null };
+      const homeState = { route: "home", params: {}, previousRoute: null, stackDepth: 0 };
       if (typeof window.history.replaceState !== "function" || typeof window.history.pushState !== "function") {
         return false;
       }
@@ -130,21 +169,64 @@ export function createRouterMethods02() {
       }
       const navigationStart = ROUTER_PERF_DEBUG ? routerPerfNow() : 0;
 
+      this.cancelPendingHistoryBackFallback?.();
+      // An explicit navigation supersedes any history traversal that has not
+      // completed yet, so its watchdog must not replay the old destination.
+      this.cancelPendingNavigationFallback?.();
+      this.pendingHistoryReturn = null;
+      this.pendingPostPlayNavigation = null;
+
       const fromHistory = Boolean(options?.fromHistory);
       const skipStackPush = Boolean(options?.skipStackPush);
       const replaceHistory = Boolean(options?.replaceHistory);
+      // Android popUpTo(previous, inclusive): the current route is replaced in
+      // history instead of staying underneath, so Back reaches the destination
+      // below it.
+      const dropCurrentRoute = Boolean(options?.dropCurrentRoute);
       const targetParams = params || {};
-      const routeReturnBackGuardNavigationId = this.beginRouteReturnBackGuard(options?.isBackNavigation);
 
-      const Screen = this.routes[routeName];
+      const routeEntry = this.routes[routeName];
 
-      if (!Screen) {
+      if (!routeEntry) {
         console.error("Route not found:", routeName);
         return;
       }
-      // A held arrow belongs to the previous screen. A missed firmware keyup
-      // must not keep the newly opened screen's loading paused for one second.
-      if (Platform.isVidaa?.()) resetVidaaNavigationActivity();
+
+      const navigationSequence = Number(this._navigationSequence || 0) + 1;
+      this._navigationSequence = navigationSequence;
+      let Screen = routeEntry;
+      if (routeEntry.__nuvioChunkedRoute) {
+        Screen = await this.resolveRouteScreen(routeName);
+        if (!Screen) {
+          // Startup on webOS can restore a lazy route before Home is mounted.
+          // There is no current screen to keep in that case, so leaving the
+          // splash up (and the boot guard active) would strand the app. Home
+          // is eager and always available; the failed route stays retryable.
+          if (this._navigationSequence === navigationSequence && !this.current && routeName !== "home" && this.routes.home) {
+            if (
+              this.historyInitialized &&
+              Platform.isWebOS() &&
+              !this.webOsHomeBackGuardInitialized &&
+              this.stack.length === 1 &&
+              getStackEntryRoute(this.stack[0]) === "home"
+            ) {
+              // seedWebOsResumeBackStack already added the Home overlay guard
+              // entry and logical root for the restored route. Reuse the guard
+              // entry and drop the logical root so Back on Home behaves the same
+              // as after a normal launch.
+              this.webOsHomeBackGuardInitialized = true;
+              this.stack.length = 0;
+            }
+            return this.navigate("home", {}, { replaceHistory: true, skipStackPush: true });
+          }
+          return;
+        }
+        if (this._navigationSequence !== navigationSequence) {
+          return;
+        }
+      }
+
+      const routeReturnBackGuardNavigationId = this.beginRouteReturnBackGuard(options?.isBackNavigation);
 
       const bootGuard = globalThis.NuvioBootGuard;
       if (bootGuard && typeof bootGuard.stage === "function") {
@@ -153,40 +235,47 @@ export function createRouterMethods02() {
 
       // Cleanup current
       const previousRoute = this.current;
-      const shouldSkipPush = skipStackPush || NON_BACKSTACK_ROUTES.has(previousRoute);
       if (this.current && this.current !== routeName) {
-        this.captureCurrentRouteState();
-        this.routes[this.current].cleanup?.();
-        if (!shouldSkipPush) {
-          this.stack.push({
-            route: this.current,
-            params: this.currentParams || {}
-          });
-        }
-      } else if (this.current === routeName) {
-        this.captureCurrentRouteState();
-        this.routes[this.current].cleanup?.();
+        startSidebarExitTransition(this.routes[this.current]?.container, this.current, routeName);
       }
-
-      // Android recreates Search when entering profile selection; keep only same-session snapshots.
-      if (routeName === "profileSelection" && String(targetParams.mode || "selection").toLowerCase() !== "management") {
-        RouteStateStore.clear("route:search");
-      }
-
-      this.current = routeName;
-      this.currentParams = targetParams;
-      const navigationContext = this.resolveNavigationContext(routeName, this.currentParams, {
-        ...options,
-        previousRoute
-      });
-
-      this.pendingMountParams = targetParams;
+      const shouldSkipPush = skipStackPush || dropCurrentRoute || NON_BACKSTACK_ROUTES.has(previousRoute);
       try {
+        if (this.current) {
+          this.captureCurrentRouteState();
+          this.routes[this.current].cleanup?.();
+          // Android keeps every visit, including one movie opened from another.
+          if (!shouldSkipPush && (this.current !== routeName || !replaceHistory)) {
+            this.stack.push({
+              route: this.current,
+              params: this.currentParams || {}
+            });
+          }
+        }
+        // A browser Back lands on an earlier visit: drop it and everything above
+        // it, as Android's popBackStack() does.
+        if (options?.stackDepth < this.stack.length) {
+          this.stack.length = options.stackDepth;
+        }
+
+        // Android recreates Search when entering profile selection; keep only same-session snapshots.
+        if (routeName === "profileSelection" && String(targetParams.mode || "selection").toLowerCase() !== "management") {
+          RouteStateStore.clear("route:search");
+        }
+
+        this.current = routeName;
+        this.currentParams = targetParams;
+        notifyRouteChanged();
+        const navigationContext = this.resolveNavigationContext(routeName, this.currentParams, {
+          ...options,
+          previousRoute
+        });
+
+        this.pendingMountParams = targetParams;
         await Screen.mount(this.currentParams, navigationContext);
       } finally {
         if (this.pendingMountParams === targetParams) this.pendingMountParams = null;
+        this.completeRouteReturnBackGuard(routeReturnBackGuardNavigationId);
       }
-      this.completeRouteReturnBackGuard(routeReturnBackGuardNavigationId);
       logRouterPerf("navigate", {
         ms: Number((routerPerfNow() - navigationStart).toFixed(2)),
         route: routeName,
@@ -207,14 +296,17 @@ export function createRouterMethods02() {
           // Test fixtures build `internals` by hand and may omit the timing hook.
           markBootTiming?.(`first-route:${routeName}`);
         }
-        bootGuard.ready();
+        bootGuard.ready(routeName === "home" && Screen.isInitialHomeLoading);
       }
 
       if (window?.history && typeof window.history.pushState === "function") {
         const state = {
           route: this.current,
           params: this.currentParams,
-          previousRoute: previousRoute || null
+          // A dropped route is not in history anymore, so the entry left below
+          // this one is the new stack top.
+          previousRoute: (dropCurrentRoute ? getStackEntryRoute(this.stack[this.stack.length - 1]) : previousRoute) || null,
+          stackDepth: this.stack.length
         };
         if (!this.historyInitialized) {
           window.history.replaceState(state, "");
@@ -284,12 +376,18 @@ export function createRouterMethods02() {
           options: { ...navigateOptions, replaceHistory: false },
           sourceRoute: "player",
           expectedRoute: getStackEntryRoute(this.stack[this.stack.length - 1]),
+          // Kept so the lost-traversal fallback can rebuild the retained root's
+          // entry without depending on the browser having moved.
+          expectedParams: getStackEntryParams(this.stack[this.stack.length - 1]),
           requestedAt: Date.now()
         };
+        const pending = this.pendingPostPlayNavigation;
         try {
           window.history.go(-historySteps);
+          this.armPendingNavigationFallback?.(pending, "postPlay");
           return true;
         } catch (error) {
+          this.cancelPendingNavigationFallback?.();
           this.pendingPostPlayNavigation = null;
           console.warn("Failed to compact post-play browser history", error);
         }
@@ -299,6 +397,7 @@ export function createRouterMethods02() {
       return true;
     },
     async consumePendingPostPlayNavigation(state = null) {
+      this.cancelPendingNavigationFallback?.();
       const pending = this.pendingPostPlayNavigation;
       if (!pending) {
         return false;
@@ -319,28 +418,6 @@ export function createRouterMethods02() {
       }
       await this.navigate(pending.route, pending.params, pending.options);
       return true;
-    },
-    async backFromPendingNavigation() {
-      // The current history entry still represents the caller until mount completes.
-      // Restore that entry in place so a fast Back neither skips it nor records a stale route.
-      const historyState = window?.history?.state || null;
-      const targetRoute = String(historyState?.route || "");
-
-      if (targetRoute && this.routes[targetRoute]) {
-        const previous = this.stack[this.stack.length - 1];
-        const previousRoute = typeof previous === "string" ? previous : previous?.route;
-        if (previousRoute === targetRoute) {
-          this.stack.pop();
-        }
-        await this.navigate(targetRoute, historyState.params || {}, {
-          fromHistory: true,
-          skipStackPush: true,
-          isBackNavigation: true
-        });
-        return;
-      }
-
-      await this.back({ skipConsume: true, skipHistory: true });
     }
   };
 }

@@ -1,4 +1,6 @@
 import { mediaServerRequest, serverEndpoint } from "./mediaBrowserClient.js";
+import { isPlexConnection, plexEpisodes, plexLibraryItems } from "./plexClient.js";
+import { withRequestTimeout } from "../../core/network/requestTimeout.js";
 import { TmdbService } from "../../core/tmdb/tmdbService.js";
 
 const indexes = new Map();
@@ -50,24 +52,30 @@ export function matchingEpisode(items, item) {
     ? null
     : matches[0];
 }
-export async function findServerEpisode(connection, seriesId, item, signal) {
+export async function serverEpisodes(connection, seriesId, query, signal) {
+  if (isPlexConnection(connection)) return plexEpisodes(connection, seriesId, { signal });
   const data = await mediaServerRequest(
     connection,
     `/Shows/${encodeURIComponent(seriesId)}/Episodes`,
-    {
-      query: {
-        userId: connection.remoteUserId,
-        season: item.season,
-        fields: "PremiereDate",
-        enableImages: false,
-        enableUserData: false
-      },
-      signal
-    }
+    { query: { userId: connection.remoteUserId, ...query }, signal }
   );
-  return matchingEpisode(data?.Items, item);
+  return data?.Items || [];
 }
-async function convertedIds(item) {
+export async function findServerEpisode(connection, seriesId, item, signal) {
+  const episodes = await serverEpisodes(
+    connection,
+    seriesId,
+    {
+      season: item.season,
+      fields: "PremiereDate",
+      enableImages: false,
+      enableUserData: false
+    },
+    signal
+  );
+  return matchingEpisode(episodes, item);
+}
+export async function externalIdsWithConversions(item) {
   const ids = watchedExternalIds(item);
   if (!ids.imdb && !ids.tmdb) return ids;
   let timer;
@@ -119,12 +127,10 @@ export async function mirrorWatchTargets(connections, item) {
       )
   );
   if (!connections.length) return [];
-  const ids = await convertedIds(item);
+  const ids = await externalIdsWithConversions(item);
   if (!Object.keys(ids).length) return [];
-  const targets = new Map();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
-  try {
+  return withRequestTimeout(async (signal) => {
+    const targets = new Map();
     for (const connection of connections.filter(
       (entry) => entry.enabled && entry.useCatalogMetadata
     )) {
@@ -140,21 +146,28 @@ export async function mirrorWatchTargets(connections, item) {
             const seen = new Set();
             for (let startIndex = 0; ; startIndex += 500) {
               const endpoint = serverEndpoint(connection, "items");
-              const data = await mediaServerRequest(connection, endpoint.path, {
-                signal: controller.signal,
-                query: {
-                  ...endpoint.query,
-                  parentId: library.id,
-                  recursive: true,
-                  includeItemTypes: episode ? "Series" : "Movie",
-                  fields: "ProviderIds",
-                  enableImages: false,
-                  enableUserData: false,
-                  enableTotalRecordCount: true,
-                  startIndex,
-                  limit: 500
-                }
-              });
+              const data = isPlexConnection(connection)
+                ? await plexLibraryItems(
+                    connection,
+                    library,
+                    { start: startIndex, limit: 500, sort: "titleSort" },
+                    signal
+                  )
+                : await mediaServerRequest(connection, endpoint.path, {
+                    signal,
+                    query: {
+                      ...endpoint.query,
+                      parentId: library.id,
+                      recursive: true,
+                      includeItemTypes: episode ? "Series" : "Movie",
+                      fields: "ProviderIds",
+                      enableImages: false,
+                      enableUserData: false,
+                      enableTotalRecordCount: true,
+                      startIndex,
+                      limit: 500
+                    }
+                  });
               if (!Array.isArray(data?.Items)) throw new Error("servers_watched_failed");
               for (const candidate of data.Items) {
                 if (!candidate.Id || seen.has(candidate.Id))
@@ -181,7 +194,7 @@ export async function mirrorWatchTargets(connections, item) {
           if (candidate.IsMissing || !externalIdsMatch(ids, watchedExternalIds(candidate)))
             continue;
           const match = episode
-            ? await findServerEpisode(connection, candidate.Id, item, controller.signal)
+            ? await findServerEpisode(connection, candidate.Id, item, signal)
             : candidate;
           if (match?.Id)
             targets.set(`${connection.id}:${match.Id}`, {
@@ -192,7 +205,5 @@ export async function mirrorWatchTargets(connections, item) {
       }
     }
     return [...targets.values()];
-  } finally {
-    clearTimeout(timeout);
-  }
+  }, 12000);
 }

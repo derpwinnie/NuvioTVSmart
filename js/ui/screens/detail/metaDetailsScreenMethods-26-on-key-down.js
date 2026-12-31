@@ -1,6 +1,5 @@
 import { openDetailShuffle } from "./detailEpisodeShuffle.js";
 import { ProfileManager } from "../../../core/profile/profileManager.js";
-/* eslint-disable no-unused-vars */
 import * as internals from "./metaDetailsScreenContext.js";
 
 export function createMetaDetailsScreenMethods26() {
@@ -20,8 +19,7 @@ export function createMetaDetailsScreenMethods26() {
     isBackEvent,
     getDpadDirection,
     getTrailerSeekStepSeconds,
-    getTrailerMediaAction,
-    buildYoutubeEmbedUrl
+    getTrailerMediaAction
   } = internals;
 
   return {
@@ -193,6 +191,11 @@ export function createMetaDetailsScreenMethods26() {
         if (current.classList.contains("focusable")) this.openSynopsis();
         return;
       }
+      if (action === "retryDetail") {
+        void this.mount(this.params);
+        return;
+      }
+
       if (action === "goBack") {
         if (this.navigateBackFromDetail()) {
           return;
@@ -272,20 +275,7 @@ export function createMetaDetailsScreenMethods26() {
       }
 
       if (action === "openSharedTrailer") {
-        const ytId = String(current.dataset.trailerYtId || "").trim();
-        if (ytId) {
-          this.trailerSource = {
-            kind: "youtube",
-            ytId,
-            embedUrl: buildYoutubeEmbedUrl(ytId, { muted: false })
-          };
-          this.playTrailer({
-            muted: false,
-            restart: true,
-            initiatedByUser: true,
-            preserveSource: true
-          });
-        }
+        this.playSharedTrailerFromNode(current);
         return;
       }
 
@@ -352,6 +342,11 @@ export function createMetaDetailsScreenMethods26() {
 
       if (action === "openTmdbEntity") {
         this.openTmdbEntityFromNode(current);
+        return;
+      }
+
+      if (action === "rateTitle") {
+        this.openTitleRatingDialog();
         return;
       }
 

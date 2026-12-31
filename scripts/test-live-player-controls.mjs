@@ -79,10 +79,17 @@ test("watch clock counts playing wall time, excludes pauses/buffering, resets fo
 
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
 const { PlayerController } = await import("../js/core/player/playerController.js");
+const { Platform } = await import("../js/platform/index.js");
 const { createPlayerScreenMethods29 } =
   await import("../js/ui/screens/player/playerScreenMethods-29-sync-post-play-player-surface.js");
 const { createPlayerScreenMethods31 } =
   await import("../js/ui/screens/player/playerScreenMethods-31-seek-playback-seconds.js");
+const { createPlayerScreenMethods08 } =
+  await import("../js/ui/screens/player/playerScreenMethods-08-update-active-skip-interval.js");
+const { createPlayerScreenMethods09 } =
+  await import("../js/ui/screens/player/playerScreenMethods-09-render-skip-intro-button.js");
+const { createPlayerScreenMethods64 } =
+  await import("../js/ui/screens/player/playerScreenMethods-64-move-sources-focus.js");
 const { createPlayerScreenMethods32 } =
   await import("../js/ui/screens/player/playerScreenMethods-32-update-ui-tick.js");
 const { createPlayerScreenMethods69 } =
@@ -220,6 +227,64 @@ test("pause overlay suppresses its clock only for live, preserves title and cast
   }
 });
 
+test("still-watching countdown tick updates only the status label", () => {
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  const originalPause = PlayerController.pause;
+  let intervalCallback = null;
+  globalThis.setInterval = (callback) => {
+    intervalCallback = callback;
+    return 1;
+  };
+  globalThis.clearInterval = () => {};
+  PlayerController.pause = () => {};
+  try {
+    let innerHtmlWrites = 0;
+    const status = { textContent: "" };
+    const overlay = {
+      ...node(),
+      get innerHTML() {
+        return "";
+      },
+      set innerHTML(_value) {
+        innerHtmlWrites += 1;
+      },
+      querySelector(selector) {
+        return selector === ".player-still-watching-status" ? status : null;
+      }
+    };
+    const screenState = {
+      ...createPlayerScreenMethods20(),
+      uiRefs: { pauseOverlay: overlay },
+      stillWatchingPromptVisible: false,
+      nextEpisodeLaunching: false,
+      stillWatchingPromptCountdownSec: 0,
+      paused: false,
+      episodes: [],
+      isBufferingForPauseOverlay: () => false,
+      resolveNextEpisodeInfo: () => ({ hasAired: true, videoId: "ep-2", episodeLabel: "S2E2" }),
+      updateMediaSessionPlaybackState() {},
+      setControlsVisible() {}
+    };
+
+    screenState.enterStillWatchingPromptMode();
+    assert.equal(innerHtmlWrites, 1, "the prompt renders once when it opens");
+    assert.ok(intervalCallback, "the countdown timer is armed");
+
+    intervalCallback();
+    assert.equal(innerHtmlWrites, 1, "a countdown tick must not rebuild the prompt");
+    assert.match(status.textContent, /59/);
+
+    intervalCallback();
+    assert.equal(innerHtmlWrites, 1);
+    assert.match(status.textContent, /58/);
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+    PlayerController.pause = originalPause;
+  }
+});
+
 test("remote Up bypasses absent live bar; VOD still focuses progress", async () => {
   globalThis.document = { activeElement: null };
   for (const type of ["channel", "movie"]) {
@@ -247,6 +312,8 @@ test("remote Up bypasses absent live bar; VOD still focuses progress", async () 
 
 const { createPlayerScreenMethods28 } =
   await import("../js/ui/screens/player/playerScreenMethods-28-unbind-video-events.js");
+const { createPlayerVideoLifecycleHandlers } =
+  await import("../js/ui/screens/player/playerVideoLifecycleHandlers.js");
 test("control row shows available audio/subtitles and reports the actual play/pause action", () => {
   const s = {
     ...createPlayerScreenMethods28(),
@@ -261,6 +328,14 @@ test("control row shows available audio/subtitles and reports the actual play/pa
     ["playPause", "source", "more"]
   );
   assert.equal(s.getControlDefinitions()[0].title, "Pause");
+  const moreControl = s.getControlDefinitions().find((c) => c.action === "more");
+  assert.equal(
+    moreControl.label,
+    undefined,
+    "More uses the Android chevron icon, not a small text glyph"
+  );
+  assert.equal(moreControl.icon, "assets/icons/ic_player_chevron_right.svg");
+  assert.equal(moreControl.useMask, true);
   s.hasSubtitleTracksAvailable = () => true;
   s.hasAudioTracksAvailable = () => true;
   assert.deepEqual(
@@ -269,6 +344,84 @@ test("control row shows available audio/subtitles and reports the actual play/pa
   );
   s.getPlaybackControlPaused = () => true;
   assert.equal(s.getControlDefinitions()[0].title, "Play");
+});
+
+test("a track reload does not flip the OSD to Play on any TV", () => {
+  const previousPlatform = Platform.current;
+  const previousIsPlaying = PlayerController.isPlaying;
+  const previousIsPlaybackEnded = PlayerController.isPlaybackEnded;
+  try {
+    for (const platform of ["tizen", "webos", "vega"]) {
+      Platform.current = { name: platform };
+      PlayerController.isPlaying = true;
+      PlayerController.isPlaybackEnded = () => false;
+
+      const s = {
+        ...createPlayerScreenMethods28(),
+        ...createPlayerScreenMethods20(),
+        paused: true,
+        pauseOverlayVisible: true,
+        startupAudioGateActive: false,
+        isExternalFrameMode: () => false,
+        isBufferingForPauseOverlay: () => false,
+        updateMediaSessionPlaybackState() {},
+        dismissPauseOverlay() {
+          this.pauseOverlayVisible = false;
+        },
+        renderControlButtons() {},
+        clearPlaybackStallGuard() {},
+        schedulePauseOverlay() {},
+        canShowPauseOverlay() {
+          return this.paused;
+        }
+      };
+
+      assert.equal(s.isTvPlaybackIntentActive(), true, `${platform} keeps its play intent`);
+      assert.equal(s.getPlaybackControlPaused(), false);
+      assert.equal(s.syncNativePausedStateForPauseOverlay(), false);
+      assert.equal(s.paused, false, `${platform} clears the stale paused state`);
+      assert.equal(s.pauseOverlayVisible, false, `${platform} dismisses the pause overlay`);
+
+      // PlayerController.play() pauses the HTML element while it tears the old
+      // source down. The lifecycle pause event must not override the intent.
+      s.paused = false;
+      s.hasPresentedPlaybackFrame = false;
+      s.playbackEngineValidated = false;
+      s.setControlsVisible = () => {};
+      s.updateUiTick = () => {};
+      createPlayerVideoLifecycleHandlers.call(s, PlayerController.video, () => false).onPause();
+      assert.equal(s.paused, false, `${platform} ignores the reload pause event`);
+
+      PlayerController.isPlaying = false;
+      s.paused = true;
+      assert.equal(s.isTvPlaybackIntentActive(), false);
+      assert.equal(
+        s.getPlaybackControlPaused(),
+        true,
+        `${platform} still shows Play for a real pause`
+      );
+    }
+  } finally {
+    Platform.current = previousPlatform;
+    PlayerController.isPlaying = previousIsPlaying;
+    PlayerController.isPlaybackEnded = previousIsPlaybackEnded;
+  }
+});
+
+test("a user pause during the startup gate survives the native pause event", () => {
+  const s = {
+    ...createPlayerScreenMethods28(),
+    paused: true,
+    startupAudioGateActive: true,
+    updateMediaSessionPlaybackState() {}
+  };
+
+  createPlayerVideoLifecycleHandlers.call(s, PlayerController.video, () => false).onPause();
+  assert.equal(s.paused, true, "the user pause is not cleared by the gate pause event");
+
+  s.paused = false;
+  createPlayerVideoLifecycleHandlers.call(s, PlayerController.video, () => false).onPause();
+  assert.equal(s.paused, false, "a gate-induced pause keeps the OSD in its play state");
 });
 
 const { createPlayerScreenMethods68 } =
@@ -292,9 +445,68 @@ test("More opens the first supported extra action and closes onto Play/Pause", (
       s.getControlDefinitions()[s.controlFocusIndex].action,
       speeds.length > 1 ? "speed" : "aspect"
     );
+    const expandedControls = s.getControlDefinitions();
+    const streamInfo = expandedControls.find((c) => c.action === "streamInfo");
+    assert.equal(streamInfo.label, undefined, "Stream info must not render as a tiny text glyph");
+    assert.equal(streamInfo.icon, "assets/icons/ic_player_info.svg");
+    assert.equal(streamInfo.useMask, true);
+    const backFromMore = expandedControls.find((c) => c.action === "backFromMore");
+    assert.equal(backFromMore.label, undefined);
+    assert.equal(backFromMore.icon, "assets/icons/ic_player_chevron_left.svg");
+    assert.equal(backFromMore.useMask, true);
     s.performControlAction("backFromMore");
     assert.equal(s.getControlDefinitions()[s.controlFocusIndex].action, "playPause");
   }
+});
+
+test("a platform with a single aspect mode (webOS) hides Aspect Ratio and More focuses Stream info", () => {
+  const s = {
+    ...createPlayerScreenMethods28(),
+    ...createPlayerScreenMethods68(),
+    aspectModes: [{ id: "ORIGINAL" }],
+    getPlaybackControlPaused: () => false,
+    getPlayerUiState: () => ({}),
+    resolveNextEpisodeInfo: () => null,
+    hasSubtitleTracksAvailable: () => false,
+    hasAudioTracksAvailable: () => false,
+    getPlaybackSpeed: () => 1,
+    getPlaybackSpeedOptions: () => [1],
+    renderControlButtons() {}
+  };
+  s.performControlAction("more");
+  let actions = s.getControlDefinitions().map((c) => c.action);
+  assert.ok(!actions.includes("aspect"));
+  assert.equal(actions[s.controlFocusIndex], "streamInfo");
+  s.aspectModes = [{ id: "ORIGINAL" }, { id: "STRETCH" }];
+  actions = s.getControlDefinitions().map((c) => c.action);
+  assert.ok(actions.includes("aspect"));
+});
+
+const { createPlayerScreenMethods62 } =
+  await import("../js/ui/screens/player/playerScreenMethods-62-render-audio-control-item.js");
+
+test("speed dialog scrolls its rebuilt list so the focused row stays in view", () => {
+  const focused = { getBoundingClientRect: () => ({ top: 260, bottom: 320 }) };
+  const list = {
+    scrollTop: 0,
+    getBoundingClientRect: () => ({ top: 100, bottom: 200 }),
+    querySelector: (selector) => (selector === ".player-dialog-item.focused" ? focused : null)
+  };
+  const dialog = {
+    classList: { toggle() {} },
+    innerHTML: "",
+    querySelector: (selector) => (selector === ".player-dialog-list" ? list : null)
+  };
+  const s = {
+    ...createPlayerScreenMethods62(),
+    uiRefs: { speedDialog: dialog },
+    speedDialogVisible: true,
+    speedDialogIndex: 5,
+    getPlaybackSpeed: () => 1,
+    getPlaybackSpeedOptions: () => [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+  };
+  s.renderSpeedDialog();
+  assert.equal(list.scrollTop, 120);
 });
 
 const { createPlayerScreenMethods36 } =
@@ -477,7 +689,7 @@ test("initial live markup never flashes a VOD bar, end time or removed source li
     /id="playerProgressShell" class="player-progress-shell focusable hidden"/
   );
   assert.match(root.innerHTML, /id="playerEndsAt" class="player-ends-at hidden"/);
-  assert.match(root.innerHTML, /LIVE  0:00/);
+  assert.match(root.innerHTML, /LIVE {2}0:00/);
   assert.ok(!root.innerHTML.includes("playerStreamSource"));
 });
 
@@ -613,4 +825,135 @@ test("live progress bar is really hidden and playlist 5xx retries match Android"
   const retry = PlayerController.buildHlsConfig({}).playlistLoadPolicy.default.errorRetry;
   assert.equal(retry.maxNumRetry, 12);
   assert.equal(retry.maxRetryDelayMs, 5000);
+});
+
+test("slow first byte waits 15s like Android on fragments, keys and manifest", () => {
+  const config = PlayerController.buildHlsConfig({});
+  for (const policyName of ["fragLoadPolicy", "keyLoadPolicy"]) {
+    assert.equal(config[policyName].default.maxTimeToFirstByteMs, 15000, policyName);
+  }
+  // The provider extractor alone can take 20s; the 20s hls.js default cut it off.
+  assert.equal(config.manifestLoadPolicy.default.maxLoadTimeMs, 60000);
+});
+
+test("pause overlay hides the skip button until the overlay is dismissed", () => {
+  const skipButton = node();
+  skipButton.innerHTML = "";
+  skipButton.querySelector = () => null;
+  const pauseOverlay = node();
+  pauseOverlay.innerHTML = "";
+  const controlsOverlay = node();
+  const screen = {
+    ...createPlayerScreenMethods08(),
+    ...createPlayerScreenMethods09(),
+    ...createPlayerScreenMethods20(),
+    uiRefs: { skipIntro: skipButton, pauseOverlay, controlsOverlay },
+    activeSkipInterval: { type: "intro", startTime: 5, endTime: 30 },
+    skipIntervalDismissed: false,
+    skipIntroAutoHidden: false,
+    skipIntroCountdownProgress: 0,
+    skipIntroRenderedKey: "",
+    controlsVisible: true,
+    controlFocusZone: "buttons",
+    pauseOverlayVisible: false,
+    stillWatchingPromptVisible: false,
+    pauseOverlayMeta: { title: "Episode", cast: [] },
+    isSkipIntroPlaybackReady: () => true,
+    isPostPlayVisible: () => false,
+    isLivePlayback: () => false,
+    syncSkipIntroButtonProgress() {},
+    isBufferingForPauseOverlay: () => false,
+    getPlaybackDurationSeconds: () => 120,
+    isSeekBarAvailable: () => false
+  };
+
+  screen.renderSkipIntroButton();
+  assert.equal(skipButton.classList.contains("hidden"), false);
+  assert.match(skipButton.innerHTML, /player-skip-intro-btn/);
+
+  screen.pauseOverlayVisible = true;
+  screen.renderPauseOverlay();
+  assert.equal(skipButton.classList.contains("hidden"), true, "pause overlay owns the screen");
+  assert.equal(skipButton.innerHTML, "", "Android clears the skip interval while paused");
+  assert.equal(controlsOverlay.classList.contains("pause-overlay-active"), true);
+
+  screen.renderSkipIntroButton();
+  assert.equal(skipButton.classList.contains("hidden"), true, "the next tick keeps it hidden");
+
+  screen.controlsVisible = false;
+  screen.skipIntroAutoHidden = true;
+  screen.skipIntroCountdownProgress = 0.6;
+  screen.updateSkipIntroCountdown(1000);
+  assert.equal(screen.skipIntroAutoHidden, false, "Android resets auto-hide while paused");
+  assert.equal(screen.skipIntroCountdownProgress, 0);
+  screen.controlsVisible = true;
+
+  screen.pauseOverlayVisible = false;
+  screen.renderPauseOverlay();
+  assert.equal(
+    skipButton.classList.contains("hidden"),
+    false,
+    "dismissing the overlay restores the button"
+  );
+  assert.match(skipButton.innerHTML, /player-skip-intro-btn/);
+  assert.equal(controlsOverlay.classList.contains("pause-overlay-active"), false);
+});
+
+test("post-play window hides the skip button and keeps the playback surface", () => {
+  const classes = new Set();
+  const skipButton = {
+    innerHTML: "stale",
+    classList: {
+      toggle(name, enabled) {
+        enabled ? classes.add(name) : classes.delete(name);
+      },
+      contains: (name) => classes.has(name)
+    }
+  };
+  const skip = {
+    ...createPlayerScreenMethods09(),
+    uiRefs: { skipIntro: skipButton },
+    activeSkipInterval: { type: "movie-credits", startTime: 100, endTime: 110 },
+    skipIntervalDismissed: false,
+    skipIntroAutoHidden: false,
+    skipIntroCountdownProgress: 0,
+    skipIntroRenderedKey: "",
+    controlsVisible: false,
+    controlFocusZone: "buttons",
+    isSkipIntroPlaybackReady: () => true,
+    isPostPlayVisible: () => true,
+    getPlaybackDurationSeconds: () => 120,
+    isSeekBarAvailable: () => false
+  };
+  skip.renderSkipIntroButton();
+  assert.equal(skipButton.innerHTML, "", "Android clears the interval during post-play");
+  assert.equal(skipButton.classList.contains("hidden"), true);
+
+  const videoStyle = {};
+  const previousVideo = PlayerController.video;
+  const previousViewport = PlayerController.getPlayerViewportSize;
+  const previousDisplayRect = PlayerController.setAvPlayDisplayRect;
+  const rectCalls = [];
+  PlayerController.video = { videoWidth: 1920, videoHeight: 1080, style: videoStyle };
+  PlayerController.getPlayerViewportSize = () => ({ width: 1920, height: 1080 });
+  PlayerController.setAvPlayDisplayRect = (...args) => rectCalls.push(args);
+  try {
+    const aspect = {
+      ...createPlayerScreenMethods64(),
+      isPostPlayVisible: () => true,
+      renderBitmapSubtitleAtCurrentTime() {}
+    };
+    aspect.applyAspectMode();
+    assert.equal(rectCalls.length, 0, "the mini window owns the AVPlay rect");
+    assert.equal(videoStyle.width, undefined, "the mini window owns the video element");
+
+    aspect.isPostPlayVisible = () => false;
+    aspect.applyAspectMode();
+    assert.equal(rectCalls.length, 1, "returning to the player restores the aspect surface");
+    assert.equal(videoStyle.width, "1920px");
+  } finally {
+    PlayerController.video = previousVideo;
+    PlayerController.getPlayerViewportSize = previousViewport;
+    PlayerController.setAvPlayDisplayRect = previousDisplayRect;
+  }
 });

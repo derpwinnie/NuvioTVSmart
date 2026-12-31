@@ -1,5 +1,5 @@
 import * as internals from "./homeScreenContext.js";
-import { VIDAA_NAVIGATION_SETTLE_MS } from "../../navigation/vidaaNavigationActivity.js";
+import { catalogRequiredExtraDefaults } from "../../../core/addons/homeCatalogs.js";
 import {
   CW_RELEASE_REFRESH_MARGIN_MS,
   CW_RELEASE_REFRESH_MAX_WAIT_MS,
@@ -7,6 +7,10 @@ import {
 } from "./continueWatchingStability.js";
 import { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
 import { startHomeContinueWatchingLoad } from "./homeContinueWatchingLoad.js";
+import { SimklSyncService } from "../../../data/repository/simklSyncService.js";
+
+// While a long hero description is still on its first scroll pass the slide waits for it.
+const HERO_ROTATE_HOLD_POLL_MS = 500;
 
 function catalogItemIdentity(item = {}) {
   const id = String(item?.id || item?.videoId || item?.contentId || "").trim();
@@ -87,7 +91,6 @@ function mergeHomeCatalogRefreshRow(currentRow, freshRow, { rowHasFocus = false,
 export function createHomeScreenMethods04() {
   const {
     Router,
-    Platform,
     addonRepository,
     CollectionsStore,
     ProfileManager,
@@ -106,9 +109,9 @@ export function createHomeScreenMethods04() {
     catalogSupportsExtra,
     MODERN_HOME_CONSTANTS,
     CW_MAX_VISIBLE_ITEMS,
-    HERO_ROTATE_FIRST_DELAY_MS,
     HERO_ROTATE_INTERVAL_MS,
     HOME_CATALOG_REFRESH_TTL_MS,
+    HOME_ROUTE_RETURN_SETTLE_MS,
     HOME_STABLE_GATE_TIMEOUT_MS,
     logHomePerf,
     homePerfNow,
@@ -119,25 +122,10 @@ export function createHomeScreenMethods04() {
 
   return {
     getHeroFocusDelay({ rapid = false } = {}) {
-      if (Platform.isVidaa()) {
-        return VIDAA_NAVIGATION_SETTLE_MS;
-      }
       if (this.isLegacyTvRuntime()) {
         return rapid ? 260 : 150;
       }
       return rapid ? MODERN_HOME_CONSTANTS.heroRapidSettleMs : MODERN_HOME_CONSTANTS.heroFocusDelayMs;
-    },
-    async waitForVidaaHomeLoadingIdle(isCurrent) {
-      if (!Platform.isVidaa()) {
-        return true;
-      }
-      while (isCurrent()) {
-        if (!this.isVidaaHomeLoadingBusy()) {
-          return true;
-        }
-        await new Promise((resolve) => setTimeout(resolve, MODERN_HOME_CONSTANTS.verticalScrollSettlePollMs));
-      }
-      return false;
     },
     cancelScheduledRender() {
       if (this.homeRenderTimer) {
@@ -160,13 +148,28 @@ export function createHomeScreenMethods04() {
         return;
       }
       this.isInitialHomeLoading = false;
-      this.cancelInitialHomeLoadTimeout();
+      if (force) {
+        this.homeStableGateReleased = true;
+      }
     },
-    scheduleInitialHomeLoadTimeout(loadToken) {
+    // Android's stable Home gate: catalogs that are still expected keep the splash or the loader up
+    // until one has content. The timeout stays armed until then and forces the release.
+    updateHomeStableGate() {
+      if (!this.homeStableGateReleased && !this.isInitialHomeLoading) {
+        this.homeStableGateReleased =
+          !this.homeCatalogsExpected ||
+          (this.rows || []).some((row) => row?.result?.status === "loading" || Boolean(row?.result?.data?.items?.length));
+      }
+      if (this.homeStableGateReleased) {
+        this.cancelInitialHomeLoadTimeout();
+      }
+      return this.homeStableGateReleased;
+    },
+    scheduleInitialHomeLoadTimeout() {
       this.cancelInitialHomeLoadTimeout();
       this.initialHomeLoadTimeout = setTimeout(() => {
         this.initialHomeLoadTimeout = null;
-        if (loadToken !== this.homeLoadToken || Router.getCurrent() !== "home" || !this.isInitialHomeLoading) {
+        if (Router.getCurrent() !== "home" || this.homeStableGateReleased) {
           return;
         }
         // Match Android's stable Home gate: a slow or incomplete startup must
@@ -230,14 +233,14 @@ export function createHomeScreenMethods04() {
       // Tizen fast path: on constrained/legacy runtimes a full innerHTML
       // render mid-navigation steals frames and invalidates the nav model.
       // Defer background renders until 800ms after the last D-pad press on
-      // every layout, not just modern.
+      // every layout, not just modern. Vertical presses that could not move do not count.
       try {
         const constrained =
           (typeof this.isPerformanceConstrained === "function" && this.isPerformanceConstrained()) ||
           (typeof this.isLegacyTvRuntime === "function" && this.isLegacyTvRuntime()) ||
           globalThis?.document?.body?.classList?.contains("legacy-tizen") ||
           globalThis?.document?.documentElement?.classList?.contains("legacy-tizen");
-        if (constrained && Date.now() - Number(this.lastHomeInputAt || 0) < 800) {
+        if (constrained && Date.now() - Number(this.lastHomeRenderInputAt || 0) < 800) {
           return true;
         }
       } catch (_) {}
@@ -359,6 +362,24 @@ export function createHomeScreenMethods04() {
       });
       return refreshPromise;
     },
+    ensureSimklRewatchSubscription() {
+      if (this.unsubscribeSimklRewatch) return;
+      if (typeof SimklSyncService?.subscribe !== "function") return;
+      this.unsubscribeSimklRewatch = SimklSyncService.subscribe((event) => {
+        if (!event || event.profileId !== String(ProfileManager.getActiveProfileId() || "1")) return;
+        this.scheduleHomeSimklRewatchRefresh();
+      });
+    },
+    scheduleHomeSimklRewatchRefresh() {
+      if (this.homeSimklRewatchRefreshTimer) return;
+      this.homeSimklRewatchRefreshTimer = setTimeout(() => {
+        this.homeSimklRewatchRefreshTimer = null;
+        if (Router.getCurrent() !== "home") return;
+        void this.refreshHomeContinueWatchingAfterSync().catch((error) => {
+          console.warn("Continue Watching rewatch refresh failed", error);
+        });
+      }, 120);
+    },
     async refreshHomeCatalogsIfStale({ reason = "catalogs-stale" } = {}) {
       if (
         Router.getCurrent() !== "home" ||
@@ -431,7 +452,8 @@ export function createHomeScreenMethods04() {
                 catalogName: catalog.name,
                 type: catalog.apiType,
                 supportsSkip: catalogSupportsExtra(catalog, "skip"),
-                skipStep: catalogSkipStep(catalog)
+                skipStep: catalogSkipStep(catalog),
+                extraArgs: catalogRequiredExtraDefaults(catalog)
               };
               const descriptorKey = JSON.stringify([descriptor.addonBaseUrl, descriptor.addonId, descriptor.catalogId, descriptor.type]);
               if (!seenDescriptors.has(descriptorKey)) {
@@ -457,7 +479,10 @@ export function createHomeScreenMethods04() {
         }
         this.lastHomeCatalogRefreshAtMs = Date.now();
         const refreshedRows = await this.fetchCatalogRows(descriptors, {
-          batchSize: this.getDeferredCatalogBatchSize()
+          batchSize: this.getDeferredCatalogBatchSize(),
+          // Android re-requests page one on every stale refresh; the response
+          // cache must not answer it with the page that is already on screen.
+          forceRefresh: true
         });
         if (
           token !== this.homeLoadToken ||
@@ -489,8 +514,7 @@ export function createHomeScreenMethods04() {
         if (changedRowCount) {
           this.collections = CollectionsStore.get();
           this.rows = this.sortAndFilterRows(nextRows, this.collections);
-          if (Platform.isVidaa()) this.requestBackgroundRender();
-          else this.render();
+          this.render();
         }
         logHomePerf("catalogRefresh", {
           reason,
@@ -524,6 +548,24 @@ export function createHomeScreenMethods04() {
       ]);
     },
     async refreshHomeAfterRouteReturn({ preserveReturnState = true, reason = "route-return" } = {}) {
+      // Focus restoration and the first D-pad presses own the frames right
+      // after a route return. Let them settle before rebuilding the input
+      // signature and reconciling watch/catalog state. A newer mount or a
+      // cleanup bumps homeLoadToken and drops the pending work.
+      const token = this.homeLoadToken;
+      if (this.homeRouteReturnRefreshTimer) {
+        clearTimeout(this.homeRouteReturnRefreshTimer);
+        this.homeRouteReturnRefreshTimer = null;
+      }
+      await new Promise((resolve) => {
+        this.homeRouteReturnRefreshTimer = setTimeout(() => {
+          this.homeRouteReturnRefreshTimer = null;
+          resolve();
+        }, HOME_ROUTE_RETURN_SETTLE_MS);
+      });
+      if (token !== this.homeLoadToken || Router.getCurrent() !== "home") {
+        return false;
+      }
       // Android retains Home's rows on resume. Rebuild only for changed inputs
       // or an interrupted catalog load; otherwise reconcile watch state and
       // merge catalog page one only after the shared freshness window expires.
@@ -532,7 +574,6 @@ export function createHomeScreenMethods04() {
         return this.requestHomeBackgroundRefresh({ preserveReturnState, reason });
       }
       this.retryPendingCatalogRows();
-      const token = this.homeLoadToken;
       return Promise.all([
         this.refreshHomeContinueWatchingAfterSync(),
         this.refreshHomeCatalogsIfStale({ reason }),
@@ -709,6 +750,10 @@ export function createHomeScreenMethods04() {
         clearTimeout(this.heroEnrichDwellTimer);
         this.heroEnrichDwellTimer = null;
       }
+      if (this.heroAdjacentPreloadTimer) {
+        clearTimeout(this.heroAdjacentPreloadTimer);
+        this.heroAdjacentPreloadTimer = null;
+      }
       if (this.deferredContinueWatchingFocusTimer) {
         clearTimeout(this.deferredContinueWatchingFocusTimer);
         this.deferredContinueWatchingFocusTimer = null;
@@ -718,30 +763,33 @@ export function createHomeScreenMethods04() {
     },
     startHeroRotation() {
       this.stopHeroRotation();
-      if (this.layoutMode === "modern" || this.isPerformanceConstrained() || this.heroDescriptionScrollHolding) {
+      if (this.layoutMode === "modern" || this.isPerformanceConstrained()) {
         return;
       }
       if (!Array.isArray(this.heroCandidates) || this.heroCandidates.length <= 1) {
         return;
       }
-      this.heroRotateTimeout = setTimeout(() => {
-        if (!this.heroDescriptionScrollHolding && !this.container?.querySelector(".home-hero-card.focusable.focused")) {
-          this.rotateHero(1);
+      // Android advances every interval whether the hero is focused or not, and each slide change
+      // (manual left/right included) restarts the interval.
+      const advanceWhenReleased = () => {
+        // Let a long description finish scrolling before the slide is replaced.
+        if (this.heroDescriptionScrollHolding) {
+          this.heroRotateTimeout = setTimeout(advanceWhenReleased, HERO_ROTATE_HOLD_POLL_MS);
+          return;
         }
-        this.heroRotateTimer = setInterval(() => {
-          if (!this.heroDescriptionScrollHolding && !this.container?.querySelector(".home-hero-card.focusable.focused")) {
-            this.rotateHero(1);
-          }
-        }, HERO_ROTATE_INTERVAL_MS);
-      }, HERO_ROTATE_FIRST_DELAY_MS);
+        this.heroRotateTimeout = null;
+        this.rotateHero(1);
+      };
+      this.heroRotateTimeout = setTimeout(advanceWhenReleased, HERO_ROTATE_INTERVAL_MS);
     },
     rotateHero(step = 1) {
       if (!Array.isArray(this.heroCandidates) || this.heroCandidates.length <= 1) {
         return;
       }
+      this.startHeroRotation();
       const total = this.heroCandidates.length;
       this.heroIndex = (Number(this.heroIndex || 0) + step + total) % total;
-      this.heroItem = this.heroCandidates[this.heroIndex];
+      this.heroItem = this.getEnrichedHero(this.heroCandidates[this.heroIndex]);
       if (this.layoutMode === "modern") {
         this.applyHeroToDom();
         return;
@@ -753,27 +801,12 @@ export function createHomeScreenMethods04() {
       const sceneToken = (this.pendingHeroSceneToken = Number(this.pendingHeroSceneToken || 0) + 1);
       const pendingHero = this.heroItem;
       const pendingHeroIdentity = buildHeroIdentity(pendingHero);
-      if (Platform.isVidaa()) {
-        const isCurrentScene = () =>
-          Router.getCurrent() === "home" &&
-          Number(this.pendingHeroSceneToken || 0) === sceneToken &&
-          buildHeroIdentity(this.heroItem) === pendingHeroIdentity;
-        void this.waitForVidaaHomeLoadingIdle(isCurrentScene).then(async (idle) => {
-          if (!idle || !isCurrentScene()) {
-            return;
-          }
-          await preloadHeroAssets(pendingHero, this.layoutMode);
-          if ((await this.waitForVidaaHomeLoadingIdle(isCurrentScene)) && isCurrentScene()) {
-            this.applyHeroToDom();
-          }
-        });
-        return;
-      }
       void preloadHeroAssets(pendingHero, this.layoutMode).then(() => {
         if (Number(this.pendingHeroSceneToken || 0) !== sceneToken || buildHeroIdentity(this.heroItem) !== pendingHeroIdentity) {
           return;
         }
         this.applyHeroToDom();
+        void this.enrichShownHero();
       });
     }
   };

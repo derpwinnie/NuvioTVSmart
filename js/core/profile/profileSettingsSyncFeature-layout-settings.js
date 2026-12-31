@@ -1,64 +1,12 @@
 import { projectCustomPosterSettings, importCustomPosterSettings } from "./profileSettingsSyncCustomPoster.js";
-import { LocalStore } from "../storage/localStore.js";
 
-import { AuthManager } from "../auth/authManager.js";
-
-import { SupabaseApi } from "../../data/remote/supabase/supabaseApi.js";
-
-import { accentColorForTheme, ThemeStore } from "../../data/local/themeStore.js";
-
-import { LayoutPreferences } from "../../data/local/layoutPreferences.js";
-
-import { ExperienceModeStore } from "../../data/local/experienceModeStore.js";
-
-import { TrackPreferencesStore } from "../../data/local/trackPreferencesStore.js";
-
-import { ContinueWatchingPreferences } from "../../data/local/continueWatchingPreferences.js";
-
-import { PlayerSettingsStore } from "../../data/local/playerSettingsStore.js";
-
-import { TmdbSettingsStore } from "../../data/local/tmdbSettingsStore.js";
-
-import { MdbListSettingsStore } from "../../data/local/mdbListSettingsStore.js";
-
-import { TraktSettingsStore, normalizeTraktContinueWatchingDaysCap } from "../../data/local/traktSettingsStore.js";
-
-import { AnimeSkipSettingsStore } from "../../data/local/animeSkipSettingsStore.js";
-
-import { StreamBadgeSettingsStore } from "../../data/local/streamBadgeSettingsStore.js";
-
-import {
-  ANDROID_DEBRID_STREAM_DESCRIPTION_TEMPLATE,
-  DebridSettingsStore,
-  normalizeDebridStreamPreferences
-} from "../../data/local/debridSettingsStore.js";
-
-import { parseStreamBadgeRulesFromPayload, normalizeStreamBadgeRules } from "../../core/streams/streamBadgeRules.js";
+import { LayoutPreferences, normalizeContinueWatchingClickAction } from "../../data/local/layoutPreferences.js";
 
 import { ProfileManager } from "./profileManager.js";
 
-import {
-  clearProfileSettingsCloudSyncPending,
-  getProfileSettingsCloudSyncPendingVersion,
-  hasProfileSettingsCloudSyncPending
-} from "../../data/local/profileScopedStore.js";
-
-import { isSyncBackoffActive } from "../sync/syncBackoffPolicy.js";
-
-import { normalizeSubtitleVerticalOffset } from "../player/subtitleVerticalOffset.js";
-
-import { androidColorIntToSubtitleTextOpacity, normalizeSubtitleTextOpacity } from "../player/subtitleTextOpacity.js";
-
 import { isFastHorizontalNavigationEnabled } from "../../platform/sharedKeys.js";
 
-import {
-  normalizeFeaturePayload,
-  stringOrNull,
-  booleanOrNull,
-  numberOrNull,
-  normalizeNextEpisodeThresholdModeForSync,
-  booleanFromAnyKey
-} from "./profileSettingsSyncServiceHelpers-01-pull-rpc.js";
+import { normalizeFeaturePayload, stringOrNull, booleanOrNull, numberOrNull } from "./profileSettingsSyncServiceHelpers-01-pull-rpc.js";
 
 import {
   normalizeHomeLayoutForAndroid,
@@ -66,31 +14,12 @@ import {
   normalizeTrailerTargetForAndroid,
   normalizeHomeLayoutForWeb,
   normalizeDiscoverLocationForWeb,
-  normalizeTrailerTargetForWeb,
-  normalizeAudioLanguageForAndroid,
-  normalizeSecondaryAudioLanguageForAndroid,
-  normalizePreferredSubtitleLanguageForAndroid,
-  normalizeSecondarySubtitleLanguageForAndroid,
-  shouldUseForcedSubtitlesForAndroid,
-  normalizeStillWatchingThresholdForSync,
-  normalizeHalfStepForSync,
-  normalizeSubtitleLanguage,
-  normalizeAudioLanguageForWeb,
-  normalizeTraktWatchProgressSourceForAndroid,
-  normalizeTraktLibrarySourceForAndroid,
-  normalizeTraktWatchProgressSourceForWeb,
-  normalizeTraktLibrarySourceForWeb
+  normalizeTrailerTargetForWeb
 } from "./profileSettingsSyncServiceHelpers-02-normalize-half-step-for-sync.js";
 
 import {
   normalizeContinueWatchingSortModeForAndroid,
-  normalizeContinueWatchingSortModeForWeb,
-  hexToAndroidColorInt,
-  cssColorToAndroidColorInt,
-  androidColorIntToHex,
-  androidColorIntToCss,
-  normalizeTmdbLanguageForAndroid,
-  normalizeTmdbLanguageForWeb
+  normalizeContinueWatchingSortModeForWeb
 } from "./profileSettingsSyncServiceHelpers-03-normalize-continue-watching-sort-mode-for-android.js";
 
 export const layout_settings = {
@@ -112,6 +41,7 @@ export const layout_settings = {
       discover_location: normalizeDiscoverLocationForAndroid(layout.discoverLocation),
       hero_catalog_keys: Array.isArray(layout.heroCatalogKeys) ? layout.heroCatalogKeys : [],
       poster_labels_enabled: Boolean(layout.posterLabelsEnabled),
+      modern_poster_labels_enabled: Boolean(layout.modernPosterLabelsEnabled),
       catalog_addon_name_enabled: Boolean(layout.catalogAddonNameEnabled),
       catalog_type_suffix_enabled: Boolean(layout.catalogTypeSuffixEnabled),
       classic_focus_gradient_enabled: Boolean(layout.classicFocusGradientEnabled),
@@ -122,6 +52,7 @@ export const layout_settings = {
       ),
       focused_poster_backdrop_trailer_enabled: Boolean(layout.focusedPosterBackdropTrailerEnabled),
       focused_poster_backdrop_trailer_muted: layout.focusedPosterBackdropTrailerMuted !== false,
+      focused_poster_trailer_continue_in_details: layout.focusedPosterTrailerContinueInDetails === true,
       focused_poster_backdrop_trailer_playback_target: normalizeTrailerTargetForAndroid(layout.focusedPosterBackdropTrailerPlaybackTarget),
       poster_card_width_dp: Math.max(72, Math.trunc(Number(layout.posterCardWidthDp ?? 126) || 126)),
       poster_card_height_dp: Math.max(108, Math.trunc((Math.trunc(Number(layout.posterCardWidthDp ?? 126) || 126) * 3) / 2)),
@@ -140,16 +71,27 @@ export const layout_settings = {
       prefer_external_meta_addon_detail: layout.preferExternalMetaAddonDetail !== false,
       show_full_release_date: layout.showFullReleaseDate !== false,
       blur_unwatched_episodes: Boolean(layout.blurUnwatchedEpisodes),
+      detail_season_posters_enabled: layout.detailSeasonPostersEnabled === true,
       random_episode_enabled: Boolean(layout.randomEpisodeEnabled),
       hide_unreleased_content: Boolean(layout.hideUnreleasedContent),
       use_episode_thumbnails_in_cw: layout.useEpisodeThumbnailsInCw !== false,
       blur_continue_watching_next_up: Boolean(layout.blurContinueWatchingNextUp),
       show_unaired_next_up: layout.showUnairedNextUp !== false,
+      show_premieres_in_cw: layout.showPremieresInCw !== false,
+      show_library_badge: layout.showLibraryBadge !== false,
       next_up_from_furthest_episode: layout.nextUpFromFurthestEpisode !== false,
       continue_watching_sort_mode: normalizeContinueWatchingSortModeForAndroid(layout.continueWatchingSortMode),
       home_imdb_ratings_visibility: String(layout.homeImdbRatingsVisibility || "SHOW_ALL").toUpperCase(),
       detail_imdb_ratings_visibility: String(layout.detailImdbRatingsVisibility || "SHOW_ALL").toUpperCase(),
-      fast_horizontal_navigation_enabled: isFastHorizontalNavigationEnabled()
+      fast_horizontal_navigation_enabled: isFastHorizontalNavigationEnabled(),
+      continue_watching_enabled: layout.continueWatchingEnabled !== false,
+      continue_watching_click_action: normalizeContinueWatchingClickAction(layout.continueWatchingClickAction),
+      hide_calendar: Boolean(layout.hideCalendar),
+      calendar_view_mode: layout.calendarViewMode === "agenda" ? "AGENDA" : "MONTH",
+      startup_splash_enabled: ProfileManager.isStartupSplashEnabled(),
+      episode_options_overlay_style: layout.episodeOptionsOverlayStyle || "BLUR",
+      home_background_mode: layout.homeBackgroundMode,
+      detail_background_mode: layout.detailBackgroundMode
     };
   },
   project(rawFeature = {}) {
@@ -177,13 +119,17 @@ export const layout_settings = {
       "focused_poster_backdrop_expand_enabled",
       "focused_poster_backdrop_trailer_enabled",
       "focused_poster_backdrop_trailer_muted",
+      "focused_poster_trailer_continue_in_details",
       "detail_page_trailer_button_enabled",
       "blur_unwatched_episodes",
+      "detail_season_posters_enabled",
       "random_episode_enabled",
       "hide_unreleased_content",
       "use_episode_thumbnails_in_cw",
       "blur_continue_watching_next_up",
       "show_unaired_next_up",
+      "show_premieres_in_cw",
+      "show_library_badge",
       "next_up_from_furthest_episode",
       "card_depth_enabled",
       "card_depth_posters_enabled",
@@ -192,7 +138,10 @@ export const layout_settings = {
       "card_depth_cast_enabled",
       "card_depth_trailers_enabled",
       "prefer_external_meta_addon_detail",
-      "show_full_release_date"
+      "show_full_release_date",
+      "continue_watching_enabled",
+      "hide_calendar",
+      "startup_splash_enabled"
     ].forEach((key) => {
       if (booleanOrNull(raw[key]) != null) {
         projected[key] = Boolean(raw[key]);
@@ -239,6 +188,18 @@ export const layout_settings = {
     if (stringOrNull(raw.home_imdb_ratings_visibility)) {
       projected.home_imdb_ratings_visibility = String(raw.home_imdb_ratings_visibility).trim().toUpperCase();
     }
+    if (stringOrNull(raw.continue_watching_click_action)) {
+      projected.continue_watching_click_action = normalizeContinueWatchingClickAction(raw.continue_watching_click_action);
+    }
+    if (stringOrNull(raw.episode_options_overlay_style)) {
+      projected.episode_options_overlay_style = String(raw.episode_options_overlay_style).trim().toUpperCase();
+    }
+    ["home_background_mode", "detail_background_mode"].forEach((key) => {
+      if (stringOrNull(raw[key])) projected[key] = String(raw[key]).trim().toUpperCase();
+    });
+    if (stringOrNull(raw.calendar_view_mode)) {
+      projected.calendar_view_mode = String(raw.calendar_view_mode).trim().toUpperCase() === "AGENDA" ? "AGENDA" : "MONTH";
+    }
     return projected;
   },
   import(profileId, rawFeature = {}, { isRemoteFeaturePresent = false } = {}) {
@@ -282,6 +243,9 @@ export const layout_settings = {
     if (booleanOrNull(raw.poster_labels_enabled) != null) {
       partial.posterLabelsEnabled = Boolean(raw.poster_labels_enabled);
     }
+    if (booleanOrNull(raw.modern_poster_labels_enabled) != null) {
+      partial.modernPosterLabelsEnabled = Boolean(raw.modern_poster_labels_enabled);
+    }
     if (booleanOrNull(raw.catalog_addon_name_enabled) != null) {
       partial.catalogAddonNameEnabled = Boolean(raw.catalog_addon_name_enabled);
     }
@@ -305,6 +269,12 @@ export const layout_settings = {
     }
     if (booleanOrNull(raw.focused_poster_backdrop_trailer_muted) != null) {
       partial.focusedPosterBackdropTrailerMuted = Boolean(raw.focused_poster_backdrop_trailer_muted);
+    }
+    if (booleanOrNull(raw.focused_poster_trailer_continue_in_details) != null) {
+      partial.focusedPosterTrailerContinueInDetails = Boolean(raw.focused_poster_trailer_continue_in_details);
+    }
+    if (booleanOrNull(raw.detail_season_posters_enabled) != null) {
+      partial.detailSeasonPostersEnabled = Boolean(raw.detail_season_posters_enabled);
     }
     if (stringOrNull(raw.focused_poster_backdrop_trailer_playback_target)) {
       partial.focusedPosterBackdropTrailerPlaybackTarget = normalizeTrailerTargetForWeb(
@@ -360,6 +330,12 @@ export const layout_settings = {
     if (booleanOrNull(raw.show_unaired_next_up) != null) {
       partial.showUnairedNextUp = Boolean(raw.show_unaired_next_up);
     }
+    if (booleanOrNull(raw.show_premieres_in_cw) != null) {
+      partial.showPremieresInCw = Boolean(raw.show_premieres_in_cw);
+    }
+    if (booleanOrNull(raw.show_library_badge) != null) {
+      partial.showLibraryBadge = Boolean(raw.show_library_badge);
+    }
     if (booleanOrNull(raw.next_up_from_furthest_episode) != null) {
       partial.nextUpFromFurthestEpisode = Boolean(raw.next_up_from_furthest_episode);
     }
@@ -372,8 +348,32 @@ export const layout_settings = {
     if (stringOrNull(raw.detail_imdb_ratings_visibility)) {
       partial.detailImdbRatingsVisibility = String(raw.detail_imdb_ratings_visibility).trim().toUpperCase();
     }
+    if (booleanOrNull(raw.continue_watching_enabled) != null) {
+      partial.continueWatchingEnabled = Boolean(raw.continue_watching_enabled);
+    }
+    if (stringOrNull(raw.continue_watching_click_action)) {
+      partial.continueWatchingClickAction = normalizeContinueWatchingClickAction(raw.continue_watching_click_action);
+    }
+    if (booleanOrNull(raw.hide_calendar) != null) partial.hideCalendar = Boolean(raw.hide_calendar);
+    if (stringOrNull(raw.episode_options_overlay_style)) {
+      partial.episodeOptionsOverlayStyle = String(raw.episode_options_overlay_style).trim().toUpperCase();
+    }
+    if (stringOrNull(raw.home_background_mode)) {
+      partial.homeBackgroundMode = String(raw.home_background_mode).trim().toUpperCase();
+    }
+    if (stringOrNull(raw.detail_background_mode)) {
+      partial.detailBackgroundMode = String(raw.detail_background_mode).trim().toUpperCase();
+    }
+    if (stringOrNull(raw.calendar_view_mode)) {
+      partial.calendarViewMode = String(raw.calendar_view_mode).trim().toUpperCase() === "AGENDA" ? "agenda" : "month";
+    }
+    const splash = booleanOrNull(raw.startup_splash_enabled);
+    // The splash shows before a profile is chosen, so it is a device value Android keeps in the active profile.
+    if (splash != null && String(profileId) === String(ProfileManager.getActiveProfileId())) {
+      ProfileManager.setStartupSplashEnabled(splash);
+    }
     if (!Object.keys(partial).length) {
-      return false;
+      return splash != null;
     }
     LayoutPreferences.setForProfile(profileId, partial, { silentSync: true });
     return true;

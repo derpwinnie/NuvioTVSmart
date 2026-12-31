@@ -1,220 +1,6 @@
-import { PlayerController } from "../../../core/player/playerController.js";
-
-import {
-  audioTrackLabelConflictsWithCodec,
-  formatAudioCodecName,
-  getAuthoritativeAudioCodecValue,
-  getAudioTrackCodecCompatibilityText,
-  getAudioTrackLabelPrefix,
-  mapAudioTrackNativeIndexes
-} from "../../../core/player/audioTrackCodecMetadata.js";
-
-import {
-  canReleasePlayingNativeStartupAudioGate,
-  hasOnlyImplicitStartupAudioOptions,
-  selectStartupAudioFallbackOption,
-  shouldAllowNativePlaybackDuringStartupAudioGate
-} from "../../../core/player/startupAudioGatePolicy.js";
-
-import {
-  isRecoverableHlsFragmentTimeout,
-  isExpiredStreamUrl,
-  isTerminalHlsHttpStatus
-} from "../../../core/player/hlsNetworkErrorPolicy.js";
-
-import { deltaMsForKeyRepeat } from "../../../core/player/playerScrubRates.js";
-
-import {
-  ASPECT_MODE_DEFINITIONS,
-  aspectModeIndex,
-  normalizeAspectMode,
-  parseAspectRatio,
-  resolveAspectRender
-} from "../../../core/player/playerAspect.js";
-
-import { buildClockFormatOptions, resolveSystemHour12 } from "../../../core/player/clockFormat.js";
-
-import { calculateRemainingPlaybackMilliseconds } from "../../../core/player/playbackEndTime.js";
-
-import { resolveSubtitleStyleControlAvailability } from "../../../core/player/subtitlePresentationCapabilities.js";
-
-import { shouldTreatAsNaturalPlaybackCompletion } from "../../../core/player/naturalPlaybackCompletion.js";
-
-import { ensureWebOsImageProxyReady, normalizeImageUrl, onWebOsImageProxyReady } from "../../../core/media/imageProxy.js";
-
-import {
-  getCachedAddonLogoDisplayUrl,
-  hasFailedAddonLogo,
-  normalizeAddonLogoUrl,
-  preloadAddonLogoImages,
-  requestAddonLogo
-} from "../../../core/media/addonLogoCache.js";
-
-import { localMediaTracksRepository } from "../../../data/repository/localMediaTracksRepository.js";
-
-import { localMediaSubtitleRepository } from "../../../data/repository/localMediaSubtitleRepository.js";
-
-import { localMediaBitmapSubtitleRepository } from "../../../data/repository/localMediaBitmapSubtitleRepository.js";
-
-import { localMediaEmbeddedSubtitleRepository } from "../../../data/repository/localMediaEmbeddedSubtitleRepository.js";
-
-import { subtitleRepository } from "../../../data/repository/subtitleRepository.js";
-
-import { streamRepository } from "../../../data/repository/streamRepository.js";
-
-import { addonRepository } from "../../../data/repository/addonRepository.js";
-
-import { parentalGuideRepository } from "../../../data/repository/parentalGuideRepository.js";
-
-import { skipIntroRepository } from "../../../data/repository/skipIntroRepository.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import { DeviceLocalPlayerPreferences } from "../../../data/local/deviceLocalPlayerPreferences.js";
-
-import { StreamBadgeSettingsStore } from "../../../data/local/streamBadgeSettingsStore.js";
-
-import { TorrentSettingsStore } from "../../../data/local/torrentSettingsStore.js";
-
-import { matchStreamBadges } from "../../../core/streams/streamBadgeRules.js";
-
-import { hasReleaseToken } from "../../../core/streams/releaseToken.js";
-
-import { isAutoPlayEffectivelyEnabled, selectAutoPlayStream } from "../../../core/streams/streamAutoPlaySelector.js";
-
-import { orderStreamsByAddonOrder } from "../../../core/streams/streamOrdering.js";
-
-import { metaRepository } from "../../../data/repository/metaRepository.js";
-
 import { I18n } from "../../../i18n/index.js";
 
 import { Environment } from "../../../platform/environment.js";
-
-import { TizenCapabilities } from "../../../platform/tizen/tizenCapabilities.js";
-
-import { Router } from "../../navigation/routerState.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { DirectDebridResolver } from "../../../core/debrid/directDebridResolver.js";
-
-import { DebridStreamPresentation } from "../../../core/debrid/directDebridStreamPresentation.js";
-
-import { TrackingScrobbleService } from "../../../data/repository/trackingScrobbleService.js";
-
-import { WebOsEngineFsResolver } from "../../../core/p2p/webosEngineFsResolver.js";
-
-import { TizenStreamingServerResolver } from "../../../core/p2p/tizenStreamingServerResolver.js";
-
-import { TizenEngineFsService } from "../../../platform/tizen/tizenEngineFsService.js";
-
-import { requestWebOsCompanionService, subscribeWebOsCompanionService } from "../../../platform/webos/webosCompanionService.js";
-
-import { WebOsLunaService } from "../../../platform/webos/webosLunaService.js";
-
-import { StreamPreferencesStore } from "../../../data/local/streamPreferencesStore.js";
-
-import { buildStreamResumeIdentity } from "../../../core/streams/streamResumeIdentity.js";
-
-import { TrackPreferencesStore } from "../../../data/local/trackPreferencesStore.js";
-
-import { SubtitleDelayPreferencesStore } from "../../../data/local/subtitleDelayPreferencesStore.js";
-
-import {
-  SUBTITLE_AUTO_SYNC_MARGIN_MS,
-  SUBTITLE_AUTO_SYNC_MAX_VISIBLE_CUES,
-  SUBTITLE_DELAY_MAX_MS,
-  SUBTITLE_DELAY_MIN_MS,
-  SUBTITLE_DELAY_OVERLAY_TIMEOUT_MS,
-  SUBTITLE_DELAY_STEP_MS,
-  calculateSubtitleAutoSyncDelayMs,
-  formatSubtitleAutoSyncDelay,
-  formatSubtitleAutoSyncTimestamp,
-  sanitizeSubtitleAutoSyncCueText,
-  selectSubtitleAutoSyncVisibleCues
-} from "../../../core/player/subtitleAutoSync.js";
-
-import { buildSubtitleRequestHeaders } from "../../../core/player/subtitleRequestHeaders.js";
-
-import { normalizeSubtitleLanguageAlias } from "../../../core/player/subtitleLanguageAliases.js";
-
-import { mdbListRatingIcon } from "../../../core/util/mdbListRatingStatus.js";
-
-import {
-  hasEpisodeAired as hasEpisodeAiredRule,
-  shouldEnterStillWatchingPrompt,
-  shouldShowNextEpisodeCard as shouldShowNextEpisodeCardRule
-} from "./playerNextEpisodeRules.js";
-
-import {
-  findActiveSkipInterval as findActiveSkipIntervalRule,
-  findFollowingPostCreditsScene,
-  getSkipIntervalTargetSeconds
-} from "../../../core/player/skipIntervalRules.js";
-
-import { normalizePlaybackDisplayLineBreaks, resolvePlaybackSourceName } from "./playbackDisplayText.js";
-
-import { formatHeroRuntime } from "../detail/episodeCardMetadata.js";
-
-import { localizedGenreLabel } from "../../../i18n/genreLabels.js";
-
-import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
-
-import {
-  buildInlineYoutubePlayerUrl,
-  PostPlayRecommendationController,
-  POST_PLAY_IN_APP_TRAILER_PLAYBACK_ENABLED
-} from "./postPlayRecommendationController.js";
-
-import { normalizePlayerEpisodeMetadata, resolvePostPlayEpisodeMetadataResolved } from "../../../core/player/playerEpisodeMetadata.js";
-
-import {
-  buildHtmlSubtitleCue,
-  getSubtitleAssAlignment,
-  getSubtitleAssAlignmentSettings,
-  parseVttCueLayout
-} from "../../../core/player/subtitleCueLayout.js";
-
-import {
-  SUBTITLE_VERTICAL_OFFSET_DEFAULT,
-  SUBTITLE_VERTICAL_OFFSET_PLAYER_STEP,
-  formatSubtitleVerticalOffset,
-  getSubtitleVerticalOffsetVh,
-  getSubtitleVerticalResidualOffsetVh,
-  normalizeSubtitleVerticalOffset,
-  splitSubtitleVerticalOffset
-} from "../../../core/player/subtitleVerticalOffset.js";
-
-import {
-  SUBTITLE_TEXT_OPACITY_STEP,
-  normalizeSubtitleTextOpacity,
-  subtitleTextColorWithOpacity
-} from "../../../core/player/subtitleTextOpacity.js";
-
-import {
-  BitmapSubtitleDecoder,
-  normalizeBitmapSubtitleFormat,
-  supportsBitmapSubtitleDecoding,
-  warmBitmapSubtitleDecoder
-} from "../../../core/player/bitmapSubtitleDecoder.js";
-
-import { isAssSubtitle, convertAssBodyToVtt } from "../../../core/player/assSubtitle.js";
-
-import { createAssRenderer } from "../../../core/player/assRenderer.js";
-
-import { decodeSubtitleResponseBody } from "../../../core/player/subtitleCharsetDetector.js";
-
-import { sanitizeSubtitleMojibake } from "../../../core/player/subtitleMojibakeSanitizer.js";
-
-import {
-  SUBTITLE_VIRTUALIZATION_DEFAULT_ROW_EXTENT,
-  SUBTITLE_VIRTUALIZATION_MIN_WINDOW,
-  SUBTITLE_VIRTUALIZATION_OVERSCAN_PX,
-  SUBTITLE_VIRTUALIZATION_THRESHOLD,
-  buildSubtitleVirtualModel,
-  getSubtitleScrollTopForIndex,
-  getSubtitleVirtualWindow
-} from "./subtitleVirtualizer.js";
 
 import { cleanDisplayText, MAX_PAUSE_OVERLAY_CAST } from "./playerScreenHelpers-02-language-code-aliases.js";
 
@@ -261,11 +47,19 @@ export function normalizeComparableText(value) {
 }
 
 export function extractPauseOverlayCast(data = {}) {
-  const result = [];
-  const seen = new Set();
-  const collections = [data?.castItems, data?.castMembers, data?.cast, data?.credits?.cast];
+  // Android: directors, writers and actors arrive as one list; a person credited more than once (a
+  // director who also acts) keeps one chip, matched by TMDB id else by name, with the roles joined.
+  const merged = new Map();
+  const collections = [
+    [data?.directors, "Director"],
+    [data?.writers, "Writer"],
+    [data?.castItems],
+    [data?.castMembers],
+    [data?.cast],
+    [data?.credits?.cast]
+  ];
 
-  const pushEntry = (entry) => {
+  const pushEntry = (entry, forcedRole = "") => {
     if (!entry) {
       return;
     }
@@ -274,23 +68,34 @@ export function extractPauseOverlayCast(data = {}) {
     if (!name) {
       return;
     }
-    const character = typeof entry === "string" ? "" : cleanDisplayText(entry?.character || entry?.role || "");
-    const key = normalizeComparableText(`${name}|${character}`);
-    if (seen.has(key)) {
+    const character = forcedRole || (typeof entry === "string" ? "" : cleanDisplayText(entry?.character || entry?.role || ""));
+    const tmdbId = typeof entry === "string" ? null : (entry?.tmdbId ?? null);
+    // Smart also reads plain cast names next to the people list, so a name matches across both.
+    const nameKey = `name:${normalizeComparableText(name)}`;
+    const key = tmdbId != null && tmdbId !== "" ? `tmdb:${tmdbId}` : nameKey;
+    const existing = merged.get(key) || merged.get(nameKey);
+    if (!existing) {
+      const created = { name, character };
+      merged.set(key, created);
+      merged.set(nameKey, created);
       return;
     }
-    seen.add(key);
-    result.push({ name, character });
+    const roles = [existing.character, character]
+      .flatMap((role) => String(role || "").split(" / "))
+      .map((role) => role.trim())
+      .filter(Boolean)
+      .filter((role, index, list) => list.findIndex((other) => other.toLowerCase() === role.toLowerCase()) === index);
+    existing.character = roles.join(" / ");
   };
 
-  collections.forEach((collection) => {
+  collections.forEach(([collection, forcedRole]) => {
     if (!Array.isArray(collection)) {
       return;
     }
-    collection.forEach(pushEntry);
+    collection.forEach((entry) => pushEntry(entry, forcedRole));
   });
 
-  return result.slice(0, MAX_PAUSE_OVERLAY_CAST);
+  return Array.from(new Set(merged.values())).slice(0, MAX_PAUSE_OVERLAY_CAST);
 }
 
 export function pushUniqueText(target, value) {

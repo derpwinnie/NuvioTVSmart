@@ -16,7 +16,9 @@ import {
 import {
   buildWatchedTitleIdSet,
   isTitleItemWatched,
-  renderTitleWatchedBadge
+  renderTitleStatusBadge,
+  renderTitleWatchedBadge,
+  updateRenderedTitleBadges
 } from "../../components/watchedTitleBadge.js";
 import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
 
@@ -40,13 +42,15 @@ export {
   PosterOptionsDialogController,
   buildWatchedTitleIdSet,
   isTitleItemWatched,
+  renderTitleStatusBadge,
   renderTitleWatchedBadge,
+  updateRenderedTitleBadges,
   renderLoadingIndicator,
   POSTER_HOLD_DELAY_MS,
   isBackEvent,
   escapeHtml,
+  escapeSelectorValue,
   t,
-  extractReleaseYear,
   groupNodesByOffsetTop,
   setContainerScrollTop,
   scrollNodeIntoContainerView
@@ -66,27 +70,16 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-function t(key, params = {}, fallback = key) {
-  return I18n.t(key, params, { fallback });
+function escapeSelectorValue(value = "") {
+  const raw = String(value ?? "");
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(raw);
+  }
+  return raw.replace(/["\\]/g, "\\$&");
 }
 
-function extractReleaseYear(item = {}) {
-  const candidates = [
-    item?.released,
-    item?.releaseDate,
-    item?.release_date,
-    item?.releaseInfo,
-    item?.year
-  ].filter(Boolean);
-
-  for (const value of candidates) {
-    const match = String(value).match(/\b(19|20)\d{2}\b/);
-    if (match) {
-      return match[0];
-    }
-  }
-
-  return "";
+function t(key, params = {}, fallback = key) {
+  return I18n.t(key, params, { fallback });
 }
 
 function groupNodesByOffsetTop(nodes = []) {

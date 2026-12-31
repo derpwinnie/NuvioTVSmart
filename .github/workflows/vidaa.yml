@@ -1,0 +1,154 @@
+# Builds the VIDAA edition from the newest Nuvio release plus this fork's extras.
+#
+# - Every six hours: looks for a new upstream release and publishes it.
+# - Push to main or manual run: publishes again with the current extras.
+# - Pull request: builds and tests only.
+#
+# Upstream is merged inside the run only, nothing is pushed. If the merge, a test or the
+# browser check fails, nothing is published: the hosted version and the release stay as
+# they are, and GitHub mails the owner about the failed run.
+name: VIDAA
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vidaa-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
+
+jobs:
+  check:
+    if: github.repository_owner == 'derpwinnie' || github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      build: ${{ steps.release.outputs.build }}
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh api repos/NuvioMedia/NuvioTVSmart/releases/latest --jq .tag_name)"
+          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected upstream release tag" >&2
+            exit 1
+          fi
+          build=true
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            published="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"$tag\") | .assets[].name")"
+            if grep -qx "NuvioTV-VIDAA-$tag.zip" <<<"$published"; then build=false; fi
+          fi
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "build=$build" >>"$GITHUB_OUTPUT"
+          echo "Upstream $tag, build: $build" >>"$GITHUB_STEP_SUMMARY"
+      # GitHub turns schedules off after 60 days without a commit.
+      - if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/vidaa.yml/enable"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      NUVIO_LOCAL_PROPERTIES: ${{ github.workspace }}/vidaa-fork/vidaa.properties
+      NUVIO_RELEASE_REPO: ${{ github.repository }}
+      INTRODB_PROXY_URL: ${{ vars.INTRODB_PROXY_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge the upstream release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          vidaa-fork/merge-upstream.sh "$TAG"
+          test "$(node -p "require('./package.json').version")" = "$TAG"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm ci
+        working-directory: vidaa-fork
+      - name: Lint
+        run: npx eslint js/vidaa-extras vidaa-fork --max-warnings 0
+      - name: Test the extras against this release
+        run: node --test vidaa-fork/test/*.test.mjs installer/*.test.mjs tools/introdb-proxy/test/*.test.mjs
+      - name: Upstream's VIDAA tests
+        run: node --test --test-timeout=120000 js/platform/vidaa/*.test.mjs scripts/test-*vidaa*.*js
+      - name: Build
+        run: |
+          node vidaa-fork/apply.mjs
+          npm run package:vidaa:zip
+          node vidaa-fork/package-pages.mjs
+          test -f "NuvioTV-VIDAA-$TAG.zip"
+      - name: Try the hosted build in Chrome
+        run: node vidaa-fork/smoke.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip
+          path: NuvioTV-VIDAA-*.zip
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/vidaa
+
+  deploy:
+    needs: [check, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  release:
+    needs: [check, deploy]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zip
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          cat >notes.md <<EOF
+          Nuvio TV $TAG for Hisense VIDAA with the extras of this fork.
+
+          - Hosted version: nothing to do, it is already updated.
+          - Installed version: choose \`NuvioTV-VIDAA-$TAG.zip\` as a local file in the [Nuvio TV Installer](https://github.com/NuvioMedia/NuvioTVSmart-Installer/releases/latest), then restart the TV.
+
+          Source: [upstream $TAG](https://github.com/NuvioMedia/NuvioTVSmart/tree/$TAG) merged with [this fork](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA) by [this run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). [What is new in Nuvio $TAG](https://github.com/NuvioMedia/NuvioTVSmart/releases/tag/$TAG)
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "NuvioTV-VIDAA-$TAG.zip" --clobber
+            gh release edit "$TAG" --notes-file notes.md --latest
+          else
+            gh release create "$TAG" "NuvioTV-VIDAA-$TAG.zip" --target "$GITHUB_SHA" \
+              --title "Nuvio TV $TAG for VIDAA" --notes-file notes.md --latest
+          fi

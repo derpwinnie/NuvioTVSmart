@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./catalogSeeAllScreen.js";
 
 export function createCatalogSeeAllScreenMethods01() {
@@ -13,8 +12,7 @@ export function createCatalogSeeAllScreenMethods01() {
     mergeCatalogPage,
     focusWithoutAutoScroll,
     buildWatchedTitleIdSet,
-    isTitleItemWatched,
-    renderTitleWatchedBadge,
+    updateRenderedTitleBadges,
     groupNodesByOffsetTop,
     setContainerScrollTop,
     scrollNodeIntoContainerView
@@ -74,6 +72,7 @@ export function createCatalogSeeAllScreenMethods01() {
       return true;
     },
     async refreshWatchedTitleIds(items = this.items) {
+      const refreshToken = (this.watchedRefreshToken = (this.watchedRefreshToken || 0) + 1);
       const watchedItems = await watchedItemsRepository.getAll(5000).catch(() => []);
       const projectedItems = await watchedTitleStateRepository
         .getTitleWatchedItems(Array.isArray(items) ? items : [], {
@@ -81,25 +80,14 @@ export function createCatalogSeeAllScreenMethods01() {
           limit: 5000
         })
         .catch(() => watchedItems);
+      // The first page may arrive before the history: the newest refresh knows more titles.
+      if (refreshToken !== this.watchedRefreshToken) {
+        return;
+      }
       this.watchedTitleIds = buildWatchedTitleIdSet(projectedItems);
     },
     updateRenderedWatchedBadges() {
-      const cards = this.container?.querySelectorAll(".seeall-card.focusable") || [];
-      cards.forEach((card) => {
-        const itemIndex = Number(card.dataset?.itemIndex);
-        const item = Number.isInteger(itemIndex) ? this.items?.[itemIndex] : null;
-        const posterWrap = card.querySelector(".seeall-card-poster-wrap");
-        if (!item || !posterWrap) {
-          return;
-        }
-        const watched = isTitleItemWatched(item, this.watchedTitleIds);
-        const badge = posterWrap.querySelector(".title-watched-badge");
-        if (watched && !badge) {
-          posterWrap.insertAdjacentHTML("beforeend", renderTitleWatchedBadge());
-        } else if (!watched && badge) {
-          badge.remove();
-        }
-      });
+      updateRenderedTitleBadges(this.container, this.items, this.watchedTitleIds);
     },
     async mount(params = {}, navigationContext = {}) {
       this.container = document.getElementById("catalogSeeAll");
@@ -149,13 +137,16 @@ export function createCatalogSeeAllScreenMethods01() {
       this.loading = !this.items.length;
       this.render();
       void (async () => {
-        await watchedTitleIdsPromise;
-        if (routeLoadToken !== this.loadToken || Router.getCurrent() !== "catalogSeeAll") {
-          return;
-        }
         if (!this.items.length) {
+          // Android watches the history next to the content load: a slow tracking
+          // service only delays the badges.
+          this.watchedTitleIds = new Set();
           this.loading = false;
           await this.loadNextPage();
+          return;
+        }
+        await watchedTitleIdsPromise;
+        if (routeLoadToken !== this.loadToken || Router.getCurrent() !== "catalogSeeAll") {
           return;
         }
         // Watched badges are cosmetic. Do not replace a grid that the user has
@@ -212,7 +203,9 @@ export function createCatalogSeeAllScreenMethods01() {
         this.loading = false;
         this.hasMore = false;
         this.preserveViewportOnNextRender = false;
-        this.render();
+        if (!preserveViewport || !this.appendRenderedCards()) {
+          this.render();
+        }
         return;
       }
       const rawIncoming = Array.isArray(result?.data?.items) ? result.data.items : [];
@@ -233,7 +226,12 @@ export function createCatalogSeeAllScreenMethods01() {
           this.updateRenderedWatchedBadges();
         }
       });
-      this.render();
+      if (preserveViewport && this.appendRenderedCards()) {
+        // The user may already be waiting on the last row, where no focus or scroll event follows.
+        this.showMoreNearEnd();
+      } else {
+        this.render();
+      }
     },
     captureViewState() {
       const shell = this.container?.querySelector(".seeall-shell");
@@ -304,13 +302,16 @@ export function createCatalogSeeAllScreenMethods01() {
         [row]: Math.max(0, col)
       };
     },
-    resolvePreferredNodeForRow(rowNodes = []) {
+    resolvePreferredNodeForRow(rowNodes = [], preferredCol = undefined) {
       if (!Array.isArray(rowNodes) || !rowNodes.length) {
         return null;
       }
       const rowIndex = Number(rowNodes[0]?.dataset?.navRow || -1);
       const storedIndex = rowIndex >= 0 ? Number(this.rowFocusedIndexByRow?.[rowIndex]) : Number.NaN;
-      const preferredIndex = Number.isFinite(storedIndex) ? storedIndex : 0;
+      const currentCol = preferredCol === undefined || preferredCol === null ? Number.NaN : Number(preferredCol);
+      // Vertical D-pad movement stays in the current grid column, like Discover
+      // and Android TV. The remembered index is only a fallback.
+      const preferredIndex = Number.isFinite(currentCol) ? currentCol : Number.isFinite(storedIndex) ? storedIndex : 0;
       return rowNodes[Math.max(0, Math.min(rowNodes.length - 1, preferredIndex))] || rowNodes[0];
     },
     focusNode(target) {
@@ -344,7 +345,7 @@ export function createCatalogSeeAllScreenMethods01() {
       if (shouldLoadMore) {
         this.loadNextPage({ preserveViewport: true });
       }
-      if (this.maybeExpandRenderedItems(target.dataset.itemIndex)) {
+      if (this.maybeExpandRenderedItems(target.dataset.itemIndex) && !this.appendRenderedCards()) {
         this.render();
       }
       return true;

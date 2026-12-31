@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods49() {
@@ -7,18 +6,18 @@ export function createPlayerScreenMethods49() {
     SUBTITLE_LANGUAGE_OFF_KEY,
     SUBTITLE_LANGUAGE_UNKNOWN_KEY,
     t,
-    subtitleLabel,
     cleanDisplayText,
     stableSubtitleTextKey,
     pushUniqueText,
-    getSubtitleCodecDisplayLabel,
-    getBitmapSubtitleFormatLabel,
+    getSubtitleFormatBadge,
+    getAddonSubtitleFormatBadge,
     getTx3gSubtitleSupportMessage,
     getBitmapSubtitleSupportMessage,
     isBitmapSubtitleSupportReason,
     isForcedSubtitleTrack,
     isForcedAddonSubtitle,
     getSubtitleEntryLanguageSource,
+    getTrackLanguageValue,
     clamp,
     normalizeSubtitleLanguageKey,
     subtitleLanguageLabel
@@ -59,14 +58,21 @@ export function createPlayerScreenMethods49() {
         const languageLabel = subtitleLanguageLabel(languageKey);
         const track = entry.track || entry;
         const isForced = Boolean(entry.isForced) || isForcedSubtitleTrack(track);
+        // Android internalSubtitleTitle: the track label, else the language name from the
+        // language column, else Unknown; never the raw language code.
+        const trackLabel = cleanDisplayText(track?.name) || cleanDisplayText(track?.label) || cleanDisplayText(track?.title);
+        const trackLanguage = cleanDisplayText(getTrackLanguageValue(track) || languageSource);
+        const labelIsLanguage = [trackLanguage, cleanDisplayText(languageSource)].some(
+          (language) => language && language.toLowerCase() === trackLabel.toLowerCase()
+        );
         const title =
-          cleanDisplayText(track?.name) ||
-          cleanDisplayText(track?.label) ||
-          cleanDisplayText(track?.title) ||
-          entry.label ||
-          subtitleLabel(options.length);
+          trackLabel && !labelIsLanguage
+            ? trackLabel
+            : trackLanguage && languageKey !== SUBTITLE_LANGUAGE_UNKNOWN_KEY && languageKey !== "und"
+              ? languageLabel
+              : t("subtitle_language_unknown", {}, "Unknown");
+        // Android shows no codec here: the formats that matter get a badge instead.
         const metaParts = [];
-        pushUniqueText(metaParts, getSubtitleCodecDisplayLabel(track));
         if (isForced) {
           pushUniqueText(metaParts, t("sub_forced_lang", {}, "Forced"));
         }
@@ -74,13 +80,14 @@ export function createPlayerScreenMethods49() {
           pushUniqueText(metaParts, getTx3gSubtitleSupportMessage("tizen-tx3g"));
         } else if (entry.unsupportedReason === "tx3g-runtime") {
           pushUniqueText(metaParts, getTx3gSubtitleSupportMessage("tx3g-runtime"));
+        } else if (entry.unsupportedReason === "tizen-ass") {
+          pushUniqueText(metaParts, getTx3gSubtitleSupportMessage("tizen-ass"));
         } else if (entry.unsupportedReason === "tizen-dash-text") {
           pushUniqueText(
             metaParts,
             t("player_subtitle_tizen_dash_unsupported", {}, "Subtitle switching for DASH streams may not be supported by this TV.")
           );
         } else if (isBitmapSubtitleSupportReason(entry.unsupportedReason)) {
-          pushUniqueText(metaParts, getBitmapSubtitleFormatLabel(track));
           pushUniqueText(metaParts, getBitmapSubtitleSupportMessage());
         }
         options.push({
@@ -91,6 +98,7 @@ export function createPlayerScreenMethods49() {
           sourceLabel: t("subtitle_built_in", {}, "Built in"),
           meta: metaParts.join(" • "),
           secondary: metaParts.join(" • "),
+          formatBadge: getSubtitleFormatBadge(track),
           selected: Boolean(entry.selected),
           disabled: Boolean(entry.disabled),
           sourceType: "internal",
@@ -121,10 +129,12 @@ export function createPlayerScreenMethods49() {
           id: optionId,
           languageKey,
           languageLabel,
-          title: languageLabel,
+          // Android: the Stremio subtitle label is the title; the id stays the description.
+          title: cleanDisplayText(track?.stremioLabel) || languageLabel,
           sourceLabel: entry.secondary || track?.addonName || t("subtitle_tab_addons", {}, "Addons"),
           meta,
           secondary: meta,
+          formatBadge: getAddonSubtitleFormatBadge(track),
           selected: Boolean(entry.selected),
           sourceType: "addon",
           isForced,
@@ -146,6 +156,13 @@ export function createPlayerScreenMethods49() {
     getSelectedSubtitleLanguageKey() {
       const selected = this.collectSubtitleOptionItems().find((entry) => entry.selected);
       return selected?.languageKey || SUBTITLE_LANGUAGE_OFF_KEY;
+    },
+    getSubtitleDisplayLanguageKey() {
+      const focused = String(this.subtitleFocusedLanguageKey || "");
+      if (focused) {
+        return focused;
+      }
+      return this.getSelectedSubtitleLanguageKey();
     },
     getSubtitleLanguageRailItems() {
       const cachedLanguageRail = this.trackDialogCache?.subtitleLanguageRail;
@@ -238,14 +255,13 @@ export function createPlayerScreenMethods49() {
       this.trackDialogCache.subtitleLanguageRail = values;
       return values;
     },
-    syncSubtitleOptionIndexForFocusedLanguage() {
-      const selectedLanguageKey = this.getSelectedSubtitleLanguageKey();
-      const options = this.getSubtitleOptionsForLanguage(selectedLanguageKey);
-      const rememberedOptionId = this.subtitleOptionFocusMemory?.get(selectedLanguageKey);
+    syncSubtitleOptionIndexForFocusedLanguage(languageKey = this.getSelectedSubtitleLanguageKey()) {
+      const options = this.getSubtitleOptionsForLanguage(languageKey);
+      const rememberedOptionId = this.subtitleOptionFocusMemory?.get(languageKey);
       const rememberedIndex = options.findIndex((item) => item.id === rememberedOptionId);
       const selectedIndex = options.findIndex((item) => item.selected);
       this.subtitleOptionRailIndex = Math.max(0, rememberedIndex >= 0 ? rememberedIndex : selectedIndex >= 0 ? selectedIndex : 0);
-      this.rememberSubtitleOptionFocus(selectedLanguageKey, options, this.subtitleOptionRailIndex);
+      this.rememberSubtitleOptionFocus(languageKey, options, this.subtitleOptionRailIndex);
     },
     rememberSubtitleOptionFocus(languageKey, options = [], index = 0) {
       const option = options[clamp(Number(index || 0), 0, Math.max(0, options.length - 1))];

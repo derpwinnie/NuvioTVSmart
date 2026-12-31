@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./settingsScreenContext.js";
 
 export function createSettingsScreenMethods01() {
@@ -8,7 +7,6 @@ export function createSettingsScreenMethods01() {
     addonRepository,
     LocalStore,
     TmdbSettingsStore,
-    HomeCatalogStore,
     accentColorForTheme,
     ThemeStore,
     MemberAccessRepository,
@@ -24,7 +22,6 @@ export function createSettingsScreenMethods01() {
     StreamBadgeSettingsStore,
     ProfileManager,
     AuthManager,
-    Platform,
     isFastHorizontalNavigationEnabled,
     PluginManager,
     TraktAuthService,
@@ -132,8 +129,14 @@ export function createSettingsScreenMethods01() {
         this.sidebarProfile = this.sidebarProfile || null;
         this.model = this.model || (await this.collectModel({ cacheOnly: true }));
       }
-      await this.render({ refreshModel: false });
+      if (mountToken !== this.settingsMountToken || !this.container || (Router?.getCurrent && Router.getCurrent() !== "settings")) {
+        return;
+      }
       this.isMounted = true;
+      await this.render({ refreshModel: false });
+      if (!this.isMounted || mountToken !== this.settingsMountToken || (Router?.getCurrent && Router.getCurrent() !== "settings")) {
+        return;
+      }
       this.memberAccessUnsubscribe = MemberAccessRepository.subscribe((access) => {
         if (!this.isMounted || !this.model) return;
         const previous = this.model.memberAccess || {};
@@ -261,7 +264,6 @@ export function createSettingsScreenMethods01() {
         player: PlayerSettingsStore.get(),
         torrent: TorrentSettingsStore.get(),
         layout: LayoutPreferences.get(),
-        homeCatalog: HomeCatalogStore.get(),
         tmdb: TmdbSettingsStore.get(),
         mdbList: MdbListSettingsStore.get(),
         animeSkip: AnimeSkipSettingsStore.get(),
@@ -338,7 +340,11 @@ export function createSettingsScreenMethods01() {
         .join("");
     },
     renderSectionHeader(section) {
-      const copy = translateSectionCopy(section);
+      const copy = translateSectionCopy(
+        section.id === "layout" || section.id === "playback"
+          ? { ...section, labelKey: `${section.id}_title`, subtitleKey: `${section.id}_subtitle` }
+          : section
+      );
       return `
           <header class="settings-content-header">
             <h1 class="settings-title">${escapeHtml(copy.label)}</h1>

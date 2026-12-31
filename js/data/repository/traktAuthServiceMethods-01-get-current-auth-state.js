@@ -1,6 +1,32 @@
 import { ProfileManager } from "../../core/profile/profileManager.js";
-/* eslint-disable no-unused-vars */
+import { retryAfterDelayMs } from "../../core/network/retryAfter.js";
+import { isTraktActivityLimited, recordTraktActivityLimit } from "./traktActivityRefreshState.js";
 import * as internals from "./traktAuthService.js";
+
+export function countTraktWatchedStats(watchedMovies = [], watchedShows = []) {
+  const movies = (Array.isArray(watchedMovies) ? watchedMovies : []).filter((movie) => Number(movie?.plays || 0) > 0);
+  const shows = (Array.isArray(watchedShows) ? watchedShows : [])
+    .map((show) => ({
+      show,
+      episodes: (show?.allSeasons || show?.seasons || [])
+        .flatMap((season) => season?.episodes || [])
+        .filter((episode) => Number(episode?.plays || 0) > 0)
+    }))
+    .filter(({ episodes }) => episodes.length);
+  const minutes =
+    movies.reduce((total, movie) => total + Number(movie.runtimeMinutes || 0) * Number(movie.plays || 0), 0) +
+    shows.reduce(
+      (total, { show, episodes }) =>
+        total + Number(show.runtimeMinutes || 0) * episodes.reduce((plays, episode) => plays + Number(episode.plays || 0), 0),
+      0
+    );
+  return {
+    moviesWatched: movies.length,
+    showsWatched: shows.length,
+    episodesWatched: shows.reduce((total, { episodes }) => total + episodes.length, 0),
+    totalWatchedHours: Math.floor(minutes / 60)
+  };
+}
 
 export function createTraktAuthServiceMethods01() {
   const {
@@ -22,9 +48,22 @@ export function createTraktAuthServiceMethods01() {
     normalizeWatchlistItem,
     normalizePlaybackItem,
     normalizeWatchedShowItem,
+    normalizeHiddenShowItem,
     normalizeWatchedProgress,
     normalizeWatchedMovieItem
   } = internals;
+
+  // Trakt rotates refresh tokens on every use: concurrent callers for the same
+  // profile must await one request instead of racing with the same token.
+  const refreshInFlightByProfile = new Map();
+
+  function activityLimitOwner() {
+    const auth = TraktAuthStore.get();
+    return {
+      profileId: String(ProfileManager.getActiveProfileId() || "1"),
+      account: auth.userSlug || auth.username || null
+    };
+  }
 
   return {
     getCurrentAuthState() {
@@ -145,27 +184,41 @@ export function createTraktAuthServiceMethods01() {
         return true;
       }
 
-      const { response, payload } = await requestJson("/oauth/token", {
-        method: "POST",
-        body: {
-          refresh_token: state.refreshToken,
-          client_id: TRAKT_CLIENT_ID,
-          client_secret: TRAKT_CLIENT_SECRET,
-          redirect_uri: TRAKT_REDIRECT_URI || "urn:ietf:wg:oauth:2.0:oob",
-          grant_type: "refresh_token"
+      const existingRefresh = refreshInFlightByProfile.get(profileId);
+      if (existingRefresh) {
+        return existingRefresh;
+      }
+
+      const refreshPromise = (async () => {
+        const { response, payload } = await requestJson("/oauth/token", {
+          method: "POST",
+          body: {
+            refresh_token: state.refreshToken,
+            client_id: TRAKT_CLIENT_ID,
+            client_secret: TRAKT_CLIENT_SECRET,
+            redirect_uri: TRAKT_REDIRECT_URI || "urn:ietf:wg:oauth:2.0:oob",
+            grant_type: "refresh_token"
+          }
+        });
+
+        if (TraktAuthStore.get(profileId).refreshToken !== state.refreshToken) return false;
+        if (!response.ok || !payload) {
+          if (response.status === 400 || response.status === 401 || response.status === 403) {
+            TraktAuthStore.clearAuth(profileId);
+          }
+          return false;
+        }
+        const saved = TraktAuthStore.saveToken(payload, profileId);
+        await fetchUserSettings(profileId, saved.accessToken);
+        return true;
+      })().finally(() => {
+        if (refreshInFlightByProfile.get(profileId) === refreshPromise) {
+          refreshInFlightByProfile.delete(profileId);
         }
       });
 
-      if (TraktAuthStore.get(profileId).refreshToken !== state.refreshToken) return false;
-      if (!response.ok || !payload) {
-        if (response.status === 400 || response.status === 401 || response.status === 403) {
-          TraktAuthStore.clearAuth(profileId);
-        }
-        return false;
-      }
-      TraktAuthStore.saveToken(payload, profileId);
-      await fetchUserSettings(profileId);
-      return true;
+      refreshInFlightByProfile.set(profileId, refreshPromise);
+      return refreshPromise;
     },
     async getValidAccessToken() {
       const profileId = ProfileManager.getActiveProfileId();
@@ -216,23 +269,29 @@ export function createTraktAuthServiceMethods01() {
       if (!token) {
         return null;
       }
-      const cacheKey = `traktCachedStats:${userId}`;
-      const cached = forceRefresh ? null : JSON.parse(localStorage.getItem(cacheKey) || "null");
+      // v2: stats stored from /users/stats (zeros) are read again once.
+      const cacheKey = `traktCachedStats:v2:${userId}`;
+      let cached = null;
+      if (!forceRefresh) {
+        try {
+          cached = JSON.parse(localStorage.getItem(cacheKey) || "null");
+        } catch (_) {
+          cached = null;
+        }
+      }
       if (cached && Date.now() - Number(cached.cachedAt || 0) < 60 * 60 * 1000) {
         return cached.stats || null;
       }
-      const { response, payload } = await requestJson(`/users/${encodeURIComponent(userId)}/stats`, {
-        authorization: `Bearer ${token}`
-      });
-      if (!response.ok || !payload) {
+      // /users/me/stats answers with zeros for accounts with history, so count the watched lists
+      // like Android does from its sync snapshot, with play time from their runtimes.
+      let watchedMovies;
+      let watchedShows;
+      try {
+        [watchedMovies, watchedShows] = await Promise.all([this.fetchWatchedMovies(), this.fetchWatchedShows()]);
+      } catch (_) {
         return null;
       }
-      const stats = {
-        moviesWatched: Number(payload.movies?.watched || 0),
-        showsWatched: Number(payload.shows?.watched || 0),
-        episodesWatched: Number(payload.episodes?.watched || 0),
-        totalWatchedHours: Math.round(Number(payload.movies?.minutes || 0) / 60 + Number(payload.episodes?.minutes || 0) / 60)
-      };
+      const stats = countTraktWatchedStats(watchedMovies, watchedShows);
       localStorage.setItem(cacheKey, JSON.stringify({ cachedAt: Date.now(), stats }));
       return stats;
     },
@@ -259,7 +318,7 @@ export function createTraktAuthServiceMethods01() {
     },
     async fetchWatchlist({ limit = 100 } = {}) {
       const token = await this.getValidAccessToken();
-      if (!token) return [];
+      if (!token) throw new Error("Trakt is not connected");
 
       const allItems = [];
       let page = 1;
@@ -269,7 +328,8 @@ export function createTraktAuthServiceMethods01() {
         const { response, payload } = await requestJson(`/sync/watchlist?limit=${perPage}&page=${page}`, {
           authorization: `Bearer ${token}`
         });
-        if (!response.ok || !Array.isArray(payload)) break;
+        // A failed page must not pass for a shorter watchlist: the caller stores the result.
+        if (!response.ok || !Array.isArray(payload)) throw new Error("Trakt watchlist request failed");
 
         allItems.push(...payload.map(normalizeWatchlistItem).filter(Boolean));
         if (payload.length < perPage) break;
@@ -278,7 +338,7 @@ export function createTraktAuthServiceMethods01() {
 
       return allItems.slice(0, limit);
     },
-    async fetchPlaybackState({ limit = 50 } = {}) {
+    async fetchPlaybackState({ limit = 250 } = {}) {
       const token = await this.getValidAccessToken();
       if (!token) throw new Error("Trakt is not connected");
 
@@ -297,13 +357,34 @@ export function createTraktAuthServiceMethods01() {
 
       return payloads.flat().map(normalizePlaybackItem).filter(Boolean);
     },
+    /** Android deletePlayback: removes one paused playback; a 404 means it is already gone. */
+    async deletePlayback(playbackId) {
+      const token = await this.getValidAccessToken();
+      if (!token || !(Number(playbackId) > 0)) return false;
+      const { response } = await requestJson(`/sync/playback/${encodeURIComponent(playbackId)}`, {
+        method: "DELETE",
+        authorization: `Bearer ${token}`
+      });
+      return response.ok || response.status === 404;
+    },
+    isActivityLimited() {
+      return isTraktActivityLimited(activityLimitOwner());
+    },
     async fetchLastActivities() {
       const token = await this.getValidAccessToken();
       if (!token) throw new Error("Trakt is not connected");
+      if (this.isActivityLimited()) throw new Error("Trakt activity checks are rate limited");
+      const limitOwner = activityLimitOwner();
 
       const { response, payload } = await requestJson("/sync/last_activities", {
         authorization: `Bearer ${token}`
       });
+      if (response.status === 420 || response.status === 429) {
+        recordTraktActivityLimit({
+          ...limitOwner,
+          retryAfterMs: retryAfterDelayMs(response.headers?.get?.("Retry-After"))
+        });
+      }
       if (!response.ok) throw new Error("Trakt last activities request failed");
       return payload;
     },
@@ -313,10 +394,23 @@ export function createTraktAuthServiceMethods01() {
 
       return fetchWatchedPages({
         token,
-        path: "/sync/watched/shows?extended=progress",
+        // extended=full adds the runtimes the account stats count (Android).
+        path: "/sync/watched/shows?extended=full,progress",
         pageLimit: WATCHED_SHOWS_PAGE_LIMIT,
         normalize: normalizeWatchedShowItem,
         label: "watched shows"
+      });
+    },
+    async fetchDroppedShows() {
+      const token = await this.getValidAccessToken();
+      if (!token) throw new Error("Trakt is not connected");
+
+      return fetchWatchedPages({
+        token,
+        path: "/users/hidden/dropped?type=show",
+        pageLimit: WATCHED_MOVIES_PAGE_LIMIT,
+        normalize: normalizeHiddenShowItem,
+        label: "dropped shows"
       });
     },
     async fetchWatchedMovies() {
@@ -325,7 +419,7 @@ export function createTraktAuthServiceMethods01() {
 
       return fetchWatchedPages({
         token,
-        path: "/sync/watched/movies",
+        path: "/sync/watched/movies?extended=full",
         pageLimit: WATCHED_MOVIES_PAGE_LIMIT,
         normalize: normalizeWatchedMovieItem,
         label: "watched movies"
@@ -344,7 +438,7 @@ export function createTraktAuthServiceMethods01() {
     },
     /**
      * Every episode Trakt knows for a show, used to translate between the add-on's and
-     * Trakt's numbering. Android requests the same `extended=episodes` seasons payload.
+     * Trakt's numbering. Android requests the same `extended=full,episodes` seasons payload, with air dates.
      */
     async fetchShowSeasons(showTraktId) {
       const id = String(showTraktId || "").trim();
@@ -352,7 +446,7 @@ export function createTraktAuthServiceMethods01() {
       const token = await this.getValidAccessToken();
       if (!token) return null;
 
-      const { response, payload } = await requestJson(`/shows/${encodeURIComponent(id)}/seasons?extended=episodes`, {
+      const { response, payload } = await requestJson(`/shows/${encodeURIComponent(id)}/seasons?extended=full,episodes`, {
         authorization: `Bearer ${token}`
       });
       if (!response.ok || !Array.isArray(payload)) return null;

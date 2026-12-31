@@ -3,9 +3,9 @@ import { EpisodeShuffleStore } from "../../../data/local/episodeShuffleStore.js"
 import { selectShuffleEpisode } from "../../../core/player/episodeShuffleSelection.js";
 import { episodeKey } from "../../../core/player/episodeShuffle.js";
 import { ProfileManager } from "../../../core/profile/profileManager.js";
-import { resolveContinueWatchingEpisodeRating } from "./continueWatchingEpisodeRating.js";
 import * as internals from "./homeScreenContext.js";
 import { NoNextUpSeedStore, earliestUpcomingReleaseMs, isNoNextUpStillConfirmed, noNextUpRecheckAt } from "./continueWatchingStability.js";
+import { isLiveContinueWatchingItem } from "./liveContinueWatching.js";
 
 export function createHomeScreenMethods26() {
   const {
@@ -36,7 +36,13 @@ export function createHomeScreenMethods26() {
   } = internals;
 
   return {
-    async buildNextUpItems({ allProgress = [], inProgressItems = [], nextUpProgressCandidates = [], watchedItems = [] } = {}) {
+    async buildNextUpItems({
+      allProgress = [],
+      inProgressItems = [],
+      nextUpProgressCandidates = [],
+      watchedItems = [],
+      unresolvedContentIds = null
+    } = {}) {
       const shuffleProfileId = ProfileManager.getActiveProfileId();
       const shuffleVisit = this.shuffleVisit;
       const resolvedCandidates =
@@ -54,7 +60,12 @@ export function createHomeScreenMethods26() {
       const dismissedNextUpKeys = new Set(ContinueWatchingPreferences.getDismissedNextUpKeys());
       const activeCandidates = resolvedCandidates.filter((entry) => {
         const contentId = String(entry?.contentId || "").trim();
-        return contentId && !dismissedNextUpKeys.has(contentId) && !watchProgressRepository.isHiddenForContinueWatching?.(contentId);
+        return (
+          contentId &&
+          !isLiveContinueWatchingItem(entry) &&
+          !dismissedNextUpKeys.has(contentId) &&
+          !watchProgressRepository.isHiddenForContinueWatching?.(contentId)
+        );
       });
       if (!activeCandidates.length) {
         return [];
@@ -92,6 +103,7 @@ export function createHomeScreenMethods26() {
           }
 
           if (!meta) {
+            unresolvedContentIds?.add(contentId);
             return null;
           }
           const watchedEpisodeKeys = watchedEpisodeIndex.get(contentId) || new Set();
@@ -162,6 +174,8 @@ export function createHomeScreenMethods26() {
             seedSeason: progressEntry?.season,
             season: nextEpisode.season
           });
+          const inlineEpisodeRating = Number(nextEpisode.imdbRating);
+          const episodeImdbRating = Number.isFinite(inlineEpisodeRating) && inlineEpisodeRating > 0 ? inlineEpisodeRating : null;
 
           return {
             contentId,
@@ -175,6 +189,7 @@ export function createHomeScreenMethods26() {
             updatedAt: Number(progressEntry?.updatedAt || Date.now()),
             seedUpdatedAt: Number(progressEntry?.updatedAt || 0) || 0,
             seedSeason: Number(progressEntry?.season || 0) || null,
+            seedEpisode: Number(progressEntry?.episode || 0) || null,
             isNextUp: true,
             shufflePlayback: shuffleSettings.enabled,
             ...releaseState,
@@ -197,15 +212,13 @@ export function createHomeScreenMethods26() {
             released: firstNonEmpty(nextEpisode.released),
             releaseInfo: firstNonEmpty(nextEpisode.released, meta.releaseInfo),
             imdbRating: resolveImdbRating(meta),
-            episodeImdbRating: await resolveContinueWatchingEpisodeRating(
-              { ...progressEntry, contentId, season: nextEpisode.season, episode: nextEpisode.episode },
-              nextEpisode.imdbRating
-            ),
+            episodeImdbRating,
             genres: Array.isArray(meta.genres) ? meta.genres : [],
             runtimeMinutes: Number(meta.runtimeMinutes ?? meta.runtime ?? 0) || 0,
             ageRating: firstNonEmpty(meta.ageRating, meta.age_rating),
             status: firstNonEmpty(meta.status),
             language: firstNonEmpty(meta.language),
+            originalLanguage: firstNonEmpty(meta.originalLanguage, meta.original_language),
             country: firstNonEmpty(meta.country)
           };
         },
@@ -264,7 +277,8 @@ export function createHomeScreenMethods26() {
           TmdbMetadataService.fetchEnrichment({
             tmdbId,
             contentType,
-            language: settings.language
+            language: settings.language,
+            includeCredits: false
           }),
           2200,
           null
@@ -322,6 +336,7 @@ export function createHomeScreenMethods26() {
           runtime: settings.useDetails ? showEnrichment.runtime || meta.runtime : meta.runtime,
           country: settings.useDetails ? showEnrichment.country || meta.country : meta.country,
           language: settings.useDetails ? showEnrichment.language || meta.language : meta.language,
+          originalLanguage: showEnrichment.originalLanguage || meta.originalLanguage || meta.original_language || null,
           ageRating: settings.useDetails ? showEnrichment.ageRating || meta.ageRating : meta.ageRating,
           status: settings.useDetails ? showEnrichment.status || meta.status : meta.status,
           tmdbRating:

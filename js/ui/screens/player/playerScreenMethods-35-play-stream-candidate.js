@@ -3,14 +3,10 @@ import { WatchProgressStore } from "../../../data/local/watchProgressStore.js";
 import { MediaServerRepository, canResolveMediaServerStream } from "../../../data/mediaserver/mediaServerRepository.js";
 import { StreamLinkCacheStore } from "../../../data/local/streamLinkCacheStore.js";
 import { findSourceRefreshCandidate, hasLikelyExpiringPlaybackCredentials } from "../../../core/player/playbackUrlCredentials.js";
+import { findExpiringLink } from "../../../core/streams/expiringLinks.js";
 import { isSourceFallbackActive, nextSourceFallbackCandidate, sourceFallbackKey } from "../../../core/player/sourceFallback.js";
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
-import {
-  getVidaaAutoPlayFailoverEligibility,
-  isVidaaFailoverMediaError,
-  pickVidaaNextAutoPlayCandidate
-} from "../../../platform/vidaa/vidaaAutoPlayFailover.js";
+import { UsenetStartupDiagnostics } from "../../../core/usenet/usenetStartupDiagnostics.js";
 
 const EXPIRED_LINK_REFRESH_TIMEOUT_MS = 15000;
 // Android polls the joined source search 30 times, 500 ms apart.
@@ -22,18 +18,18 @@ export function createPlayerScreenMethods35() {
     streamRepository,
     TorrentSettingsStore,
     DirectDebridResolver,
+    UsenetResolver,
     WebOsEngineFsResolver,
     TizenStreamingServerResolver,
     logEngineFsDebug,
     getP2pInfoHash,
     t,
-    extractPlaybackHttpStatus,
     streamDirectPlaybackUrl,
     normalizeItemType,
     flattenStreamGroups,
     mergeStreamItems,
     PlayerSettingsStore,
-    isAutoPlayEffectivelyEnabled,
+    PlayerController,
     Environment,
     addonRepository
   } = internals;
@@ -101,8 +97,10 @@ export function createPlayerScreenMethods35() {
           this.streamCandidates = this.streamCandidates.map((entry) =>
             entry.id === streamCandidate.id ? { ...entry, ...streamCandidate } : entry
           );
-        } catch (_) {
-          if (isCurrentRequest()) this.showStartupError?.(t("servers_playback_failed", {}, "Could not start playback from the server."));
+        } catch (error) {
+          // Only the Plex client names the reason with a servers_failure_ text.
+          const reason = String(error?.message || "").startsWith("servers_failure_") ? error.message : "servers_playback_failed";
+          if (isCurrentRequest()) this.showStartupError?.(t(reason, {}, "Could not start playback from the server."));
           return;
         }
       }
@@ -113,10 +111,14 @@ export function createPlayerScreenMethods35() {
         };
         const canUseEngineFs = WebOsEngineFsResolver.canResolveStream(streamCandidate);
         const canUseTizenP2p = TizenStreamingServerResolver.canResolveStream(streamCandidate);
-        const canResolveP2p = canUseEngineFs || canUseTizenP2p;
         const tizenP2pUnsupported = TizenStreamingServerResolver.isUnsupportedOnCurrentTizen(streamCandidate);
         const p2pEnabled = Boolean(TorrentSettingsStore.get().p2pEnabled);
-        const canUseP2p = p2pEnabled && canResolveP2p;
+        // canResolveStream already requires P2P to be enabled; keep the
+        // enabled-state check separate so a disabled torrent reports why.
+        const canResolveP2p =
+          (WebOsEngineFsResolver.supportsP2p() && DirectDebridResolver.isTorrentStream(streamCandidate)) ||
+          (TizenStreamingServerResolver.supportsP2p() && TizenStreamingServerResolver.isTorrentStream(streamCandidate));
+        const canUseP2p = p2pEnabled && (canUseEngineFs || canUseTizenP2p);
         let fallbackError = "";
         let resolveFailureStatus = "";
         let resolveFailureDetail = "";
@@ -173,20 +175,41 @@ export function createPlayerScreenMethods35() {
                   resolverDetail: resolveFailureDetail
                 });
               } else {
-                // The source playing before keeps playing.
-                this.reportPlaybackFailureToSources(
-                  fallbackError,
-                  {
-                    streamCandidate,
-                    reason: "debrid-resolve",
-                    resolverStatus: resolveFailureStatus,
-                    resolverDetail: resolveFailureDetail
-                  },
-                  { keepPlayback: true }
-                );
+                this.sourcesError = this.formatPlaybackErrorForSources(fallbackError, {
+                  streamCandidate,
+                  reason: "debrid-resolve",
+                  resolverStatus: resolveFailureStatus,
+                  resolverDetail: resolveFailureDetail
+                });
+                this.renderSourcesPanel();
               }
               return;
             }
+          }
+        }
+
+        if (!targetUrl && UsenetResolver?.canResolveStream?.(streamCandidate)) {
+          const result = await UsenetResolver?.resolve?.(streamCandidate, resolveContext);
+          if (!this.isActiveMountToken(mountToken)) {
+            return;
+          }
+          if (result?.status === "success" && result.stream?.url) {
+            targetUrl = result.stream.url;
+            Object.assign(streamCandidate, {
+              url: targetUrl,
+              externalUrl: null,
+              nzbStreamKey: result.stream.nzbStreamKey || streamCandidate.nzbStreamKey || null,
+              nzbPlaybackBaseUrl: result.stream.nzbPlaybackBaseUrl || streamCandidate.nzbPlaybackBaseUrl || null,
+              usenetResolved: true,
+              mimeType: result.stream.mimeType || streamCandidate.mimeType,
+              sourceType: result.stream.sourceType || streamCandidate.sourceType,
+              behaviorHints: result.stream.behaviorHints || streamCandidate.behaviorHints,
+              raw: { ...(streamCandidate.raw || {}), ...(result.stream.raw || {}) }
+            });
+          } else {
+            resolveFailureStatus = result?.status || "usenet-failed";
+            resolveFailureDetail = result?.detail || result?.error || "";
+            fallbackError = result?.detail || t("usenet_playback_failed", {}, "Could not start this Usenet stream.");
           }
         }
 
@@ -219,6 +242,7 @@ export function createPlayerScreenMethods35() {
             }
             return;
           }
+          if (result.status === "superseded") return;
           if (result.status === "success" && result.stream?.url) {
             targetUrl = result.stream.url;
             Object.assign(streamCandidate, {
@@ -291,25 +315,25 @@ export function createPlayerScreenMethods35() {
               : canUseP2p
                 ? t("stream.p2p.failed", {}, "Could not start this torrent stream.")
                 : fallbackError || t("stream.debrid.unavailable", {}, "This Debrid source needs a configured Debrid account.");
-          this.reportPlaybackFailureToSources(
-            sourceErrorMessage,
-            {
-              streamCandidate,
-              reason: tizenP2pUnsupported
-                ? "tizen-p2p-unsupported"
-                : !p2pEnabled && canResolveP2p
-                  ? "p2p-disabled"
-                  : canUseP2p
-                    ? "p2p-resolve"
-                    : "stream-resolve",
-              resolverStatus: resolveFailureStatus,
-              resolverDetail: resolveFailureDetail
-            },
-            { keepPlayback: true }
-          );
+          this.sourcesError = this.formatPlaybackErrorForSources(sourceErrorMessage, {
+            streamCandidate,
+            reason: tizenP2pUnsupported
+              ? "tizen-p2p-unsupported"
+              : !p2pEnabled && canResolveP2p
+                ? "p2p-disabled"
+                : canUseP2p
+                  ? "p2p-resolve"
+                  : "stream-resolve",
+            resolverStatus: resolveFailureStatus,
+            resolverDetail: resolveFailureDetail
+          });
+          this.renderSourcesPanel();
           return;
         }
 
+        if (streamCandidate.usenetResolved) {
+          UsenetStartupDiagnostics.markUrl(targetUrl, "prepare");
+        }
         this.streamCandidates = this.streamCandidates.map((entry) =>
           entry.id === streamCandidate.id ? { ...entry, ...streamCandidate } : entry
         );
@@ -320,94 +344,6 @@ export function createPlayerScreenMethods35() {
         mountToken,
         sourceCandidate: streamCandidate
       });
-    },
-    // Whether the current source may be replaced automatically (see vidaaAutoPlayFailover.js).
-    getVidaaAutoPlayFailoverContext() {
-      const settings = PlayerSettingsStore.get();
-      const autoPlayOn =
-        String(settings.streamAutoPlayMode || "MANUAL").toUpperCase() !== "MANUAL" && isAutoPlayEffectivelyEnabled(settings);
-      const eligibility = getVidaaAutoPlayFailoverEligibility({
-        autoPlayOn,
-        // Upstream marks a source picked by auto selection with autoPlayNav.
-        autoPlaySelected: this.params?.autoPlayNav,
-        manualSelection: this.params?.streamRouteParams?.manualSelection,
-        userPickedSource: this.vidaaUserPickedSource
-      });
-      return { settings, eligibility };
-    },
-    // Next candidate by the auto-play ranking, or null when none is left.
-    pickVidaaAutoPlayFailoverCandidate(failedCandidate, settings = PlayerSettingsStore.get()) {
-      return pickVidaaNextAutoPlayCandidate(this.streamCandidates, {
-        currentId: failedCandidate?.id || "",
-        failedUrls: this.failedPlaybackUrls || new Set(),
-        failedIds: this.failedPlaybackStreamIds || new Set(),
-        attempts: Number(this.vidaaAutoPlayFailoverAttempts || 0),
-        settings,
-        installedAddonNames: new Set(
-          (addonRepository.getCachedInstalledAddons() || [])
-            .map((addon) => String(addon?.displayName || addon?.name || "").trim())
-            .filter(Boolean)
-        )
-      });
-    },
-    startVidaaAutoPlayFailover(
-      failedCandidate,
-      next,
-      { logMessage = "VIDAA auto-play: source failed to start, trying the next one" } = {}
-    ) {
-      this.vidaaAutoPlayFailoverAttempts = Number(this.vidaaAutoPlayFailoverAttempts || 0) + 1;
-      const nextIndex = this.streamCandidates.indexOf(next);
-      if (nextIndex >= 0) {
-        this.currentStreamIndex = nextIndex;
-      }
-      // Log list positions, not stream ids: ids can contain stream URLs with tokens.
-      console.warn(logMessage, {
-        failedIndex: this.streamCandidates.findIndex((entry) => entry?.id && entry.id === failedCandidate?.id),
-        nextIndex,
-        attempt: this.vidaaAutoPlayFailoverAttempts
-      });
-      // Like the engine switch: let the next source report its own startup error
-      // instead of having it swallowed by the 120 ms error throttle.
-      this.lastPlaybackErrorAt = 0;
-      void this.playStreamCandidate(next, {
-        preservePlaybackState: true,
-        mountToken: this.playerMountToken
-      });
-    },
-    // VIDAA + automatic source selection: when a source fails to start, play the
-    // next one instead of showing the error. Returns true when a retry started.
-    tryVidaaAutoPlayNextSource(failedCandidate = this.getCurrentStreamCandidate(), { mediaErrorCode = 0, stalled = false } = {}) {
-      if (!Environment.isVidaa()) {
-        return false;
-      }
-      const { settings, eligibility } = this.getVidaaAutoPlayFailoverContext();
-      if (eligibility !== "eligible") {
-        console.info("VIDAA auto-play failover skipped", {
-          reason: eligibility,
-          mode: settings.streamAutoPlayMode || "MANUAL"
-        });
-        return false;
-      }
-      if (!isVidaaFailoverMediaError(mediaErrorCode, globalThis.navigator?.onLine, { stalled })) {
-        console.info("VIDAA auto-play failover skipped", {
-          reason: "error-not-source-related",
-          mediaErrorCode,
-          stalled,
-          online: globalThis.navigator?.onLine !== false
-        });
-        return false;
-      }
-      const next = this.pickVidaaAutoPlayFailoverCandidate(failedCandidate, settings);
-      if (!next) {
-        console.info("VIDAA auto-play failover skipped", {
-          reason: "no-other-source",
-          candidates: this.streamCandidates.length,
-          attempts: Number(this.vidaaAutoPlayFailoverAttempts || 0)
-        });
-        return false;
-      }
-      this.startVidaaAutoPlayFailover(failedCandidate, next);
-      return true;
     },
     /**
      * Android tryRefreshExpiredLinkAfterError: a link reopened from the reuse-last-link
@@ -423,7 +359,7 @@ export function createPlayerScreenMethods35() {
         return false;
       }
       const fromLinkCache = Boolean(this.linkCacheSourceUrl) && failedUrl === this.linkCacheSourceUrl;
-      if (!fromLinkCache && !hasLikelyExpiringPlaybackCredentials(failedUrl)) {
+      if (!fromLinkCache && !hasLikelyExpiringPlaybackCredentials(failedUrl) && !findExpiringLink(failedUrl)) {
         return false;
       }
       if (failedUrl === this.linkRefreshAttemptedUrl) {
@@ -440,6 +376,17 @@ export function createPlayerScreenMethods35() {
         bingeGroup: this.getCurrentStreamBingeGroup?.() || null
       };
       const mountToken = this.playerMountToken;
+      const startPlaybackUrl = String(this.activePlaybackUrl || "").trim();
+      const isCurrentRefresh = () =>
+        this.isActiveMountToken(mountToken) && String(this.activePlaybackUrl || "").trim() === startPlaybackUrl;
+      const livePositionSeconds = Number(this.getPlaybackCurrentSeconds?.() || 0);
+      const pendingRestoreSeconds = Number(this.pendingPlaybackRestore?.timeSeconds || 0);
+      const recoveryPositionSeconds =
+        Number.isFinite(livePositionSeconds) && livePositionSeconds > 0
+          ? livePositionSeconds
+          : Number.isFinite(pendingRestoreSeconds) && pendingRestoreSeconds > 0
+            ? pendingRestoreSeconds
+            : 0;
       const resolveContext = {
         season: this.params?.season == null ? null : Number(this.params.season),
         episode: this.params?.episode == null ? null : Number(this.params.episode)
@@ -449,9 +396,14 @@ export function createPlayerScreenMethods35() {
       this.updateLoadingVisibility?.();
       this.refreshLoadingOverlayPresentation?.();
       const showError = () => {
-        if (this.isActiveMountToken(mountToken)) {
-          this.showStartupError(message, errorOptions);
+        if (!isCurrentRefresh()) {
+          return;
         }
+        if (typeof errorOptions?.onFailure === "function") {
+          errorOptions.onFailure();
+          return;
+        }
+        this.showStartupError(message, errorOptions);
       };
       void (async () => {
         try {
@@ -470,7 +422,7 @@ export function createPlayerScreenMethods35() {
                 new Promise((resolve) => setTimeout(() => resolve(null), EXPIRED_LINK_REFRESH_TIMEOUT_MS))
               ])
             : null;
-          if (!this.isActiveMountToken(mountToken)) {
+          if (!isCurrentRefresh()) {
             return;
           }
           const freshStreams = result ? flattenStreamGroups(result) : [];
@@ -485,7 +437,7 @@ export function createPlayerScreenMethods35() {
             : null;
           if (refreshed && !streamDirectPlaybackUrl(refreshed)) {
             const resolved = await DirectDebridResolver.resolve(refreshed, { ...resolveContext, forceRefresh: true });
-            if (!this.isActiveMountToken(mountToken)) {
+            if (!isCurrentRefresh()) {
               return;
             }
             refreshed =
@@ -506,8 +458,15 @@ export function createPlayerScreenMethods35() {
           if (candidate && this.autoSelectedSourceKey === sourceFallbackKey(candidate)) {
             this.autoSelectedSourceKey = sourceFallbackKey(refreshed);
           }
+          if (!isCurrentRefresh()) {
+            return;
+          }
           // Continues from the saved position; the new link is saved for reuse once it starts.
-          await this.playStreamCandidate(refreshed, { preservePlaybackState: true, mountToken });
+          await this.playStreamCandidate(refreshed, {
+            preservePlaybackState: true,
+            recoveryPositionSeconds,
+            mountToken
+          });
         } catch (error) {
           console.warn("Expired link refresh failed", error);
           showError();
@@ -520,7 +479,8 @@ export function createPlayerScreenMethods35() {
      * frame within the configured time counts as failed and falls back. The last source
      * allowed keeps loading, as it would without the fallback.
      */
-    scheduleSourceStartupTimeout() {
+    scheduleSourceStartupTimeout({ opened = false } = {}) {
+      this.sourceStartupOpened = opened;
       clearTimeout(this.sourceStartupTimeoutTimer);
       this.sourceStartupTimeoutTimer = null;
       const settings = PlayerSettingsStore.get();
@@ -541,6 +501,10 @@ export function createPlayerScreenMethods35() {
         ) {
           return;
         }
+        // A paused video shows no first frame, whatever the source does. PLAY starts the wait again.
+        if (this.paused && this.getPlaybackControlPaused()) {
+          return;
+        }
         if (this.sourceFallbackAttempts >= Number(settings.streamAutoPlayFallbackMaxSources || 0)) {
           return;
         }
@@ -549,6 +513,25 @@ export function createPlayerScreenMethods35() {
           console.warn(`Source showed no first frame in ${seconds}s, falling back`);
         }
       }, seconds * 1000);
+    },
+    /**
+     * On Vega the player reports "waiting" once the file is open and its media starts to load.
+     * Opening alone can take most of the configured time there, so a source that got this far
+     * has it once more. A source that never opens still falls back on time.
+     */
+    restartSourceStartupOnceOpened() {
+      if (Environment.isVega() && this.sourceStartupTimeoutTimer && !this.sourceStartupOpened && !this.hasPresentedPlaybackFrame) {
+        this.scheduleSourceStartupTimeout({ opened: true });
+      }
+    },
+    /** PLAY during loading gives the source its full time again, on both startup timers. */
+    restartStartupWaitOnPlay() {
+      if (this.hasPresentedPlaybackFrame) {
+        return;
+      }
+      this.webOsNativeStartupLoadingExtended = false;
+      this.scheduleSourceStartupTimeout?.();
+      this.schedulePlaybackStallGuard?.();
     },
     /**
      * Android tryFallbackToNextSourceAfterError: when the auto-selected source fails before
@@ -595,8 +578,10 @@ export function createPlayerScreenMethods35() {
       };
       this.sourceFallbackInFlight = true;
       this.loadingVisible = true;
+      this.loadingTorrentStatus = t("player_finding_next_stream", {}, "Finding the next stream…");
       this.updateLoadingVisibility?.();
       this.refreshLoadingOverlayPresentation?.();
+      this.syncLoadingOverlayStatus?.();
       void (async () => {
         try {
           // Joins the source search, so results already found are reused.
@@ -614,6 +599,9 @@ export function createPlayerScreenMethods35() {
               .map((addon) => String(addon?.displayName || addon?.name || "").trim())
               .filter(Boolean)
           );
+          if (!this.isActiveMountToken(mountToken)) {
+            return;
+          }
           while (this.sourceFallbackAttempts < maxSources) {
             const next = nextSourceFallbackCandidate({
               streams: this.streamCandidates,
@@ -628,6 +616,9 @@ export function createPlayerScreenMethods35() {
             }
             triedKeys.add(sourceFallbackKey(next));
             this.sourceFallbackAttempts += 1;
+            this.loadingTorrentStatus = t("player_trying_next_stream", [this.sourceFallbackAttempts], `Trying next stream (attempt %1$d)…`);
+            this.refreshLoadingOverlayPresentation?.();
+            this.syncLoadingOverlayStatus?.();
             let playable = { ...next };
             if (!streamDirectPlaybackUrl(playable)) {
               if (!DirectDebridResolver.canResolveStream(playable, resolveContext)) {
@@ -655,6 +646,7 @@ export function createPlayerScreenMethods35() {
             this.sourceFallbackInFlight = false;
             this.autoSelectedSourceKey = sourceFallbackKey(playable);
             triedKeys.add(`url:${url}`);
+            this.loadingTorrentStatus = "";
             await this.playStreamCandidate(playable, { preservePlaybackState: true, mountToken });
             return;
           }
@@ -662,34 +654,18 @@ export function createPlayerScreenMethods35() {
           StreamLinkCacheStore.remove(linkCacheParams);
         } catch (error) {
           console.warn("Source fallback failed", error);
+          this.loadingTorrentStatus = "";
+        }
+        if (!this.isActiveMountToken(mountToken)) {
+          return;
         }
         this.sourceFallbackInFlight = false;
-        if (this.isActiveMountToken(mountToken)) {
-          this.sourceFallbackExhausted = true;
-          this.showStartupError(message, errorOptions);
-        }
+        this.sourceFallbackExhausted = true;
+        this.loadingTorrentStatus = "";
+        const exhausted = t("player_stream_fallback_exhausted", {}, "No more working streams. Choose another source or retry.");
+        this.showStartupError(String(message || "").trim() ? `${exhausted}\n${message}` : exhausted, errorOptions);
       })();
       return true;
-    },
-    async switchStream(direction) {
-      if (!this.streamCandidates.length) {
-        return;
-      }
-
-      this.currentStreamIndex += direction;
-      if (this.currentStreamIndex >= this.streamCandidates.length) {
-        this.currentStreamIndex = 0;
-      }
-      if (this.currentStreamIndex < 0) {
-        this.currentStreamIndex = this.streamCandidates.length - 1;
-      }
-
-      const selected = this.streamCandidates[this.currentStreamIndex];
-      if (!selected) {
-        return;
-      }
-      this.vidaaUserPickedSource = true;
-      await this.playStreamCandidate(selected, { preservePlaybackState: true });
     },
     markPlaybackSourceFailed(url = this.activePlaybackUrl, streamCandidate = this.getCurrentStreamCandidate()) {
       const normalizedUrl = String(url || "").trim();
@@ -725,6 +701,14 @@ export function createPlayerScreenMethods35() {
         return `${t("player_error_decoder", {}, "Decoder error")}\n\n${unsupported}`;
       }
       if (code === 4) {
+        // webOS 6 refused the file for its audio, and no track could be converted (#2085).
+        if (PlayerController.webOsUnsupportedAudioUrl && PlayerController.webOsUnsupportedAudioUrl === this.activePlaybackUrl) {
+          return t(
+            "player_error_unsupported_format",
+            ["audio"],
+            "This stream uses a format your device may not support. Try a different source. [%1$s]"
+          );
+        }
         if (this.isDebridPlaybackCandidate(streamCandidate)) {
           return t("player_error_stream_load_failed", {}, "Playback failed to load");
         }

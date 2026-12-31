@@ -1,137 +1,3 @@
-import { Router } from "../../navigation/routerState.js";
-
-import { ScreenUtils } from "../../navigation/screen.js";
-
-import { addonRepository } from "../../../data/repository/addonRepository.js";
-
-import { LocalStore } from "../../../core/storage/localStore.js";
-
-import { SessionStore } from "../../../core/storage/sessionStore.js";
-
-import { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
-
-import { HomeCatalogStore } from "../../../data/local/homeCatalogStore.js";
-
-import { accentColorForTheme, ThemeStore } from "../../../data/local/themeStore.js";
-
-import { MemberAccessRepository } from "../../../data/remote/supabase/memberAccessRepository.js";
-
-import { ThemeManager } from "../../theme/themeManager.js";
-
-import { ThemeColors } from "../../theme/themeColors.js";
-
-import { availableThemeIds, resolveThemeName } from "../../theme/themeAccess.js";
-
-import { renderMemberBrandWordmark } from "../../components/memberBrandWordmark.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import {
-  SUBTITLE_VERTICAL_OFFSET_DEFAULT,
-  SUBTITLE_VERTICAL_OFFSET_MAX,
-  SUBTITLE_VERTICAL_OFFSET_MIN,
-  normalizeSubtitleVerticalOffset
-} from "../../../core/player/subtitleVerticalOffset.js";
-
-import {
-  SUBTITLE_TEXT_OPACITY_MAX,
-  SUBTITLE_TEXT_OPACITY_MIN,
-  SUBTITLE_TEXT_OPACITY_STEP,
-  normalizeSubtitleTextOpacity
-} from "../../../core/player/subtitleTextOpacity.js";
-
-import { TorrentSettingsStore } from "../../../data/local/torrentSettingsStore.js";
-
-import { LayoutPreferences } from "../../../data/local/layoutPreferences.js";
-
-import { ExperienceModeStore } from "../../../data/local/experienceModeStore.js";
-
-import { MdbListSettingsStore } from "../../../data/local/mdbListSettingsStore.js";
-
-import { AnimeSkipSettingsStore } from "../../../data/local/animeSkipSettingsStore.js";
-
-import {
-  DEBRID_SETTINGS_DEFAULTS,
-  DEBRID_SORT_PROFILES,
-  DEBRID_STREAM_AUDIO_CHANNELS,
-  DEBRID_STREAM_AUDIO_TAGS,
-  DEBRID_STREAM_ENCODES,
-  DEBRID_STREAM_LANGUAGES,
-  DEBRID_STREAM_QUALITIES,
-  DEBRID_STREAM_RESOLUTIONS,
-  DEBRID_STREAM_VISUAL_TAGS,
-  DEFAULT_STREAM_PREFERENCES,
-  normalizeDebridStreamPreferences,
-  DebridSettingsStore
-} from "../../../data/local/debridSettingsStore.js";
-
-import { StreamBadgeSettingsStore } from "../../../data/local/streamBadgeSettingsStore.js";
-
-import { DebridApi } from "../../../data/remote/api/debridApi.js";
-
-import { DEBRID_AUTH_METHODS, DebridProviders } from "../../../core/debrid/debridProviders.js";
-
-import { DEBRID_DEVICE_AUTH_STATUS, DebridDeviceAuthService } from "../../../core/debrid/debridDeviceAuthService.js";
-
-import { ProfileManager } from "../../../core/profile/profileManager.js";
-
-import { AuthManager } from "../../../core/auth/authManager.js";
-
-import { SupabaseApi } from "../../../data/remote/supabase/supabaseApi.js";
-
-import { Platform } from "../../../platform/index.js";
-
-import { TizenCapabilities } from "../../../platform/tizen/tizenCapabilities.js";
-
-import { isFastHorizontalNavigationEnabled } from "../../../platform/sharedKeys.js";
-
-import { CW_DISPLAY_SNAPSHOT_KEY, CW_ENRICHMENT_CACHE_KEY } from "../home/homeConstants.js";
-
-import { I18n } from "../../../i18n/index.js";
-
-import { isContentRtl } from "../../../core/util/contentTextDirection.js";
-
-import { PluginManager } from "../../../core/player/pluginManager.js";
-
-import { QrCodeGenerator } from "../../../core/qr/qrCodeGenerator.js";
-
-import { TraktAuthService } from "../../../data/repository/traktAuthService.js";
-
-import { mdbListRepository } from "../../../data/repository/mdbListRepository.js";
-
-import {
-  getStreamBadgePreviewSections,
-  normalizeStreamBadgeChipColor,
-  STREAM_BADGE_IMPORT_LIMIT
-} from "../../../core/streams/streamBadgeRules.js";
-
-import {
-  TRAKT_CONTINUE_WATCHING_DAYS_CAP_ALL,
-  TraktLibrarySourceMode,
-  TraktSettingsStore,
-  WatchProgressSource
-} from "../../../data/local/traktSettingsStore.js";
-
-import {
-  activateLegacySidebarAction,
-  bindRootSidebarEvents,
-  getRootSidebarNodes,
-  getRootSidebarSelectedNode,
-  getSidebarProfileState,
-  isModernSidebarBlurAvailable,
-  isSelectedSidebarAction,
-  isRootSidebarNode,
-  renderRootSidebar,
-  setModernSidebarExpanded,
-  setLegacySidebarExpanded
-} from "../../components/sidebarNavigation.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { getLatestAppUpdate } from "../../../core/update/appUpdateService.js";
-
-import { showAppUpdatePrompt } from "../../components/appUpdatePrompt.js";
-
 import { normalizeSelectableSubtitleLanguageCode } from "./settingsScreenHelpers-06-debrid-rule-rows.js";
 import { translateOptionLabel, t, clamp } from "./settingsScreenHelpers-04-row-icons.js";
 import { PREFERRED_SUBTITLE_LANGUAGE_OPTIONS } from "./settingsScreenHelpers-02-available-languages.js";
@@ -193,10 +59,6 @@ export function subtitleLanguageOptionCode(option) {
   return normalized.toUpperCase();
 }
 
-export function renderModeLabel(value) {
-  return String(value || "native").toLowerCase() === "html" ? t("common.htmlOverlay") : t("common.native");
-}
-
 export function escapeSelector(value) {
   return String(value ?? "").replace(/["\\]/g, "\\$&");
 }
@@ -251,52 +113,126 @@ export function setScrollPosition(node, value, axis = "y") {
   node.scrollTop = value;
 }
 
-export function animateSettingsScroll(container, nextPosition, axis = "y") {
+export function animateSettingsScroll(container, nextPosition, axis = "y", options = {}) {
   if (!container) {
     return;
   }
 
+  const target = Math.round(Number(nextPosition) || 0);
+  const stateKey = axis === "x" ? "_settingsSpringStateX" : "_settingsSpringStateY";
+  const activeFlagKey = axis === "x" ? "_settingsSpringActiveX" : "_settingsSpringActiveY";
   const frameKey = axis === "x" ? "settingsScrollAnimationFrameX" : "settingsScrollAnimationFrameY";
-  if (container[frameKey]) {
-    cancelAnimationFrame(container[frameKey]);
-    container[frameKey] = null;
-  }
 
   // Constrained sets snap, like Home: on a 2019 Tizen set the spring cost a
   // 10 ms composite on each of its ~11 frames, for every key in Settings.
   const snap = Boolean(globalThis.document?.body?.classList?.contains("performance-constrained"));
-  const startPosition = getScrollPosition(container, axis);
-  if (snap || Math.abs(nextPosition - startPosition) < 1 || typeof requestAnimationFrame !== "function") {
-    setScrollPosition(container, nextPosition, axis);
-    updateSettingsScrollIndicators(container);
+  if (snap || typeof requestAnimationFrame !== "function") {
+    const existing = container[stateKey];
+    if (existing?.raf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(existing.raf);
+    }
+    if (container[frameKey] && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(container[frameKey]);
+    }
+    container[stateKey] = null;
+    container[frameKey] = null;
+    container[activeFlagKey] = false;
+    const maxScroll = Number.isFinite(Number(options?.maxScroll)) ? Number(options.maxScroll) : getScrollMax(container, axis);
+    setScrollPosition(container, target, axis);
+    updateSettingsScrollIndicators(container, { position: target, maxScroll, axis });
     return;
   }
 
-  let position = startPosition;
-  let velocity = 0;
-  let lastTime = performance.now();
-  const damping = 2 * SETTINGS_RAIL_SCROLL_DAMPING_RATIO * Math.sqrt(SETTINGS_RAIL_SCROLL_STIFFNESS);
+  const maxScroll = Number.isFinite(Number(options?.maxScroll)) ? Number(options.maxScroll) : getScrollMax(container, axis);
+  const existing = container[stateKey];
+  if (existing?.raf) {
+    existing.target = target;
+    existing.maxScroll = maxScroll;
+    return;
+  }
+
+  const startPosition = getScrollPosition(container, axis);
+  if (Math.abs(target - startPosition) < 1) {
+    setScrollPosition(container, target, axis);
+    updateSettingsScrollIndicators(container, { position: target, maxScroll, axis });
+    return;
+  }
+
+  const stiffness = SETTINGS_RAIL_SCROLL_STIFFNESS;
+  const dampingRatio = SETTINGS_RAIL_SCROLL_DAMPING_RATIO;
+  const precision = 1;
+  const velocityEpsilon = 12;
+  const damping = 2 * dampingRatio * Math.sqrt(stiffness);
+
+  const state = {
+    raf: null,
+    position: startPosition,
+    velocity: 0,
+    target,
+    lastTime: performance.now(),
+    lastWritten: Math.round(startPosition),
+    maxScroll,
+    stiffness,
+    damping,
+    precision,
+    velocityEpsilon
+  };
+
+  container[stateKey] = state;
+  container[activeFlagKey] = true;
+
   const step = (now) => {
-    const deltaSeconds = Math.min(0.034, Math.max(0.001, (now - lastTime) / 1000));
-    lastTime = now;
-
-    const displacement = position - nextPosition;
-    const acceleration = -SETTINGS_RAIL_SCROLL_STIFFNESS * displacement - damping * velocity;
-    velocity += acceleration * deltaSeconds;
-    position += velocity * deltaSeconds;
-    setScrollPosition(container, position, axis);
-    updateSettingsScrollIndicators(container);
-
-    if (Math.abs(position - nextPosition) > 0.5 || Math.abs(velocity) > 0.5) {
-      container[frameKey] = requestAnimationFrame(step);
-    } else {
-      setScrollPosition(container, nextPosition, axis);
+    if (container.isConnected === false) {
+      container[stateKey] = null;
       container[frameKey] = null;
-      updateSettingsScrollIndicators(container);
+      container[activeFlagKey] = false;
+      return;
+    }
+
+    const deltaSeconds = Math.min(0.034, Math.max(0.001, (now - state.lastTime) / 1000));
+    state.lastTime = now;
+
+    const subSteps = Math.max(1, Math.ceil(deltaSeconds / 0.004));
+    const stepSeconds = deltaSeconds / subSteps;
+    for (let i = 0; i < subSteps; i += 1) {
+      const displacement = state.position - state.target;
+      const acceleration = -state.stiffness * displacement - state.damping * state.velocity;
+      state.velocity += acceleration * stepSeconds;
+      state.position += state.velocity * stepSeconds;
+    }
+
+    const settled = Math.abs(state.position - state.target) <= state.precision && Math.abs(state.velocity) <= state.velocityEpsilon;
+
+    if (!settled) {
+      const nextRounded = Math.round(state.position);
+      if (nextRounded !== state.lastWritten) {
+        state.lastWritten = nextRounded;
+        setScrollPosition(container, nextRounded, axis);
+        updateSettingsScrollIndicators(container, {
+          position: nextRounded,
+          maxScroll: state.maxScroll,
+          axis
+        });
+      }
+      state.raf = requestAnimationFrame(step);
+      container[frameKey] = state.raf;
+    } else {
+      if (state.lastWritten !== state.target) {
+        setScrollPosition(container, state.target, axis);
+      }
+      container[stateKey] = null;
+      container[frameKey] = null;
+      container[activeFlagKey] = false;
+      updateSettingsScrollIndicators(container, {
+        position: state.target,
+        maxScroll: state.maxScroll,
+        axis
+      });
     }
   };
 
-  container[frameKey] = requestAnimationFrame(step);
+  state.raf = requestAnimationFrame(step);
+  container[frameKey] = state.raf;
 }
 
 export function scrollSettingsNodeIntoContainer(node, container, axis = "y") {
@@ -306,7 +242,7 @@ export function scrollSettingsNodeIntoContainer(node, container, axis = "y") {
 
   const maxScroll = getScrollMax(container, axis);
   if (maxScroll <= 0) {
-    updateSettingsScrollIndicators(container);
+    updateSettingsScrollIndicators(container, { position: 0, maxScroll: 0, axis });
     return;
   }
 
@@ -317,13 +253,15 @@ export function scrollSettingsNodeIntoContainer(node, container, axis = "y") {
   const nodeSize = axis === "x" ? nodeRect.width || node.offsetWidth || 0 : nodeRect.height || node.offsetHeight || 0;
   const itemCenterInViewport = nodeStart + nodeSize / 2;
   const targetCenter = containerSize * SETTINGS_RAIL_SCROLL_TARGET_RATIO;
-  const nextPosition = clamp(getScrollPosition(container, axis) + itemCenterInViewport - targetCenter, 0, maxScroll);
+  const currentPosition = getScrollPosition(container, axis);
+  const nextPosition = Math.round(clamp(currentPosition + itemCenterInViewport - targetCenter, 0, maxScroll));
 
-  if (Math.abs(getScrollPosition(container, axis) - nextPosition) < 1) {
-    updateSettingsScrollIndicators(container);
+  const stateKey = axis === "x" ? "_settingsSpringStateX" : "_settingsSpringStateY";
+  if (Math.abs(currentPosition - nextPosition) < 1 && !container[stateKey]?.raf) {
+    updateSettingsScrollIndicators(container, { position: currentPosition, maxScroll, axis });
     return;
   }
-  animateSettingsScroll(container, nextPosition, axis);
+  animateSettingsScroll(container, nextPosition, axis, { maxScroll });
 }
 
 export function scrollSettingsContentItem(node) {

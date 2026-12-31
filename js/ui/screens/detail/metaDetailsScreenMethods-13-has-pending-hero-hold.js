@@ -1,5 +1,5 @@
 import { detailShuffleSettings, openDetailShuffle } from "./detailEpisodeShuffle.js";
-/* eslint-disable no-unused-vars */
+import { libraryToggleMessage } from "../../../core/library/libraryStatusRules.js";
 import * as internals from "./metaDetailsScreenContext.js";
 
 export function createMetaDetailsScreenMethods13() {
@@ -117,20 +117,30 @@ export function createMetaDetailsScreenMethods13() {
         return false;
       }
       const resolvedSourceMode = sourceMode || (await libraryRepository.getSourceMode().catch(() => LibrarySourceMode.LOCAL));
-      const tabs = await libraryRepository.getListTabs({ sourceMode: resolvedSourceMode }).catch(() => []);
-      const resolvedTabs =
-        Array.isArray(tabs) && tabs.length
-          ? tabs.filter((tab) => supportsMembershipFor(tab, item.itemType))
-          : [{ key: "local", title: t("detail.library", {}, "Library"), type: "local" }];
+      const tabs =
+        typeof libraryRepository.getMembershipListTabs === "function"
+          ? await libraryRepository
+              .getMembershipListTabs({ sourceMode: resolvedSourceMode, wait: false })
+              .catch(() => libraryRepository.getListTabs({ sourceMode: resolvedSourceMode }).catch(() => []))
+          : await libraryRepository.getListTabs({ sourceMode: resolvedSourceMode }).catch(() => []);
+      const filteredTabs = (Array.isArray(tabs) ? tabs : []).filter((tab) => supportsMembershipFor(tab, item.itemType));
+      const resolvedTabs = filteredTabs.length
+        ? filteredTabs
+        : [{ key: "local", title: t("detail.library", {}, "Library"), type: "local" }];
       const snapshot = await libraryRepository
-        .getMembershipSnapshot(item, { sourceMode: resolvedSourceMode })
+        .getMembershipSnapshot(item, { sourceMode: resolvedSourceMode, wait: false })
         .catch(() => ({ listMembership: {} }));
-      const membership = membershipOverride && typeof membershipOverride === "object" ? membershipOverride : snapshot?.listMembership || {};
+      const snapshotMembership = snapshot?.listMembership || {};
+      const membership =
+        membershipOverride && typeof membershipOverride === "object"
+          ? { ...snapshotMembership, ...membershipOverride }
+          : snapshotMembership;
       this.libraryListMenu = {
         item,
         sourceMode: resolvedSourceMode,
         tabs: resolvedTabs,
         membership: Object.fromEntries(resolvedTabs.map((tab) => [tab.key, Boolean(membership[tab.key])])),
+        initialMembership: Object.fromEntries(resolvedTabs.map((tab) => [tab.key, Boolean(snapshotMembership[tab.key])])),
         destructiveRemovalRequired: Boolean(destructiveRemovalRequired),
         error: String(error || "")
       };
@@ -196,8 +206,10 @@ export function createMetaDetailsScreenMethods13() {
           });
           return true;
         }
+        const wasInLibrary = Boolean(this.isSavedInLibrary);
         this.isSavedInLibrary = Boolean(result?.isSavedInLibrary);
         this.syncDetailActionButtons();
+        this.showDetailMessage?.(libraryToggleMessage(t, wasInLibrary, result?.addedStatus));
         return true;
       } finally {
         if (detailToken === this.detailLoadToken && mutationToken === (this.libraryMembershipMutationToken || 0)) {
@@ -284,7 +296,7 @@ export function createMetaDetailsScreenMethods13() {
             this.focusDetailDescriptor(descriptor);
           },
           onChanged: () => {
-            this.render(this.meta, this.posterOptionsFocusRestore || null);
+            void this.refreshPreviewWatchedBadges();
           }
         });
       }

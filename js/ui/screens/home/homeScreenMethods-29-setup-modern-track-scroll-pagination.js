@@ -1,7 +1,6 @@
+import { posterLabelsEnabledForLayout } from "../../../data/local/layoutPreferences.js";
 import * as internals from "./homeScreenContext.js";
 import { registerHomeDomNodes } from "./homeDomUpdate.js";
-import { Platform } from "../../../platform/index.js";
-import { isVidaaNavigationBusy, VIDAA_NAVIGATION_SETTLE_MS } from "../../navigation/vidaaNavigationActivity.js";
 
 export function createHomeScreenMethods29() {
   const {
@@ -25,15 +24,12 @@ export function createHomeScreenMethods29() {
         return;
       }
       this._trackScrollHandlers = this._trackScrollHandlers || new Map();
-      const isVidaaLoadingBusy = () => Platform.isVidaa() && (this.isVidaaHomeLoadingBusy?.() ?? isVidaaNavigationBusy());
       tracks.forEach((track) => {
         const rowKey = String(track.dataset.trackRowKey || "");
         if (!rowKey || this._trackScrollHandlers.has(track)) {
           return;
         }
         let duplicatePageRetryCount = 0;
-        let deferredAppendTimer = 0;
-        let deferredAppend = null;
         const scheduleLiveTrackCatchUp = (delayMs = 0) => {
           setTimeout(
             () => {
@@ -47,7 +43,7 @@ export function createHomeScreenMethods29() {
           );
         };
         const runPagination = ({ assumeNearEnd = false } = {}) => {
-          if (this._trackPaginationInFlight?.has(rowKey) || deferredAppend) {
+          if (this._trackPaginationInFlight?.has(rowKey)) {
             return;
           }
           const cards = track.querySelectorAll(".home-content-card:not(.home-poster-card-loading)");
@@ -76,31 +72,12 @@ export function createHomeScreenMethods29() {
           const currentItems = Array.isArray(rowPayload.items) ? rowPayload.items : [];
           const rowIndex = (this.rows || []).indexOf(rowData);
           const layoutPrefs = this.layoutPrefs || {};
-          const showPosterLabels = Boolean(layoutPrefs.showPosterLabels !== false);
+          const showPosterLabels = posterLabelsEnabledForLayout(layoutPrefs, "modern");
           const preferLandscape = Boolean(layoutPrefs.modernLandscapePostersEnabled);
           const chunkSize = Math.max(1, Number(this.getRowItemLimit?.() || HOME_MAX_ITEMS_PER_ROW_DEFAULT));
           const appendItemsToTrack = (itemsToAppend = [], startIndex = 0) => {
             if (!itemsToAppend.length || !track.isConnected || this._trackScrollHandlers?.get(track) !== handler) {
               return false;
-            }
-            if (isVidaaLoadingBusy()) {
-              deferredAppend = { itemsToAppend, startIndex };
-              const appendWhenSettled = () => {
-                deferredAppendTimer = 0;
-                if (!track.isConnected || Router.getCurrent() !== "home") {
-                  deferredAppend = null;
-                  return;
-                }
-                if (isVidaaLoadingBusy()) {
-                  deferredAppendTimer = setTimeout(appendWhenSettled, 50);
-                  return;
-                }
-                const pending = deferredAppend;
-                deferredAppend = null;
-                if (pending) appendItemsToTrack(pending.itemsToAppend, pending.startIndex);
-              };
-              if (!deferredAppendTimer) deferredAppendTimer = setTimeout(appendWhenSettled, 50);
-              return true;
             }
             // Read the poster preferences once per appended chunk, not per card.
             const posterSettings = LayoutPreferences.get();
@@ -174,6 +151,7 @@ export function createHomeScreenMethods29() {
               type: rowData.type || "movie",
               skip,
               skipStep: rowData.skipStep,
+              extraArgs: rowData.extraArgs,
               supportsSkip: rowData.supportsSkip !== false
             })
             .then((result) => {
@@ -252,12 +230,11 @@ export function createHomeScreenMethods29() {
             return;
           }
           if (
-            isVidaaLoadingBusy() ||
             this.modernVerticalFastScrollState ||
             this.isScrollAnimationActive(track, "x") ||
             this.isScrollAnimationActive(this.modernCameraFollowLastVerticalContainer, "y")
           ) {
-            scrollTimer = setTimeout(runWhenIdle, Platform.isVidaa() ? 50 : 32);
+            scrollTimer = setTimeout(runWhenIdle, 32);
             return;
           }
           runPagination();
@@ -276,49 +253,42 @@ export function createHomeScreenMethods29() {
             return;
           }
           const waitsForDwell = Boolean(context?.focusedNode && this.isPerformanceConstrained?.());
-          const runPrefetch = () => {
-            prefetchTimer = 0;
-            if (!track.isConnected || Router.getCurrent() !== "home") {
-              pendingPrefetchContext = null;
-              return;
-            }
-            if (isVidaaLoadingBusy()) {
-              prefetchTimer = setTimeout(runPrefetch, 50);
-              return;
-            }
-            if (waitsForDwell && this.getCurrentFocusedNode()?.closest?.(".home-track") !== track) {
-              pendingPrefetchContext = null;
-              return;
-            }
-            const requestContext = pendingPrefetchContext;
-            pendingPrefetchContext = null;
-            if (requestContext?.focusedNode?.isConnected) {
-              const cards = track.querySelectorAll(".home-content-card:not(.home-poster-card-loading)");
-              const mountedCount = cards.length;
-              const trackWidth = Number(track.clientWidth || 0);
-              if (trackWidth !== measuredTrackWidth) {
-                const cardWidth = Number(requestContext.focusedNode.offsetWidth || 0);
-                const styles = globalThis.getComputedStyle?.(track);
-                const gap = Number.parseFloat(styles?.columnGap || styles?.gap || "0") || 0;
-                const stride = Math.max(1, cardWidth + gap);
-                visibleCardCount = Math.max(1, Math.ceil(trackWidth / stride));
-                measuredTrackWidth = trackWidth;
-              }
-              const projectedLastVisible = Number(requestContext.focusedIndex) + visibleCardCount - 1;
-              const loadAheadStart = Math.max(0, mountedCount - MODERN_HOME_CONSTANTS.trackPaginationLoadAheadItems);
-              if (projectedLastVisible < loadAheadStart) {
+          prefetchTimer = setTimeout(
+            () => {
+              prefetchTimer = 0;
+              if (!track.isConnected || Router.getCurrent() !== "home") {
+                pendingPrefetchContext = null;
                 return;
               }
-            }
-            runPagination({ assumeNearEnd: true });
-          };
-          prefetchTimer = setTimeout(
-            runPrefetch,
-            Platform.isVidaa()
-              ? VIDAA_NAVIGATION_SETTLE_MS
-              : waitsForDwell
-                ? MODERN_HOME_CONSTANTS.trackPaginationPrefetchDwellConstrainedMs
-                : MODERN_HOME_CONSTANTS.trackPaginationPrefetchDelayMs
+              if (waitsForDwell && this.getCurrentFocusedNode()?.closest?.(".home-track") !== track) {
+                pendingPrefetchContext = null;
+                return;
+              }
+              const requestContext = pendingPrefetchContext;
+              pendingPrefetchContext = null;
+              if (requestContext?.focusedNode?.isConnected) {
+                const cards = track.querySelectorAll(".home-content-card:not(.home-poster-card-loading)");
+                const mountedCount = cards.length;
+                const trackWidth = Number(track.clientWidth || 0);
+                if (trackWidth !== measuredTrackWidth) {
+                  const cardWidth = Number(requestContext.focusedNode.offsetWidth || 0);
+                  const styles = globalThis.getComputedStyle?.(track);
+                  const gap = Number.parseFloat(styles?.columnGap || styles?.gap || "0") || 0;
+                  const stride = Math.max(1, cardWidth + gap);
+                  visibleCardCount = Math.max(1, Math.ceil(trackWidth / stride));
+                  measuredTrackWidth = trackWidth;
+                }
+                const projectedLastVisible = Number(requestContext.focusedIndex) + visibleCardCount - 1;
+                const loadAheadStart = Math.max(0, mountedCount - MODERN_HOME_CONSTANTS.trackPaginationLoadAheadItems);
+                if (projectedLastVisible < loadAheadStart) {
+                  return;
+                }
+              }
+              runPagination({ assumeNearEnd: true });
+            },
+            waitsForDwell
+              ? MODERN_HOME_CONSTANTS.trackPaginationPrefetchDwellConstrainedMs
+              : MODERN_HOME_CONSTANTS.trackPaginationPrefetchDelayMs
           );
         };
         handler.cancelPending = () => {
@@ -331,11 +301,6 @@ export function createHomeScreenMethods29() {
             prefetchTimer = 0;
           }
           pendingPrefetchContext = null;
-          if (deferredAppendTimer) {
-            clearTimeout(deferredAppendTimer);
-            deferredAppendTimer = 0;
-          }
-          deferredAppend = null;
         };
         this._trackScrollHandlers.set(track, handler);
         track.addEventListener("scroll", handler, { passive: true });

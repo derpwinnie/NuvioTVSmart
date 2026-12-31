@@ -44,7 +44,11 @@ export { TmdbService } from "../../../core/tmdb/tmdbService.js";
 
 export { TmdbMetadataService } from "../../../core/tmdb/tmdbMetadataService.js";
 
-export { supportsMembershipFor } from "../../../core/tracking/trackingLibraryMembership.js";
+export {
+  supportsMembershipFor,
+  toggleMembershipSelection,
+  membershipHasSavedItemForSource
+} from "../../../core/tracking/trackingLibraryMembership.js";
 
 export { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
 
@@ -64,7 +68,7 @@ export { WatchProgressSource } from "../../../data/local/traktSettingsStore.js";
 
 export { watchProgressCompletedThreshold } from "../../../domain/model/watchProgress.js";
 
-export { getTvHeroTransitionMode, getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
+export { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
 
 export { isFastHorizontalNavigationEnabled } from "../../../platform/sharedKeys.js";
 
@@ -89,7 +93,9 @@ export {
   buildCatalogOrderKey,
   catalogShouldShowOnHome,
   catalogSkipStep,
-  catalogSupportsExtra
+  catalogSupportsExtra,
+  selectHeroOnlyCatalogDescriptors,
+  selectHomeCatalogDescriptorsToLoad
 } from "../../../core/addons/homeCatalogs.js";
 
 export {
@@ -158,6 +164,7 @@ export {
   HOME_MODERN_HERO_BACKDROP_CROSSFADE_MS,
   HOME_PERF_DEBUG,
   HOME_RETURN_FOCUS_STATE_KEY,
+  HOME_ROUTE_RETURN_SETTLE_MS,
   HOME_ROW_RETRY_TIMEOUT_MS,
   HOME_ROW_TIMEOUT_MS,
   HOME_STABLE_GATE_TIMEOUT_MS
@@ -202,6 +209,7 @@ export {
   t,
   getDirectionFromKeyCode,
   renderHeroBackdropImage,
+  buildLegacyHomeSizingStyle,
   buildModernHomeSizingStyle,
   createCubicBezierEasing,
   MODERN_CAMERA_PAN_EASING,
@@ -210,7 +218,6 @@ export {
   getHomeCatalogRowKeys,
   getRenderedHomeCatalogRowKeys,
   sameStringArray,
-  uniqueById,
   renderHomeLoadingState,
   resolveImdbRating,
   extractYear
@@ -224,6 +231,7 @@ export {
   HERO_IMAGE_PRELOAD_TIMEOUT_MS,
   heroImagePreloadCache,
   preloadHeroBackdrop,
+  preloadHeroLogo,
   preloadImageSource,
   preloadHeroAssets,
   prepareHeroImageEnter
@@ -315,6 +323,7 @@ export {
   getCachedContinueWatchingEnrichment,
   applyCachedContinueWatchingEnrichment,
   saveContinueWatchingEnrichment,
+  saveContinueWatchingEnrichments,
   readContinueWatchingDisplaySnapshot,
   writeContinueWatchingDisplaySnapshot,
   buildContinueWatchingSignature,
@@ -358,13 +367,8 @@ export {
   buildLazyImageAttributes
 } from "./homeScreenHelpers-14-get-home-grid-column-count.js";
 
-export { createPosterCardMarkup } from "./homeScreenHelpers-15-create-poster-card-markup.js";
+export { buildExpandedPosterBrandMarkup, createPosterCardMarkup } from "./homeScreenHelpers-15-create-poster-card-markup.js";
 
-// VIDAA port: helpers the home method factories read through internals.
-export { animateVidaaFocusScroll, VIDAA_FOCUS_SCROLL_DURATION_MS } from "../../navigation/vidaaFocusScroll.js";
-export { isVidaaNavigationBusy } from "../../navigation/vidaaNavigationActivity.js";
-export { settleVidaaHomeReturnFocus } from "./vidaaHomeReturnFocus.js";
-export { bindExpandedBackdropLoad } from "./vidaaHomeImageWindow.js";
 export { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
 
 export { isAutoPlayEffectivelyEnabled } from "../../../core/streams/streamAutoPlaySelector.js";

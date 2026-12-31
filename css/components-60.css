@@ -12,14 +12,12 @@
 
 .performance-constrained .nuvio-route-slide-enter,
 .performance-constrained .home-route-content-enter,
-.performance-constrained .addons-route-enter,
 .performance-constrained .search-route-enter,
 .performance-constrained .library-route-enter,
 .performance-constrained .settings-route-enter,
 .performance-constrained .settings-slide-panel,
 .performance-constrained .search-screen-shell.search-route-enter,
 .performance-constrained .library-shell.library-route-enter,
-.performance-constrained .addons-shell.addons-route-enter,
 .performance-constrained .settings-shell.settings-route-enter,
 .performance-constrained .stream-route-panel-shell,
 .performance-constrained .modern-sidebar-shell.opening,
@@ -28,13 +26,19 @@
 .legacy-tizen .home-route-content-enter,
 .legacy-tizen .search-screen-shell.search-route-enter,
 .legacy-tizen .library-shell.library-route-enter,
-.legacy-tizen .addons-shell.addons-route-enter,
 .legacy-tizen .settings-shell.settings-route-enter,
 .legacy-tizen .stream-route-panel-shell,
 .legacy-tizen .modern-sidebar-shell.opening,
 .legacy-tizen .modern-sidebar-shell.opening .modern-sidebar-panel {
   animation: none !important;
   will-change: auto !important;
+}
+
+/* The section fade is a menu transition: instant on the Tizen fast path, but
+   keep the scroll-position hint intact so the content scroller stays promoted. */
+.performance-constrained .settings-content.is-section-transitioning,
+.legacy-tizen .settings-content.is-section-transitioning {
+  animation: none !important;
 }
 
 /* Width transitions on the sidebar shells trigger a full reflow per frame.
@@ -136,13 +140,18 @@
 
 /* Home loading shimmer (components-15) pulses opacity 0.5-0.92 forever on
    every Continue Watching / poster / hero skeleton. Freeze it; without the
-   animation the skeleton sits at its own full opacity, so it stays visible. */
+   animation the skeleton sits at its own full opacity, so it stays visible.
+   The universal `.performance-constrained *` rule cannot match the poster
+   frame pseudo-element, so list it explicitly here as well. */
+.performance-constrained .home-poster-card-loading .home-poster-frame::before,
+.performance-constrained .home-poster-skeleton-line,
+.performance-constrained .search-skeleton-row .search-result-poster-wrap::after,
 .legacy-tizen .home-continue-media-loading,
 .legacy-tizen .home-continue-skeleton-line,
 .legacy-tizen .home-poster-card-loading .home-poster-frame::before,
 .legacy-tizen .home-poster-skeleton-line,
-.legacy-tizen .home-hero-backdrop-loading,
-.legacy-tizen .home-modern-skeleton-block {
+.legacy-tizen .search-skeleton-row .search-result-poster-wrap::after,
+.legacy-tizen .home-hero-backdrop-loading {
   animation: none !important;
 }
 
@@ -179,6 +188,7 @@
    scales comment cards (plus a line-clamp layout change), and blurs every
    unwatched episode thumb in software. Focus stays a cheap outline. */
 .performance-constrained .series-detail-actions .series-primary-btn,
+.performance-constrained .series-detail-actions .series-secondary-btn,
 .performance-constrained .series-detail-actions .series-circle-btn,
 .performance-constrained .series-season-btn,
 .performance-constrained .series-insight-tab,
@@ -195,8 +205,6 @@
   will-change: auto !important;
 }
 
-.legacy-tizen .series-detail-actions .series-primary-btn,
-.legacy-tizen .series-detail-actions .series-circle-btn,
 .legacy-tizen .series-season-btn,
 .legacy-tizen .series-insight-tab,
 .legacy-tizen .detail-morelike-card,
@@ -223,12 +231,18 @@
   box-shadow: 0 0 0 2px var(--focus-color, #fff) !important;
 }
 
-/* The action row sits on the clipped hero body's top edge: keep its ring inside, as Android does. */
+/* The action row sits on the clipped hero body's top edge: keep its ring inside, as Android does,
+   and separate the ring from light fills with --bg-color when scale motion is disabled. */
 .performance-constrained .series-primary-btn.focused,
 .performance-constrained .series-secondary-btn.focused,
 .performance-constrained .series-circle-btn.focused {
   transform: none !important;
-  box-shadow: inset 0 0 0 4px var(--detail-focus-ring, #fff) !important;
+  box-shadow:
+    inset 0 0 0 4px #ffffff,
+    inset 0 0 0 8px #0d0d0d !important;
+  box-shadow:
+    inset 0 0 0 4px var(--detail-focus-ring, #ffffff),
+    inset 0 0 0 8px var(--bg-color, #0d0d0d) !important;
 }
 
 .legacy-tizen .series-episode-card.focused,
@@ -240,14 +254,6 @@
 .legacy-tizen .series-season-btn.focused {
   transform: none !important;
   box-shadow: 0 0 0 2px var(--focus-color, #fff) !important;
-}
-
-/* The action row sits on the clipped hero body's top edge: keep its ring inside, as Android does. */
-.legacy-tizen .series-primary-btn.focused,
-.legacy-tizen .series-secondary-btn.focused,
-.legacy-tizen .series-circle-btn.focused {
-  transform: none !important;
-  box-shadow: inset 0 0 0 4px var(--detail-focus-ring, #fff) !important;
 }
 
 .legacy-tizen .detail-comment-card.focused p {
@@ -292,8 +298,10 @@
 
 .performance-constrained .tizen-fade-enter,
 .legacy-tizen .tizen-fade-enter {
-  animation: tizenFadeEnter 150ms ease-out both;
-  will-change: opacity;
+  /* The class stays on the shell after the fade. A forward fill or
+     will-change would keep the full-route layer promoted, so the animation
+     back-fills only: the end state is the element's own opacity. */
+  animation: tizenFadeEnter 150ms ease-out backwards;
 }
 
 @keyframes tizenCardLift {
@@ -312,8 +320,6 @@
 .performance-constrained .detail-company-card,
 .performance-constrained .series-season-btn,
 .performance-constrained .series-insight-tab,
-.performance-constrained .series-primary-btn,
-.performance-constrained .series-circle-btn,
 .performance-constrained .modern-sidebar-nav-item,
 .performance-constrained .modern-sidebar-profile,
 .legacy-tizen .series-episode-card,
@@ -323,8 +329,6 @@
 .legacy-tizen .detail-company-card,
 .legacy-tizen .series-season-btn,
 .legacy-tizen .series-insight-tab,
-.legacy-tizen .series-primary-btn,
-.legacy-tizen .series-circle-btn,
 .legacy-tizen .modern-sidebar-nav-item,
 .legacy-tizen .modern-sidebar-profile {
   transition: transform 140ms ease-out !important;
@@ -337,17 +341,13 @@
 .performance-constrained .detail-company-card.focused,
 .performance-constrained .series-season-btn.focused,
 .performance-constrained .series-insight-tab.focused,
-.performance-constrained .series-primary-btn.focused,
-.performance-constrained .series-circle-btn.focused,
 .legacy-tizen .series-episode-card.focused,
 .legacy-tizen .detail-morelike-card.focused,
 .legacy-tizen .movie-cast-card.focused,
 .legacy-tizen .series-cast-card.focused,
 .legacy-tizen .detail-company-card.focused,
 .legacy-tizen .series-season-btn.focused,
-.legacy-tizen .series-insight-tab.focused,
-.legacy-tizen .series-primary-btn.focused,
-.legacy-tizen .series-circle-btn.focused {
+.legacy-tizen .series-insight-tab.focused {
   animation: tizenCardLift 140ms ease-out both;
   transform: scale(1.03) !important;
   will-change: transform !important;
@@ -374,7 +374,10 @@
    content cards are excluded: their transitions are frozen by the
    performance-constrained rules above, so a 2022+ Tizen keeps the same
    Android motion as webOS instead of losing it to the platform class. */
-.legacy-tizen .focusable:not(.home-content-card),
+.legacy-tizen
+  .focusable:not(.home-content-card):not(.series-primary-btn):not(.series-secondary-btn):not(
+    .series-circle-btn
+  ),
 .legacy-tizen .series-episode-card,
 .legacy-tizen .detail-morelike-card,
 .legacy-tizen .movie-cast-card,
@@ -382,8 +385,6 @@
 .legacy-tizen .detail-company-card,
 .legacy-tizen .series-season-btn,
 .legacy-tizen .series-insight-tab,
-.legacy-tizen .series-primary-btn,
-.legacy-tizen .series-circle-btn,
 .legacy-tizen .modern-sidebar-nav-item,
 .legacy-tizen .modern-sidebar-profile {
   transition: none !important;
@@ -395,8 +396,6 @@
 .legacy-tizen .detail-company-card.focused,
 .legacy-tizen .series-season-btn.focused,
 .legacy-tizen .series-insight-tab.focused,
-.legacy-tizen .series-primary-btn.focused,
-.legacy-tizen .series-circle-btn.focused,
 .legacy-tizen .modern-sidebar-nav-item.focused,
 .legacy-tizen .modern-sidebar-profile.focused {
   animation: none !important;

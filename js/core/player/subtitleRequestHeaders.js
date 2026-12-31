@@ -1,3 +1,5 @@
+import { isValidHttpHeaderName, normalizeHttpHeaderValue } from "./httpHeaderValidation.js";
+
 const CONTROL_HEADERS = new Set([
   "connection",
   "content-length",
@@ -61,10 +63,12 @@ function isForbiddenHeader(name) {
 function filterHeaders(headers, { allowList = null, downgrade = false } = {}) {
   const filtered = {};
   toHeaderEntries(headers).forEach(([rawName, rawValue]) => {
-    const name = String(rawName || "")
-      .trim()
-      .toLowerCase();
-    const value = String(rawValue ?? "").trim();
+    const originalName = String(rawName ?? "").trim();
+    const name = originalName.toLowerCase();
+    if (!isValidHttpHeaderName(originalName)) {
+      return;
+    }
+    const value = normalizeHttpHeaderValue(originalName, rawValue);
     if (
       isForbiddenHeader(name) ||
       !value ||
@@ -126,10 +130,4 @@ export function buildSubtitleRequestHeaders(
     : {};
 
   return mergeHeaders(scopedStreamHeaders, scopedSubtitleHeaders);
-}
-
-export function isSubtitleHeaderForwardingSameOrigin(sourceUrl, targetUrl) {
-  const source = parseHttpUrl(sourceUrl);
-  const target = parseHttpUrl(targetUrl);
-  return Boolean(source && target && source.origin.toLowerCase() === target.origin.toLowerCase());
 }

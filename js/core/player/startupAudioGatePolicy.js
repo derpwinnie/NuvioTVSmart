@@ -15,12 +15,9 @@ export function canReleasePlayingNativeStartupAudioGate({
 
 export function shouldAllowNativePlaybackDuringStartupAudioGate({
   isHlsPlayback = false,
-  isPrioritizedWebOsRemoteMkvPlayback = false,
-  isVidaaPlayback = false
+  isPrioritizedWebOsRemoteMkvPlayback = false
 } = {}) {
-  // VIDAA's player often exposes no switchable audio tracks, so holding the
-  // video paused for a language match can leave it stuck on its first frame.
-  return Boolean(isHlsPlayback || isPrioritizedWebOsRemoteMkvPlayback || isVidaaPlayback);
+  return Boolean(isHlsPlayback || isPrioritizedWebOsRemoteMkvPlayback);
 }
 
 export function selectStartupAudioFallbackOption(options = []) {

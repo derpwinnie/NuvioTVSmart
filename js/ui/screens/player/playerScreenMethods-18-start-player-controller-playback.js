@@ -1,18 +1,18 @@
 import { saveReusableStreamLink } from "../../../core/streams/streamLinkReuse.js";
-/* eslint-disable no-unused-vars */
+import { needsMissingHevcDecoder } from "../../../core/streams/missingHevcDecoder.js";
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods18() {
   const {
     PlayerController,
-    Environment,
     isExpiredStreamUrl,
     LOADING_LOGO_FILL_TARGET_LERP,
     LOADING_LOGO_FILL_IDLE_STEP,
     LOADING_LOGO_FILL_FRAME_MS,
     t,
     clamp,
-    escapeHtml
+    escapeHtml,
+    cleanPlaybackDiagnosticValue
   } = internals;
 
   return {
@@ -32,6 +32,18 @@ export function createPlayerScreenMethods18() {
         });
         return Promise.resolve();
       }
+      const candidate = sourceCandidate || this.getStreamCandidateByUrl(playbackUrl) || this.getCurrentStreamCandidate();
+      if (needsMissingHevcDecoder(candidate)) {
+        this.showStartupError(
+          t(
+            "player_error_unsupported_format",
+            ["HEVC / H.265"],
+            "This stream uses a format your device may not support. Try a different source. [%1$s]"
+          ),
+          { mediaErrorCode: 4, streamCandidate: candidate, playbackUrl, reason: "hevc-decoder-missing" }
+        );
+        return Promise.resolve();
+      }
       // Keep the candidate as a defensive source of truth. A route can be
       // rebuilt with a context that no longer contains requestHeaders, while
       // the plugin metadata is still present on the selected stream.
@@ -42,19 +54,6 @@ export function createPlayerScreenMethods18() {
         ...(context && typeof context === "object" ? context : {}),
         ...(Object.keys(requestHeaders).length ? { requestHeaders } : {})
       };
-      // VIDAA has no playback proxy: refuse notWebReady streams whose required
-      // headers the browser cannot send. Tizen/webOS keep their proxy paths.
-      const standaloneCompatibilityMessage = Environment.isVidaa()
-        ? this.getWebHeaderRestrictedStreamMessage(sourceCandidate, requestHeaders)
-        : "";
-      if (standaloneCompatibilityMessage) {
-        this.showStartupError(standaloneCompatibilityMessage, {
-          streamCandidate: sourceCandidate,
-          playbackUrl,
-          reason: "vidaa-standalone-incompatible"
-        });
-        return Promise.resolve();
-      }
       saveReusableStreamLink(this, sourceCandidate || this.getCurrentStreamCandidate(), { url: playbackUrl, headers: requestHeaders });
       PlayerController.setStartupPresentationAudioMuted?.(true);
       return Promise.resolve(PlayerController.play(playbackUrl, playbackContext)).catch((error) => {
@@ -73,34 +72,15 @@ export function createPlayerScreenMethods18() {
         const candidate = sourceCandidate || this.getStreamCandidateByUrl(playbackUrl) || this.getCurrentStreamCandidate();
         if (this.tryServerPlaybackFallback?.(candidate)) return;
         this.markPlaybackSourceFailed(playbackUrl);
-        if (!this.hasPresentedPlaybackFrame) {
-          this.showStartupError(this.getStartupErrorMessage(mediaErrorCode, detail, candidate), {
-            mediaErrorCode,
-            detail,
-            error,
-            streamCandidate: candidate,
-            playbackUrl,
-            reason: "play-start"
-          });
-          console.warn("Playback failed to start", {
-            url: playbackUrl,
-            mediaErrorCode,
-            error
-          });
-          return;
-        }
-        this.reportPlaybackFailureToSources(
-          `${this.mediaErrorMessage(mediaErrorCode, detail, candidate)}. Choose another source manually.`,
-          {
-            mediaErrorCode,
-            detail,
-            error,
-            streamCandidate: candidate,
-            playbackUrl,
-            reason: "play-after-startup"
-          }
-        );
-        console.warn("Playback failed after startup", {
+        this.showStartupError(this.getStartupErrorMessage(mediaErrorCode, detail, candidate), {
+          mediaErrorCode,
+          detail,
+          error,
+          streamCandidate: candidate,
+          playbackUrl,
+          reason: "play-start"
+        });
+        console.warn("Playback failed to start", {
           url: playbackUrl,
           mediaErrorCode,
           error
@@ -114,18 +94,50 @@ export function createPlayerScreenMethods18() {
         return compatibilityMessage;
       }
       const baseMessage = this.mediaErrorMessage(code, detail, streamCandidate);
+      // Some translations already end with a period.
+      const sentence = baseMessage.replace(/\.$/, "");
       const extra = String(detail || "").trim();
       if (!extra || (code === 4 && this.isDebridPlaybackCandidate(streamCandidate))) {
-        return `${baseMessage}.`;
+        return `${sentence}.`;
       }
-      const normalizedExtra = extra.replace(/\s+/g, " ");
+      const normalizedExtra = cleanPlaybackDiagnosticValue(extra, Infinity);
       if (baseMessage.toLowerCase().includes(normalizedExtra.toLowerCase())) {
         return baseMessage;
       }
-      return `${baseMessage}. ${normalizedExtra}`;
+      return `${sentence}. ${normalizedExtra}`;
+    },
+    canPlayWithoutAudio() {
+      if (!PlayerController.currentClearKeys) {
+        return false;
+      }
+      const code = Number(this.lastPlaybackErrorCode || 0);
+      const detail = String(this.startupErrorMessage || this.sourcesError || "").toLowerCase();
+      return code === 3 || detail.includes("audio") || detail.includes("decrypt") || detail.includes("drm") || detail.includes("eme");
+    },
+    startupErrorActions() {
+      return this.canPlayWithoutAudio() ? ["playWithoutAudio", "back"] : ["back"];
+    },
+    async playCurrentStreamWithoutAudio() {
+      const url = String(this.activePlaybackUrl || "").trim();
+      if (!url) {
+        return;
+      }
+      PlayerController.setClearKeyAudioDisabled(true);
+      this.startupErrorMessage = "";
+      this.startupErrorDetails = [];
+      this.startupErrorFocusIndex = 0;
+      this.renderStartupErrorOverlay();
+      await this.playStreamByUrl(url, {
+        preservePanel: true,
+        preservePendingRestore: true,
+        resetSilentAudioState: false
+      });
     },
     focusStartupErrorButton() {
-      const button = this.uiRefs?.startupErrorButton;
+      const overlay = this.uiRefs?.startupErrorOverlay;
+      const buttons = overlay?.querySelectorAll?.("[data-player-error-action]") || [];
+      const index = Math.min(Math.max(0, Number(this.startupErrorFocusIndex || 0)), Math.max(0, buttons.length - 1));
+      const button = buttons[index] || this.uiRefs?.startupErrorButton;
       if (button?.focus) {
         button.focus();
       }
@@ -150,6 +162,11 @@ export function createPlayerScreenMethods18() {
             <div class="player-startup-error-title">${escapeHtml(t("player_error_title", {}, "Playback Error"))}</div>
             <div class="player-startup-error-message" role="status" aria-live="polite">${escapeHtml(message)}</div>
             ${
+              this.canPlayWithoutAudio()
+                ? `<div class="player-startup-error-details">${escapeHtml(t("player_audio_unavailable_hint", {}, "The audio track cannot be decrypted because its DRM key is missing. You can watch the video without audio."))}</div>`
+                : ""
+            }
+            ${
               detailLines.length
                 ? `
               <div class="player-startup-error-details" aria-label="${escapeHtml(t("player_error_details", {}, "Playback error details"))}">
@@ -158,9 +175,19 @@ export function createPlayerScreenMethods18() {
             `
                 : ""
             }
-            <button class="player-startup-error-button focusable focused" type="button" tabindex="-1" data-player-error-action="back">
-              ${escapeHtml(t("player_go_back", {}, "Go Back"))}
-            </button>
+            <div class="player-startup-error-actions">
+              ${this.startupErrorActions()
+                .map((action, index) => {
+                  const focused =
+                    index === Math.min(Math.max(0, Number(this.startupErrorFocusIndex || 0)), this.startupErrorActions().length - 1);
+                  const label =
+                    action === "playWithoutAudio"
+                      ? t("player_play_without_audio", {}, "Play anyway without audio")
+                      : t("player_go_back", {}, "Go Back");
+                  return `<button class="player-startup-error-button focusable${focused ? " focused" : ""}" type="button" tabindex="-1" data-player-error-action="${action}" data-player-error-index="${index}">${escapeHtml(label)}</button>`;
+                })
+                .join("")}
+            </div>
           </div>
         `;
       this.uiRefs = {

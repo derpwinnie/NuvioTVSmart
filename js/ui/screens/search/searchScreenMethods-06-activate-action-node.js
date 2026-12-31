@@ -1,4 +1,4 @@
-/* eslint-disable no-unused-vars */
+import { requestAppExit } from "../../navigation/appExit.js";
 import * as internals from "./searchScreen.js";
 
 export function createSearchScreenMethods06() {
@@ -12,7 +12,8 @@ export function createSearchScreenMethods06() {
     isSelectedSidebarAction,
     isRootSidebarNode,
     setModernSidebarPillIconOnly,
-    clamp
+    clamp,
+    buildRowStateKey
   } = internals;
 
   return {
@@ -26,7 +27,9 @@ export function createSearchScreenMethods06() {
       if (action === "openCatalogSeeAll") this.openCatalogSeeAllFromNode(node);
       if (action === "openDiscover" && this.layoutPrefs?.discoverLocation === "in_search") Router.navigate("discover");
       if (action === "openVoice") this.handleVoiceSearch();
+      if (action === "clearSearchQuery") this.clearSearchQuery();
       if (action === "runRecentSearch") void this.runRecentSearchFromNode(node);
+      if (action === "retrySearch") void this.retrySearch();
       if (action === "clearSearchHistory") this.clearSearchHistory();
       if (action === "removeRecentSearch") this.removeRecentSearchFromNode(node);
     },
@@ -47,7 +50,10 @@ export function createSearchScreenMethods06() {
       recognition.lang = navigator.language || "en-US";
 
       recognition.onresult = async (event) => {
-        const recognized = String(event.results?.[0]?.[0]?.transcript || "").trim();
+        const recognized = String(event.results?.[0]?.[0]?.transcript || "")
+          // Direction marks would override the direction of the recognized text.
+          .replace(/[\u200E\u200F]/g, "")
+          .trim();
         this.voiceSearchActive = false;
         this.syncVoiceButtonState();
         if (!recognized) {
@@ -148,8 +154,13 @@ export function createSearchScreenMethods06() {
       });
     },
     openCatalogSeeAllFromNode(node) {
+      const rows = Array.isArray(this.rows) ? this.rows : [];
       const rowIndex = Math.max(0, Number(node?.dataset?.rowIndex || 0));
-      const sourceRow = this.rows?.[rowIndex] || null;
+      const rowKey = String(node?.dataset?.rowKey || "");
+      // Rows that finish late are inserted above rows already on screen, which
+      // keep their old data-row-index, so look the row up by its key first.
+      const sourceRow =
+        (rowKey && rows.find((row, index) => (row.stateKey || buildRowStateKey(row, index)) === rowKey)) || rows[rowIndex] || null;
       Router.navigate("catalogSeeAll", {
         addonBaseUrl: node.dataset.addonBaseUrl || "",
         addonId: node.dataset.addonId || "",
@@ -187,7 +198,7 @@ export function createSearchScreenMethods06() {
           return;
         }
         if (this.focusZone === "sidebar") {
-          Platform.exitApp();
+          requestAppExit();
         } else {
           await this.openSidebar();
         }
@@ -292,6 +303,8 @@ export function createSearchScreenMethods06() {
         action === "openDetail" ||
         action === "openCatalogSeeAll" ||
         action === "runRecentSearch" ||
+        action === "clearSearchQuery" ||
+        action === "retrySearch" ||
         action === "clearSearchHistory" ||
         action === "removeRecentSearch"
       ) {
@@ -330,6 +343,9 @@ export function createSearchScreenMethods06() {
      */
     stepBackWithinSearch(current) {
       const zone = String(current?.dataset?.navZone || "");
+      if (current?.dataset?.action === "retrySearch") {
+        return false;
+      }
       if (this.searchBackToFieldLatched || (zone !== "results" && zone !== "recent-clear")) {
         return false;
       }
@@ -361,6 +377,9 @@ export function createSearchScreenMethods06() {
       this.cancelActiveSearchRequests();
       resetDpadRepeat(this);
       this.cancelScheduledRender();
+      this.searchRowWindow?.destroy();
+      this.searchRowWindow = null;
+      this.searchRowWindowRoot = null;
       this.cancelPendingPosterHold();
       this.posterOptionsMenu = null;
       this.posterOptionsController?.destroy?.({ restoreFocus: false });
@@ -384,6 +403,7 @@ export function createSearchScreenMethods06() {
         this.voiceRecognition = null;
       }
       this.voiceSearchActive = false;
+      this.navModel = null;
       ScreenUtils.hide(this.container);
     }
   };

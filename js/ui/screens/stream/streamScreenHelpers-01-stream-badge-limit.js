@@ -1,89 +1,8 @@
-import { Router } from "../../navigation/routerState.js";
-
-import { ScreenUtils } from "../../navigation/screen.js";
-
-import { streamRepository } from "../../../data/repository/streamRepository.js";
-
-import { addonRepository } from "../../../data/repository/addonRepository.js";
-
-import { watchProgressRepository } from "../../../data/repository/watchProgressRepository.js";
-
-import { isWatchProgressInProgress } from "../../../domain/model/watchProgress.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import { StreamPreferencesStore } from "../../../data/local/streamPreferencesStore.js";
-
-import { PluginManager } from "../../../core/player/pluginManager.js";
-
-import { PLUGIN_REPOSITORY_TYPES, isExecutableScraper, pluginSupportsType } from "../../../core/player/pluginModels.js";
-
-import { selectAutoPlayStream, isAutoPlayEffectivelyEnabled } from "../../../core/streams/streamAutoPlaySelector.js";
-
-import { orderSourceNames, orderStreamsByAddonOrder } from "../../../core/streams/streamOrdering.js";
-
-import { buildStreamResumeIdentity } from "../../../core/streams/streamResumeIdentity.js";
-
-import { DirectDebridResolver } from "../../../core/debrid/directDebridResolver.js";
-
-import { DirectDebridStreamPreparer, directDebridPreparationKey } from "../../../core/debrid/directDebridStreamPreparer.js";
-
-import { DebridStreamPresentation } from "../../../core/debrid/directDebridStreamPresentation.js";
-
-import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
-
-import { WebOsEngineFsResolver } from "../../../core/p2p/webosEngineFsResolver.js";
-
-import { TizenStreamingServerResolver } from "../../../core/p2p/tizenStreamingServerResolver.js";
-
-import { DebridSettingsStore } from "../../../data/local/debridSettingsStore.js";
-
-import { StreamBadgeSettingsStore } from "../../../data/local/streamBadgeSettingsStore.js";
-
-import { ensureWebOsImageProxyReady, onWebOsImageProxyReady } from "../../../core/media/imageProxy.js";
-
-import {
-  clearFailedAddonLogos,
-  getCachedAddonLogoDisplayUrl,
-  hasFailedAddonLogo,
-  normalizeAddonLogoLookup,
-  normalizeAddonLogoUrl,
-  preloadAddonLogoImages,
-  preloadAddonLogoUrls,
-  rememberAddonLogoLookup,
-  rememberFailedAddonLogo,
-  requestAddonLogo,
-  resolveAddonLogo
-} from "../../../core/media/addonLogoCache.js";
-
 import { Environment } from "../../../platform/environment.js";
 
 import { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
 
-import { WebOsLunaService } from "../../../platform/webos/webosLunaService.js";
-
 import { I18n } from "../../../i18n/index.js";
-
-import { localizedGenreText } from "../../../i18n/genreLabels.js";
-
-import { matchStreamBadges, normalizeStreamBadgeChipColor, normalizeStreamBadgeRules } from "../../../core/streams/streamBadgeRules.js";
-
-import { normalizeMathematicalAlphanumericSymbols } from "../../../core/streams/streamDisplayText.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import {
-  buildStreamVirtualModel,
-  findStreamVirtualIndex,
-  getStreamScrollTopForIndex,
-  getStreamVirtualWindow,
-  STREAM_VIRTUALIZATION_DEFAULT_ROW_EXTENT,
-  STREAM_VIRTUALIZATION_MIN_WINDOW,
-  STREAM_VIRTUALIZATION_OVERSCAN_PX,
-  STREAM_VIRTUALIZATION_THRESHOLD
-} from "./streamVirtualizer.js";
-
-import { isStreamEmptyStateVisible } from "./streamEmptyState.js";
 
 export const STREAM_BADGE_LIMIT = 9;
 
@@ -254,6 +173,11 @@ export function streamMergeKey(item = {}) {
   if (mediaServer) {
     return `server::${mediaServer.connectionId}::${mediaServer.itemId}::${mediaServer.mediaSourceId}`;
   }
+  // Built-in Usenet releases have no URL until played: the NZB URL identifies them.
+  const nzbUrl = item.nzbUrl || item.raw?.nzbUrl || "";
+  if (!item.url && !item.externalUrl && !item.ytId && nzbUrl) {
+    return ["usenet", String(item.addonName || "Usenet"), nzbUrl].join("::");
+  }
   const locator = item.url || item.externalUrl || item.ytId || "";
   if (!locator) {
     return "";
@@ -282,6 +206,13 @@ export function mergeStreamItem(previous = {}, next = {}) {
     behaviorHints: Object.keys(behaviorHints).length ? behaviorHints : null,
     subtitles: Array.isArray(next.subtitles) && next.subtitles.length ? next.subtitles : previous.subtitles,
     sources: Array.isArray(next.sources) && next.sources.length ? next.sources : previous.sources,
+    nzbUrl: next.nzbUrl || previous.nzbUrl || null,
+    servers: Array.isArray(next.servers) && next.servers.length ? next.servers : previous.servers,
+    builtInUsenet: Boolean(next.builtInUsenet || previous.builtInUsenet),
+    usenetSeason: next.usenetSeason ?? previous.usenetSeason ?? null,
+    usenetEpisode: next.usenetEpisode ?? previous.usenetEpisode ?? null,
+    fileMustInclude: next.fileMustInclude || previous.fileMustInclude || null,
+    fileIdx: next.fileIdx ?? previous.fileIdx ?? null,
     streamPresentation: next.streamPresentation || previous.streamPresentation || null
   };
 }

@@ -1,3 +1,4 @@
+import { hasVidaaRuntime } from "../../platform/vidaa/companion.js";
 import { Platform } from "../../platform/index.js";
 import { TizenEngineFsService } from "../../platform/tizen/tizenEngineFsService.js";
 import { withRequestTimeout } from "../../core/network/requestTimeout.js";
@@ -6,7 +7,6 @@ import {
   isWebOsCompanionServiceAvailable,
   requestWebOsCompanionService
 } from "../../platform/webos/webosCompanionService.js";
-import { fetchVidaaMkvAudioTracks } from "../../platform/vidaa/vidaaMkvTracks.js";
 import {
   isEmbeddedTrackContainerSupported,
   isTerminalTrackDiscoveryResponse
@@ -20,6 +20,7 @@ const UNSUPPORTED_TRACK_CACHE_TTL_MS = 10 * 60 * 1000;
 const WEBOS_LUNA_TRACK_ATTEMPTS = 6;
 const WEBOS_LUNA_TRACK_RETRY_DELAY_MS = 700;
 const TIZEN_TRACK_SERVICE_GRACE_MS = 2000;
+const pendingTizenHeaders = new Map();
 const pendingTizenServiceTracks = new Map();
 
 class TerminalTrackDiscoveryError extends Error {
@@ -45,12 +46,6 @@ function buildTracksUrl(port, mediaUrl) {
 
 function buildSameOriginTracksUrl(mediaUrl) {
   return `/tracks/${encodeURIComponent(String(mediaUrl || "").trim())}`;
-}
-
-// Set only by the dev server (scripts/serve.mjs) in nuvio.env.js. Static hosts
-// such as GitHub Pages have no /tracks endpoint and must never see stream URLs.
-function hasSameOriginTracksEndpoint() {
-  return globalThis.__NUVIO_ENV__?.NUVIO_LOCAL_TRACKS_ENDPOINT === true;
 }
 
 function rememberLocalMediaServerUrl(value) {
@@ -164,7 +159,8 @@ async function requestTracksViaLuna(mediaUrl, filename = "") {
         parameters: {
           url: String(mediaUrl || "").trim(),
           filename: String(filename || "").trim()
-        }
+        },
+        timeoutMs: REQUEST_TIMEOUT_MS
       }),
       REQUEST_TIMEOUT_MS,
       "webOS companion track request timed out"
@@ -229,6 +225,14 @@ async function fetchJson(url, { timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
 }
 
 export const localMediaTracksRepository = {
+  prefetchedTizenTracks(url) {
+    const cached = tracksCache.get(url);
+    if (cached?.expiresAt > Date.now()) return cached.tracks;
+    const pending = inFlightTrackRequests.get(url);
+    const header = pendingTizenHeaders.get(url);
+    return header?.then((tracks) => (tracks.length ? tracks : pending)) || null;
+  },
+
   async getTracks(mediaUrl, { filename = "" } = {}) {
     const targetUrl = String(mediaUrl || "").trim();
     if (!targetUrl) {
@@ -255,7 +259,11 @@ export const localMediaTracksRepository = {
     }
 
     const requestPromise = (async () => {
-      if (Platform.isWebOS() && isWebOsCompanionServiceAvailable()) {
+      if (
+        (Platform.isWebOS() && isWebOsCompanionServiceAvailable()) ||
+        Platform.getName() === "vega" ||
+        hasVidaaRuntime()
+      ) {
         try {
           const lunaTracks = await requestTracksViaLunaWithRetry(targetUrl, filename);
           tracksCache.set(targetUrl, {
@@ -281,6 +289,7 @@ export const localMediaTracksRepository = {
         // answer, so read the container header at the same time instead of
         // serializing the two sources.
         const headerPromise = fetchMatroskaTracks(targetUrl);
+        pendingTizenHeaders.set(targetUrl, headerPromise);
         // Without AbortController a timed-out request stays open, so there the
         // request is not timed out at all: retries share it until the service
         // answers, and the grace races below keep startup bounded.
@@ -343,33 +352,6 @@ export const localMediaTracksRepository = {
         return tracks;
       }
 
-      if (Platform.isVidaa()) {
-        // No local media service on VIDAA: read the MKV header directly.
-        let tracks = [];
-        try {
-          tracks = await fetchVidaaMkvAudioTracks(targetUrl);
-        } catch (error) {
-          console.warn("VIDAA MKV track names unavailable", error);
-        }
-        if (tracks.length === 0 && hasSameOriginTracksEndpoint()) {
-          // A direct read fails when the stream host sends no CORS headers.
-          // The dev server (npm run serve:vidaa) can probe the file for us.
-          try {
-            const payload = await fetchJson(buildSameOriginTracksUrl(targetUrl));
-            tracks = Array.isArray(payload) ? payload : [];
-          } catch (_) {
-            // The dev server could not probe this file.
-          }
-        }
-        tracksCache.set(targetUrl, {
-          tracks,
-          expiresAt:
-            Date.now() +
-            (tracks.length > 0 ? TRACK_CACHE_TTL_MS : Math.min(TRACK_CACHE_TTL_MS, 5000))
-        });
-        return tracks;
-      }
-
       if (Platform.isBrowser()) {
         try {
           const payload = await fetchJson(buildSameOriginTracksUrl(targetUrl));
@@ -411,6 +393,7 @@ export const localMediaTracksRepository = {
       const resolvedTracks = await requestPromise;
       return Array.isArray(resolvedTracks) ? resolvedTracks.slice() : [];
     } finally {
+      pendingTizenHeaders.delete(targetUrl);
       inFlightTrackRequests.delete(targetUrl);
     }
   }

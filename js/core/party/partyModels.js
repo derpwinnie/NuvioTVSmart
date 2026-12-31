@@ -270,6 +270,9 @@ export function decodePartyStream(value) {
     filename: optionalString(value.filename),
     video_size: optionalNumber(value.video_size),
     binge_group: optionalString(value.binge_group),
+    clear_keys: optionalString(value.clear_keys),
+    audio_delay_ms: optionalNumber(value.audio_delay_ms),
+    audio_delay_language: optionalString(value.audio_delay_language),
     stream_type: optionalString(value.stream_type),
     badges: Array.isArray(value.badges)
       ? value.badges
@@ -335,7 +338,10 @@ export function partyStreamToEntry(stream) {
     bingeGroup: stream.binge_group,
     proxyHeaders,
     videoSize: stream.video_size,
-    filename: stream.filename
+    filename: stream.filename,
+    clearKeys: stream.clear_keys || null,
+    audioDelayMs: stream.audio_delay_ms ?? null,
+    audioDelayLanguage: stream.audio_delay_language ?? null
   };
   const raw = {
     name: stream.name,

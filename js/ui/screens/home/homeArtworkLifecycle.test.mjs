@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { isLiveContinueWatchingItem } from "./liveContinueWatching.js";
 
 // homeScreenMethods-24 reaches the whole app through homeScreenContext, so the
 // methods are evaluated against stubs the way the other home tests do it. The
@@ -18,12 +19,10 @@ const LIFECYCLE_SELECTOR =
 function buildHome({ rescale = null, tv = true, route = "home", constants = {} } = {}) {
   const context = vm.createContext({
     console,
-    // VIDAA port: the fork's VIDAA paths stay off in these upstream checks.
-    Platform: { isVidaa: () => false },
-    cancelVidaaHomePosterPrefetches: () => {},
     setTimeout,
     clearTimeout,
     requestAnimationFrame: (callback) => callback(),
+    isLiveContinueWatchingItem,
     internals: {
       MODERN_HOME_CONSTANTS: {
         smartTvLazyHydrationDebounceMs: 0,
@@ -87,13 +86,13 @@ function makeRow(context, { top }) {
   return row;
 }
 
-function makeImage(context, { row, src, left = 0 }) {
+function makeImage(context, { row, src, left = 0, className = "content-poster" }) {
   const image = new context.HTMLImageElement();
   const attributes = new Map();
   image.isConnected = true;
   image.dataset = { src };
   image.loading = "";
-  image.classList = { contains: (name) => name === "content-poster" };
+  image.classList = { contains: (name) => name === className };
   image.closest = (selector) => (selector === ROW_SELECTOR ? row : null);
   image.getBoundingClientRect = () => ({
     top: row.top,
@@ -104,6 +103,7 @@ function makeImage(context, { row, src, left = 0 }) {
     height: 338
   });
   image.getAttribute = (name) => (attributes.has(name) ? attributes.get(name) : null);
+  image.hasAttribute = (name) => attributes.has(name);
   image.removeAttribute = (name) => {
     attributes.delete(name);
     if (name === "data-src") {
@@ -112,8 +112,32 @@ function makeImage(context, { row, src, left = 0 }) {
   };
   Object.defineProperty(image, "src", {
     get: () => attributes.get("src") || "",
-    set: (value) => attributes.set("src", value)
+    set(value) {
+      attributes.set("src", value);
+    }
   });
+  const listeners = new Map();
+  image.addEventListener = (type, fn, options = {}) => {
+    const list = listeners.get(type) || [];
+    list.push({ fn, once: Boolean(options?.once) });
+    listeners.set(type, list);
+  };
+  image.removeEventListener = (type, fn) => {
+    const list = listeners.get(type) || [];
+    listeners.set(
+      type,
+      list.filter((entry) => entry.fn !== fn)
+    );
+  };
+  image.dispatchEvent = (type) => {
+    const list = (listeners.get(type) || []).slice();
+    list.forEach((entry) => {
+      if (entry.once) {
+        image.removeEventListener(type, entry.fn);
+      }
+      entry.fn({ type, target: image });
+    });
+  };
   return image;
 }
 
@@ -179,6 +203,85 @@ test("eviction still finds artwork after a later hydration pass", () => {
   );
 });
 
+test("constrained non-legacy hydration uses the paced commit queue", () => {
+  const context = buildHome();
+  const row = makeRow(context, { top: 100 });
+  const images = [
+    makeImage(context, { row, src: "https://art/a.jpg" }),
+    makeImage(context, { row, src: "https://art/b.jpg" }),
+    makeImage(context, { row, src: "https://art/c.jpg" })
+  ];
+  const screen = makeScreen(context, { rows: [row], images });
+  let committed = 0;
+  screen.isPerformanceConstrained = () => true;
+  screen.commitHomeLazyImageSources = (queued) => {
+    committed = queued.length;
+  };
+
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+
+  assert.equal(committed, 3, "constrained hydration must go through the paced commit queue");
+});
+
+test("bounded TV tracks skip posters behind the left margin and queue them on return", () => {
+  const context = buildHome();
+  const row = makeRow(context, { top: 100 });
+  row.querySelector = (selector) => (selector === ".home-track" ? {} : null);
+  // A 220px poster at -700 ends exactly on the settled 480px prefetch boundary.
+  const images = [-940, -700, 20].map((left, index) =>
+    makeImage(context, { row, left, src: `https://art/${index}.jpg` })
+  );
+  const screen = makeScreen(context, { rows: [row], images });
+  screen.isPerformanceConstrained = () => true;
+  let queued = [];
+  screen.commitHomeLazyImageSources = (entries) => {
+    queued = Array.from(entries, ({ src }) => src);
+  };
+
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  assert.deepEqual(queued, ["https://art/1.jpg", "https://art/2.jpg"]);
+  assert.equal(images[0].dataset.src, "https://art/0.jpg");
+
+  for (const image of images) {
+    const rect = image.getBoundingClientRect();
+    image.getBoundingClientRect = () => ({ ...rect, left: rect.left + 960, right: rect.right + 960 });
+  }
+  queued = [];
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true });
+  assert.ok(queued.includes("https://art/0.jpg"));
+});
+
+test("eviction reads every row before releasing artwork", () => {
+  const context = buildHome();
+  const first = makeRow(context, { top: 100 });
+  const second = makeRow(context, { top: 500 });
+  const images = [
+    makeImage(context, { row: first, src: "https://art/a.jpg" }),
+    makeImage(context, { row: second, src: "https://art/b.jpg" })
+  ];
+  const screen = makeScreen(context, { rows: [first, second], images });
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+
+  first.top = 9000;
+  second.top = 9500;
+  const order = [];
+  [first, second].forEach((row, index) => {
+    const original = row.getBoundingClientRect.bind(row);
+    row.getBoundingClientRect = () => {
+      order.push(`rect:${index}`);
+      return original();
+    };
+  });
+  screen.releaseHomeLazyImage = () => {
+    order.push("release");
+    return true;
+  };
+
+  assert.equal(screen.evictDistantHomeLazyImages(null), 2);
+  assert.deepEqual(order.slice(0, 2).sort(), ["rect:0", "rect:1"]);
+  assert.ok(order.slice(2).every((entry) => entry === "release"));
+});
+
 test("classic home hydrates only near the screen when its main container spans every row", () => {
   const context = buildHome();
   const near = makeRow(context, { top: 100 });
@@ -222,6 +325,11 @@ test("sidebar focus does not start a Home artwork pass", () => {
   screen.hydrateHomeLazyImages(row, { forceFullScan: true, refreshIndex: true });
   assert.equal(images[0].src, "");
   assert.equal(images[0].dataset.src, "https://art/g.jpg");
+
+  // The dropped pass keeps its pending full scan/index refresh for the return.
+  screen.isSidebarFocusActive = () => false;
+  screen.scheduleHomeLazyImageHydration(row);
+  assert.equal(images[0].src, "https://art/g.jpg");
 });
 
 test("animated vertical navigation waits for the camera to settle before hydrating", async () => {
@@ -370,4 +478,343 @@ test("the stylesheet's own object-fit reaches the rescaler", () => {
   );
   assert.equal(asked[0].width, 220);
   assert.equal(asked[0].height, 338);
+});
+
+test("continue watching card backdrops rescale and release on eviction", async () => {
+  const asked = [];
+  const released = [];
+  const context = buildHome({
+    rescale: {
+      enabled: () => true,
+      fit: () => "cover",
+      rescale: (url, options) => {
+        asked.push({ url, ...options });
+        return Promise.resolve("blob:cw-rescaled-1");
+      },
+      release: (url) => released.push(url)
+    }
+  });
+  const row = makeRow(context, { top: 100 });
+  const cwImage = makeImage(context, {
+    row,
+    src: "https://art/cw-backdrop.jpg",
+    className: "home-continue-bg"
+  });
+  const screen = makeScreen(context, { rows: [row], images: [cwImage] });
+
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  await Promise.resolve();
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].url, "https://art/cw-backdrop.jpg");
+  assert.equal(cwImage.src, "blob:cw-rescaled-1");
+  assert.equal(cwImage.dataset.originalSrc, "https://art/cw-backdrop.jpg");
+
+  row.top = 9000;
+  assert.equal(screen.evictDistantHomeLazyImages(null), 1);
+  assert.deepEqual(released, ["blob:cw-rescaled-1"]);
+  assert.equal(cwImage.dataset.src, "https://art/cw-backdrop.jpg");
+  assert.equal(cwImage.getAttribute("src"), null);
+});
+
+test("TV continue watching cards defer their backdrop to the artwork pass", async () => {
+  const previousPlatform = globalThis.__NUVIO_PLATFORM__;
+  const { Platform } = await import("../../../platform/index.js");
+  globalThis.__NUVIO_PLATFORM__ = "tizen";
+  Platform.current = null;
+  try {
+    const { renderContinueWatchingCard } =
+      await import("./homeScreenHelpers-12-build-hero-indicators.js");
+    const card = renderContinueWatchingCard(
+      { contentId: "tt1", contentType: "series", title: "Show", poster: "https://art/poster.jpg" },
+      0,
+      { rowKey: "continue_watching", navIndex: 0, posterSettings: {} }
+    );
+    assert.match(card, /class="home-continue-bg"[^>]*data-src="https:\/\/art\/poster\.jpg"/);
+    assert.doesNotMatch(card, /class="home-continue-bg"[^>]* src=/);
+  } finally {
+    globalThis.__NUVIO_PLATFORM__ = previousPlatform;
+    Platform.current = null;
+  }
+});
+
+test("lazy hydration completes all rescaler geometry reads before mutating image loading attributes", () => {
+  const events = [];
+  const context = buildHome({
+    tv: true,
+    rescale: {
+      enabled: () => true,
+      fit: () => {
+        events.push("read:fit");
+        return "cover";
+      },
+      rescale: () => Promise.resolve(null)
+    }
+  });
+  const row = makeRow(context, { top: 100 });
+  const images = [
+    makeImage(context, { row, src: "https://art/one.jpg", left: 0 }),
+    makeImage(context, { row, src: "https://art/two.jpg", left: 260 })
+  ];
+  images.forEach((image) => {
+    const origRect = image.getBoundingClientRect;
+    image.getBoundingClientRect = () => {
+      events.push("read:rect");
+      return origRect();
+    };
+    const origRemove = image.removeAttribute;
+    image.removeAttribute = (name) => {
+      events.push(`write:removeAttribute:${name}`);
+      origRemove(name);
+    };
+  });
+
+  const screen = makeScreen(context, { rows: [row], images });
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+
+  const firstWriteIdx = events.findIndex((entry) => entry.startsWith("write:"));
+  const lastReadIdx = events.reduce(
+    (last, entry, idx) => (entry.startsWith("read:") ? idx : last),
+    -1
+  );
+  assert.ok(firstWriteIdx > 0, "hydration must read geometry before writing attributes");
+  assert.ok(
+    lastReadIdx < firstWriteIdx,
+    "all rect and fit reads must precede DOM attribute mutations"
+  );
+});
+
+test("a viewport scroll pass hydrates visible rows outside the focused row", () => {
+  const context = buildHome();
+  const focusedRow = makeRow(context, { top: 100 });
+  const secondRow = makeRow(context, { top: 500 });
+  const focusedImage = makeImage(context, { row: focusedRow, src: "https://art/focused.jpg" });
+  focusedImage.removeAttribute("data-src");
+  focusedImage.src = "https://art/focused.jpg";
+  const secondImage = makeImage(context, { row: secondRow, src: "https://art/second.jpg" });
+  const screen = makeScreen(context, {
+    rows: [focusedRow, secondRow],
+    images: [focusedImage, secondImage]
+  });
+  screen.homeLazyImageHydrationIndex = screen.buildHomeLazyImageHydrationIndex();
+  screen.lastHomeLazyImageHydrationAnchorRow = focusedRow;
+  screen.hydrateHomeLazyImages(focusedRow, {});
+  assert.equal(secondImage.src, "", "a same-row pass must leave other rows pending");
+
+  screen.scheduleHomeLazyImageHydration(focusedRow, { viewportChanged: true });
+  assert.equal(
+    secondImage.src,
+    "https://art/second.jpg",
+    "the settled viewport pass must hydrate every visible row, not only the focused one"
+  );
+});
+
+test("a failed rescaled blob falls back to the original artwork", async () => {
+  const released = [];
+  const context = buildHome({
+    rescale: {
+      enabled: () => true,
+      rescale: () => Promise.resolve("blob:broken"),
+      release: (url) => released.push(url)
+    }
+  });
+  const row = makeRow(context, { top: 100 });
+  const image = makeImage(context, { row, src: "https://art/original.jpg" });
+  const screen = makeScreen(context, { rows: [row], images: [image] });
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  await Promise.resolve();
+  assert.equal(image.src, "blob:broken");
+
+  image.dispatchEvent("error");
+  assert.equal(image.src, "https://art/original.jpg");
+  assert.deepEqual(released, ["blob:broken"]);
+});
+
+test("a rejected rescale falls back to the original artwork", async () => {
+  const context = buildHome({
+    rescale: {
+      enabled: () => true,
+      rescale: () => Promise.reject(new Error("worker unavailable"))
+    }
+  });
+  const row = makeRow(context, { top: 100 });
+  const image = makeImage(context, { row, src: "https://art/fallback.jpg" });
+  const screen = makeScreen(context, { rows: [row], images: [image] });
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(image.src, "https://art/fallback.jpg");
+});
+
+test("constrained D-pad stepping keeps focused-row prefetch narrow without reading anchor width", () => {
+  const context = buildHome();
+  const row = makeRow(context, { top: 100 });
+  const focusedImage = makeImage(context, { row, src: "https://art/focused.jpg", left: 120 });
+  const neighborImage = makeImage(context, { row, src: "https://art/neighbor.jpg", left: 2300 });
+  const screen = makeScreen(context, { rows: [row], images: [focusedImage, neighborImage] });
+  screen.isPerformanceConstrained = () => true;
+  screen.lastHomeInputAt = Date.now();
+  let offsetWidthReads = 0;
+  const anchor = {
+    closest: (selector) => (selector === ROW_SELECTOR ? row : null),
+    contains: (node) => node === focusedImage,
+    querySelector: () => null
+  };
+  Object.defineProperty(anchor, "offsetWidth", {
+    get: () => {
+      offsetWidthReads += 1;
+      return 220;
+    }
+  });
+
+  screen.hydrateHomeLazyImages(anchor, { forceFullScan: true, refreshIndex: true });
+  assert.equal(focusedImage.src, "https://art/focused.jpg");
+  assert.equal(
+    neighborImage.src,
+    "",
+    "a card beyond the narrow active-step margin waits for the settled pass"
+  );
+  assert.equal(offsetWidthReads, 0, "active constrained steps do not read anchor offsetWidth");
+
+  // Once the input quiet window has passed, the wider focused-row prefetch returns.
+  screen.lastHomeInputAt = Date.now() - 2000;
+  screen.hydrateHomeLazyImages(anchor, { forceFullScan: true, includeNeighborRows: true });
+  assert.equal(neighborImage.src, "https://art/neighbor.jpg");
+  assert.ok(offsetWidthReads >= 1, "the settled pass restores the wider focused-row margin");
+});
+
+test("a rescaled poster queues the direct url ahead of alternate fallback artwork", async () => {
+  const released = [];
+  const context = buildHome({
+    rescale: {
+      enabled: () => true,
+      rescale: () => Promise.resolve("blob:scaled"),
+      release: (url) => released.push(url)
+    }
+  });
+  const row = makeRow(context, { top: 100 });
+  const image = makeImage(context, { row, src: "https://art/poster.jpg" });
+  image.dataset.fallbackSrcs = encodeURIComponent("https://art/backup.jpg");
+  image.onerror = () => {};
+  const screen = makeScreen(context, { rows: [row], images: [image] });
+
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  await Promise.resolve();
+  assert.equal(image.src, "blob:scaled");
+  assert.equal(
+    image.dataset.fallbackSrcs,
+    `${encodeURIComponent("https://art/poster.jpg")}|${encodeURIComponent("https://art/backup.jpg")}`
+  );
+  image.dispatchEvent("error");
+  assert.deepEqual(released, ["blob:scaled"], "the failed blob is released for the fallback chain");
+});
+
+test("a resized poster without an inline fallback handler retries the original url on decode error", async () => {
+  const released = [];
+  const context = buildHome({
+    rescale: {
+      enabled: () => true,
+      rescale: () => Promise.resolve("blob:scaled"),
+      release: (url) => released.push(url)
+    }
+  });
+  const row = makeRow(context, { top: 100 });
+  const image = makeImage(context, { row, src: "https://art/poster.jpg" });
+  const screen = makeScreen(context, { rows: [row], images: [image] });
+
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  await Promise.resolve();
+  assert.equal(image.src, "blob:scaled");
+  image.dispatchEvent("error");
+  assert.equal(image.src, "https://art/poster.jpg");
+  assert.deepEqual(released, ["blob:scaled"]);
+});
+
+test("a card whose artwork failed is requested again a bounded number of times", () => {
+  const context = buildHome();
+  const timers = [];
+  context.setTimeout = (callback, delay) => timers.push({ callback, delay });
+  context.clearTimeout = () => {};
+  const row = makeRow(context, { top: 100 });
+  const image = makeImage(context, { row, src: "https://art/limited.jpg" });
+  const screen = makeScreen(context, { rows: [row], images: [image] });
+  screen.scheduleHomeLazyImageEviction = () => {};
+  const fail = () => {
+    // The inline handler drops the source once it runs out of fallbacks.
+    image.removeAttribute("src");
+    image.dispatchEvent("error");
+  };
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  for (const minimum of [4000, 15000, 45000]) {
+    assert.equal(image.src, "https://art/limited.jpg");
+    fail();
+    assert.equal(image.src, "");
+    const timer = timers.shift();
+    assert.ok(timer.delay >= minimum);
+    timer.callback();
+  }
+  assert.equal(image.src, "https://art/limited.jpg");
+  fail();
+  assert.equal(timers.length, 0, "a permanently broken url must not be retried forever");
+});
+
+test("a card that loaded a fallback is not requested again", () => {
+  const context = buildHome();
+  const timers = [];
+  context.setTimeout = (callback) => timers.push(callback);
+  const row = makeRow(context, { top: 100 });
+  const image = makeImage(context, { row, src: "https://art/broken.jpg" });
+  const screen = makeScreen(context, { rows: [row], images: [image] });
+  screen.scheduleHomeLazyImageEviction = () => {};
+  screen.hydrateHomeLazyImages(null, { forceFullScan: true, refreshIndex: true });
+  image.src = "https://art/fallback.jpg";
+  image.dispatchEvent("error");
+  image.complete = true;
+  image.naturalWidth = 300;
+  timers.shift()();
+  assert.equal(image.src, "https://art/fallback.jpg");
+});
+
+test("paced artwork follows the visible focused row across a move and reversal", () => {
+  const context = buildHome();
+  const frames = [];
+  context.requestAnimationFrame = (callback) => frames.push(callback);
+  const row = makeRow(context, { top: 100 });
+  row.querySelector = (selector) => (selector === ".home-track" ? {} : null);
+  let offset = 0;
+  let reads = 0;
+  const images = Array.from({ length: 10 }, (_, index) => {
+    const image = makeImage(context, { row, left: index * 480, src: String(index) });
+    const rect = image.getBoundingClientRect();
+    image.getBoundingClientRect = () => {
+      reads += 1;
+      return { ...rect, left: rect.left - offset, right: rect.right - offset };
+    };
+    return image;
+  });
+  const screen = makeScreen(context, { rows: [row], images });
+  screen.isPerformanceConstrained = () => true;
+  const loads = [];
+  screen.assignHomeLazyImageSource = (image, src, priority, { rect }) => {
+    loads.push([src, rect.left]);
+    image.removeAttribute("data-src");
+  };
+  screen.hydrateHomeLazyImages(images[0], { refreshIndex: true });
+  offset = 2400;
+  screen.hydrateHomeLazyImages(images[6]);
+  const beforeDrain = reads;
+  frames.shift()();
+  assert.equal(reads, beforeDrain);
+  assert.deepEqual(loads, [
+    ["6", 480],
+    ["5", 0]
+  ]);
+  offset = 0;
+  screen.hydrateHomeLazyImages(images[2]);
+  frames.shift()();
+  assert.deepEqual(loads.slice(2), [
+    ["2", 960],
+    ["0", 0]
+  ]);
+  while (frames.length) frames.shift()();
+  assert.equal(new Set(loads.map(([src]) => src)).size, images.length);
+  assert.equal(loads.length, images.length);
 });

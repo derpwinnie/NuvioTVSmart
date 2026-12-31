@@ -1,14 +1,18 @@
 /* global __NUVIO_APP_VERSION__ */
 import { SIMKL_API_URL, SIMKL_APP_NAME, SIMKL_CLIENT_ID } from "../../config.js";
 import { AuthManager } from "../../core/auth/authManager.js";
+import { withRequestTimeout } from "../../core/network/requestTimeout.js";
 import { trackSessionRequest } from "../../core/auth/sessionLifecycle.js";
 import { SimklAuthStore } from "../local/simklAuthStore.js";
+import { isSimklRewatchPlanEligible } from "./simklRewatchMode.js";
 import { ProfileManager } from "../../core/profile/profileManager.js";
 
 const DEFAULT_API_URL = "https://api.simkl.com";
 const MAX_ATTEMPTS = 5;
 const GET_INTERVAL_MS = 100;
 const WRITE_INTERVAL_MS = 1000;
+// Same 60 s read budget as the Android TV Simkl OkHttp client.
+const REQUEST_TIMEOUT_MS = 60000;
 let requestQueue = Promise.resolve();
 let nextGetAt = 0;
 let nextWriteAt = 0;
@@ -119,24 +123,32 @@ async function executeSimklRequest(
   const attempts = retry ? MAX_ATTEMPTS : 1;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     let response;
+    let payload;
     try {
-      response = await rateLimitedFetch(
-        url.toString(),
-        {
-          method,
-          headers,
-          body: body == null ? undefined : JSON.stringify(body)
+      ({ response, payload } = await withRequestTimeout(
+        async (signal) => {
+          throwIfAborted(signal);
+          const response = await rateLimitedFetch(
+            url.toString(),
+            {
+              method,
+              headers,
+              body: body == null ? undefined : JSON.stringify(body)
+            },
+            method,
+            signal
+          );
+          return { response, payload: await readPayload(response) };
         },
-        method,
+        REQUEST_TIMEOUT_MS,
         requestSignal
-      );
+      ));
     } catch (error) {
       if (requestSignal?.aborted || error?.name === "AbortError") throw error;
       if (attempt + 1 >= attempts) throw error;
       await sleep(Math.min(60000, 1000 * 2 ** attempt), requestSignal);
       continue;
     }
-    const payload = await readPayload(response);
     if (response.ok || (response.status === 409 && path === "/scrobble/stop")) {
       return { response, payload };
     }
@@ -183,9 +195,11 @@ async function fetchUserSettings(profileId = activeProfileId()) {
   const { payload } = await simklRequest("/users/settings", { method: "POST", profileId });
   const username = String(payload?.user?.name || "") || null;
   const accountId = payload?.account?.id == null ? null : Number(payload.account.id);
-  SimklAuthStore.saveIdentity({ username, accountId }, profileId);
+  const accountType = String(payload?.account?.type || "").trim() || null;
+  SimklAuthStore.saveIdentity({ username, accountId, accountType }, profileId);
   return username;
 }
+
 
 export const SimklAuthService = {
   hasRequiredCredentials() {
@@ -247,6 +261,26 @@ export const SimklAuthService = {
   },
 
   fetchUserSettings,
+
+  /** Android ensurePlanLoaded: read the plan when the cached one is missing or not Pro/VIP. */
+  async ensurePlanLoaded(profileId = activeProfileId()) {
+    const current = SimklAuthStore.get(profileId);
+    if (!current.accessToken) return current.accountType;
+    if (isSimklRewatchPlanEligible(current.accountType)) return current.accountType;
+    await fetchUserSettings(profileId).catch(() => null);
+    return SimklAuthStore.get(profileId).accountType;
+  },
+
+  /** Android markPlanAsFree: the account answered pro_required, so correct the cached plan. */
+  markPlanAsFree(profileId = activeProfileId()) {
+    const current = SimklAuthStore.get(profileId);
+    if (!isSimklRewatchPlanEligible(current.accountType)) return false;
+    SimklAuthStore.saveIdentity(
+      { username: current.username, accountId: current.accountId, accountType: "free" },
+      profileId
+    );
+    return true;
+  },
 
   async disconnect() {
     const profileId = activeProfileId();

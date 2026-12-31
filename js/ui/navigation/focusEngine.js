@@ -1,7 +1,6 @@
 import { Router } from "./routerState.js";
 import { focusWithoutScroll } from "./focusWithoutScroll.js";
 import { Platform } from "../../platform/index.js";
-import { noteVidaaNavigationKeyDown, noteVidaaNavigationKeyUp } from "./vidaaNavigationActivity.js";
 
 // Hold detection must use when the key was pressed/released, not when a busy main thread got to the
 // event: a late keyup would otherwise turn a short OK press into a long press (Android uses key events too).
@@ -24,11 +23,8 @@ function buildNormalizedEvent(event) {
     shiftKey: Boolean(event?.shiftKey),
     metaKey: Boolean(event?.metaKey),
     repeat: Boolean(event?.repeat),
-    isComposing: Boolean(event?.isComposing),
     defaultPrevented: Boolean(event?.defaultPrevented),
-    isArrow: Boolean(normalizedKey.isArrow),
-    isEnter: Boolean(normalizedKey.isEnter),
-    isBack: Boolean(normalizedKey.isBack),
+    isComposing: Boolean(event?.isComposing),
     keyCode: normalizedCode,
     which: normalizedCode,
     originalKeyCode: Number(normalizedKey.originalKeyCode || event?.keyCode || 0),
@@ -55,16 +51,25 @@ function hasActiveModal() {
   return Boolean(globalThis?.document?.body?.classList?.contains("nuvio-modal-open"));
 }
 
-// Back aliases share one identity so a native editor's Back keyup is matched.
+const BACK_DEBOUNCE_MS = 250;
+const VIDAA_KEY_RELEASE_RECOVERY_MS = 1000;
+
+function isVidaaDpadKey(event) {
+  return (
+    Platform.isVidaa() && (event.keyCode === 13 || (event.keyCode >= 37 && event.keyCode <= 40))
+  );
+}
+
+function consumeEvent(event) {
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+}
+
 function nativeTextKeyIdentity(event) {
   const code = Number(event.keyCode || 0);
   return [27, 461, 10009].includes(code) ? "back" : `code:${code}`;
 }
-
-const BACK_DEBOUNCE_MS = 250;
-const VIDAA_SELECT_KEY_CODE = 13;
-// Remotes start auto-repeat after roughly 300-500 ms, then repeat faster.
-const VIDAA_HELD_KEY_MAX_GAP_MS = 700;
 
 export const FocusEngine = {
   lastBackHandledAt: 0,
@@ -72,28 +77,40 @@ export const FocusEngine = {
   pointerMoveFrame: null,
   pendingPointerMoveEvent: null,
   activeKeyDownStartedAt: new Map(),
-  vidaaLastKeyDownAt: new Map(),
   activeBackKeyIdentities: new Set(),
   nativeTextKeyIdentities: new Set(),
+  vidaaKeyLastSeenAt: new Map(),
+  overlayHandler: null,
+
+  setOverlayHandler(handler) {
+    this.overlayHandler = handler || null;
+  },
 
   init() {
     this.boundHandleKey = this.handleKey.bind(this);
     this.boundHandleKeyUp = this.handleKeyUp.bind(this);
+    // Android drops the keys of a window that lost focus. A TV can background
+    // the app with a key still held, so its keyup never arrives; drop the
+    // tracking here too or the Back latch swallows the next Back press.
+    this.boundResetActiveKeys = this.resetActiveKeys.bind(this);
+    this.boundResetActiveKeysWhenHidden = () => {
+      if (document.hidden || document.webkitHidden) {
+        this.boundResetActiveKeys();
+      }
+    };
     this.boundHandlePointerMove = this.handlePointerMove.bind(this);
     this.boundHandlePointerClick = this.handlePointerClick.bind(this);
     document.addEventListener("keydown", this.boundHandleKey, true);
     document.addEventListener("keyup", this.boundHandleKeyUp, true);
-    if (Platform.isWebOS() || Platform.isVidaa()) {
+    window.addEventListener("blur", this.boundResetActiveKeys);
+    document.addEventListener("visibilitychange", this.boundResetActiveKeysWhenHidden);
+    document.addEventListener("webkitvisibilitychange", this.boundResetActiveKeysWhenHidden);
+    if (Platform.isWebOS()) {
       document.addEventListener("mousemove", this.boundHandlePointerMove, true);
       document.addEventListener("pointermove", this.boundHandlePointerMove, true);
       document.addEventListener("click", this.boundHandlePointerClick, true);
-      if (Platform.isWebOS()) {
-        document.documentElement?.classList?.add("webos-pointer-remote");
-        document.body?.classList?.add("webos-pointer-remote");
-      } else {
-        document.documentElement?.classList?.add("vidaa-pointer-remote");
-        document.body?.classList?.add("vidaa-pointer-remote");
-      }
+      document.documentElement?.classList?.add("webos-pointer-remote");
+      document.body?.classList?.add("webos-pointer-remote");
     }
   },
 
@@ -141,52 +158,33 @@ export const FocusEngine = {
     }
 
     const normalizedEvent = buildNormalizedEvent(event);
-    // VIDAA: while a native text field is being edited, OK/caret/Backspace keep
-    // their native default and never reach screen handlers. Returns false on
-    // other platforms and for all keys when no text field is being edited.
     if (Platform.handleTextInputKey(normalizedEvent)) {
       const identity = nativeTextKeyIdentity(normalizedEvent);
       this.nativeTextKeyIdentities.add(identity);
       this.activeKeyDownStartedAt.delete(identity);
       return;
     }
-
     if (hasActiveModal()) {
       return;
     }
 
-    noteVidaaNavigationKeyDown(normalizedEvent.keyCode);
     const keyIdentity = this.getKeyIdentity(normalizedEvent);
-    const isVidaa = Platform.isVidaa();
-    const isArrowKey = normalizedEvent.keyCode >= 37 && normalizedEvent.keyCode <= 40;
-    const isVidaaSelectKey = isVidaa && normalizedEvent.keyCode === VIDAA_SELECT_KEY_CODE;
-    if (keyIdentity) {
-      if (isVidaaSelectKey || (isVidaa && isArrowKey)) {
-        // A lost keyup (overlay, app switch) would otherwise turn the next
-        // single press into a repeat, so only count it as held while keydowns
-        // keep arriving at auto-repeat pace.
-        const now = Date.now();
-        const lastKeyDownAt = Number(this.vidaaLastKeyDownAt.get(keyIdentity) || 0);
-        const keyIsHeld =
-          this.activeKeyDownStartedAt.has(keyIdentity) &&
-          now - lastKeyDownAt < VIDAA_HELD_KEY_MAX_GAP_MS;
-        this.vidaaLastKeyDownAt.set(keyIdentity, now);
-        if (isArrowKey) {
-          // Use the remote's key cycle when firmware omits KeyboardEvent.repeat.
-          // Home can then apply its cadence while the scroll animation follows.
-          normalizedEvent.repeat = keyIsHeld;
-        } else if (keyIsHeld) {
-          normalizedEvent.repeat = true;
-        }
-        if (!keyIsHeld) {
-          this.activeKeyDownStartedAt.set(keyIdentity, { at: now, timeStamp: keyEventTime(event) });
-        }
-      } else if (!normalizedEvent.repeat || !this.activeKeyDownStartedAt.has(keyIdentity)) {
-        this.activeKeyDownStartedAt.set(keyIdentity, {
-          at: Date.now(),
-          timeStamp: keyEventTime(event)
-        });
-      }
+    if (keyIdentity && Platform.isVidaa()) {
+      this.syncVidaaKeyCycle(keyIdentity, normalizedEvent);
+    }
+    if (keyIdentity && (!normalizedEvent.repeat || !this.activeKeyDownStartedAt.has(keyIdentity))) {
+      this.activeKeyDownStartedAt.set(keyIdentity, {
+        at: Date.now(),
+        timeStamp: keyEventTime(event)
+      });
+    }
+
+    const overlay = this.overlayHandler;
+    if (overlay?.isFocused?.() && overlay.handleKeyDown?.(normalizedEvent)) {
+      normalizedEvent.preventDefault();
+      normalizedEvent.stopPropagation();
+      normalizedEvent.stopImmediatePropagation();
+      return;
     }
 
     if (
@@ -221,40 +219,62 @@ export const FocusEngine = {
       return;
     }
 
-    if (isVidaa && (isArrowKey || normalizedEvent.keyCode === VIDAA_SELECT_KEY_CODE)) {
-      normalizedEvent.preventDefault();
-      normalizedEvent.stopPropagation();
-      normalizedEvent.stopImmediatePropagation();
-      this.lastPointerFocusTarget = null;
-      if (normalizedEvent.keyCode === VIDAA_SELECT_KEY_CODE && normalizedEvent.repeat) {
-        return;
-      }
+    if (isVidaaDpadKey(normalizedEvent)) {
+      // The VIDAA browser moves its own focus on these keys.
+      consumeEvent(normalizedEvent);
+      if (normalizedEvent.keyCode === 13 && normalizedEvent.repeat) return;
     }
 
     const currentScreen = Router.getCurrentScreen();
+    const isUp =
+      normalizedEvent.keyCode === 38 ||
+      String(normalizedEvent.key || "").toLowerCase() === "arrowup" ||
+      String(normalizedEvent.keyName || "").toLowerCase() === "up";
 
     if (currentScreen?.onKeyDown) {
-      Promise.resolve(currentScreen.onKeyDown(normalizedEvent)).catch((error) => {
+      let beforeFocused = null;
+      if (isUp && this.overlayHandler?.isAvailable?.()) {
+        beforeFocused =
+          currentScreen.container?.querySelector?.(".focused") || document.activeElement || null;
+      }
+      let result;
+      try {
+        result = currentScreen.onKeyDown(normalizedEvent);
+      } catch (error) {
         console.warn("Screen keydown handler failed", error);
-      });
+      }
+      if (result && typeof result.then === "function") {
+        result.catch((error) => {
+          console.warn("Screen keydown handler failed", error);
+        });
+      }
+      if (isUp && beforeFocused && this.overlayHandler?.isAvailable?.() && !hasActiveModal()) {
+        const afterFocused =
+          currentScreen.container?.querySelector?.(".focused") || document.activeElement || null;
+        if (afterFocused === beforeFocused && beforeFocused.isConnected !== false) {
+          if (this.overlayHandler.focusFromContent?.(beforeFocused)) {
+            normalizedEvent.preventDefault();
+            normalizedEvent.stopPropagation();
+          }
+        }
+      }
     }
   },
 
   handleKeyUp(event) {
     const normalizedEvent = buildNormalizedEvent(event);
-    const nativeIdentity = nativeTextKeyIdentity(normalizedEvent);
+    const keyIdentity = this.getKeyIdentity(normalizedEvent);
+    this.vidaaKeyLastSeenAt.delete(keyIdentity);
+    const textIdentity = nativeTextKeyIdentity(normalizedEvent);
     if (
-      this.nativeTextKeyIdentities.delete(nativeIdentity) ||
+      this.nativeTextKeyIdentities.delete(textIdentity) ||
       Platform.handleTextInputKey(normalizedEvent, { keyUp: true })
     ) {
-      this.activeKeyDownStartedAt.delete(nativeIdentity);
-      this.vidaaLastKeyDownAt.delete(nativeIdentity);
+      this.activeKeyDownStartedAt.delete(textIdentity);
       normalizedEvent.stopPropagation();
       normalizedEvent.stopImmediatePropagation();
       return;
     }
-    noteVidaaNavigationKeyUp(normalizedEvent.keyCode);
-    const keyIdentity = this.getKeyIdentity(normalizedEvent);
     if (
       Platform.isBackEvent({
         target: normalizedEvent.target,
@@ -265,14 +285,12 @@ export const FocusEngine = {
         originalKeyCode: normalizedEvent.originalKeyCode
       })
     ) {
-      this.activeBackKeyIdentities.delete(keyIdentity || "back");
+      this.activeBackKeyIdentities.delete("back");
     }
-    const isVidaa = Platform.isVidaa();
-    if (event?.target && !document.contains(event.target) && !isVidaa) return;
+    if (event?.target && !document.contains(event.target)) return;
     if (hasActiveModal()) {
       if (keyIdentity) {
         this.activeKeyDownStartedAt.delete(keyIdentity);
-        this.vidaaLastKeyDownAt.delete(keyIdentity);
       }
       return;
     }
@@ -289,16 +307,12 @@ export const FocusEngine = {
           )
         : 0;
       this.activeKeyDownStartedAt.delete(keyIdentity);
-      this.vidaaLastKeyDownAt.delete(keyIdentity);
     }
 
-    const isArrowKey = normalizedEvent.keyCode >= 37 && normalizedEvent.keyCode <= 40;
-    if (isVidaa && (isArrowKey || normalizedEvent.keyCode === VIDAA_SELECT_KEY_CODE)) {
-      normalizedEvent.preventDefault();
-      normalizedEvent.stopPropagation();
-      normalizedEvent.stopImmediatePropagation();
-      this.lastPointerFocusTarget = null;
+    if (this.overlayHandler?.isFocused?.()) {
+      return;
     }
+    if (isVidaaDpadKey(normalizedEvent)) consumeEvent(normalizedEvent);
 
     const currentScreen = Router.getCurrentScreen();
     if (!currentScreen?.onKeyUp) {
@@ -307,6 +321,32 @@ export const FocusEngine = {
     Promise.resolve(currentScreen.onKeyUp(normalizedEvent)).catch((error) => {
       console.warn("Screen keyup handler failed", error);
     });
+  },
+
+  resetActiveKeys() {
+    this.activeBackKeyIdentities.clear();
+    this.activeKeyDownStartedAt.clear();
+    this.nativeTextKeyIdentities.clear();
+    this.vidaaKeyLastSeenAt.clear();
+  },
+
+  // VIDAA firmware can omit KeyboardEvent.repeat, and its overlays can swallow a
+  // keyup. Rebuild `repeat` from the key cycle, and expire a cycle gone silent.
+  syncVidaaKeyCycle(identity, event) {
+    const now = Date.now();
+    const lastSeenAt = this.vidaaKeyLastSeenAt.get(identity);
+    if (
+      lastSeenAt != null &&
+      (now < lastSeenAt || now - lastSeenAt >= VIDAA_KEY_RELEASE_RECOVERY_MS)
+    ) {
+      this.activeKeyDownStartedAt.delete(identity);
+      if (identity === "back") this.activeBackKeyIdentities.delete(identity);
+    }
+    this.vidaaKeyLastSeenAt.set(identity, now);
+    if (isVidaaDpadKey(event)) {
+      const held = this.activeKeyDownStartedAt.has(identity);
+      event.repeat = held || (event.keyCode === 13 && event.repeat);
+    }
   },
 
   getKeyIdentity(event) {
@@ -375,7 +415,7 @@ export const FocusEngine = {
   },
 
   handlePointerMove(event) {
-    if (!Platform.isWebOS() && !Platform.isVidaa()) {
+    if (!Platform.isWebOS()) {
       return;
     }
     this.pendingPointerMoveEvent = event;
@@ -396,12 +436,8 @@ export const FocusEngine = {
   },
 
   processPointerMove(event) {
-    if (!Platform.isWebOS() && !Platform.isVidaa()) {
+    if (!Platform.isWebOS()) {
       return;
-    }
-    if (Platform.isVidaa()) {
-      document.documentElement?.classList?.add("vidaa-pointer-active");
-      document.body?.classList?.add("vidaa-pointer-active");
     }
     const currentScreen = Router.getCurrentScreen();
     currentScreen?.onPointerMove?.(event);
@@ -430,7 +466,7 @@ export const FocusEngine = {
   },
 
   handlePointerClick(event) {
-    if (!Platform.isWebOS() && !Platform.isVidaa()) {
+    if (!Platform.isWebOS()) {
       return;
     }
     const target = this.getPointerFocusable(event);

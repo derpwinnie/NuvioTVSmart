@@ -30,10 +30,11 @@ function streamSourceGroupKey(stream = {}, index = 0) {
   const identity =
     kind === "plugin"
       ? origin.sourceProviderId || stream.sourceProviderId || origin.addonName || stream.addonName
-      : origin.addonId ||
-        stream.addonId ||
+      : // Installations of one add-on share its manifest id, not its base URL.
         origin.addonBaseUrl ||
         stream.addonBaseUrl ||
+        origin.addonId ||
+        stream.addonId ||
         origin.addonName ||
         stream.addonName;
   return `${kind}:${normalizedName(identity) || `index-${index}`}`;
@@ -89,7 +90,7 @@ function buildAddonRanks(streams, sourceChips) {
 export function orderStreamsByAddonOrder(
   streams = [],
   sourceChips = [],
-  { isDirectDebrid = () => false } = {}
+  { isDirectDebrid = () => false, firstAddonName = "" } = {}
 ) {
   const list = (Array.isArray(streams) ? streams : []).filter(Boolean);
   if (list.length <= 1) {
@@ -143,7 +144,24 @@ export function orderStreamsByAddonOrder(
     return left.firstIndex - right.firstIndex;
   });
 
-  return groups.flatMap((group) => group.items);
+  const orderedGroups = groups.flatMap((group) => group.items);
+  const preferredAddonName = normalizedName(firstAddonName);
+  if (!preferredAddonName) {
+    return orderedGroups;
+  }
+  // The addon being watched goes ahead of every other source, servers and
+  // direct debrid included; if it has not answered, keep the usual order.
+  const first = [];
+  const rest = [];
+  groups.forEach((group) => {
+    const matchesPreferred = group.items.some(
+      (item) =>
+        normalizedName(item?.addonName || item?.raw?.addonName || item?.streamOrigin?.addonName) ===
+        preferredAddonName
+    );
+    (matchesPreferred ? first : rest).push(...group.items);
+  });
+  return first.length ? [...first, ...rest] : orderedGroups;
 }
 
 /**

@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   createHomeRowWindow,
   getHomeTrackScrollLeft,
+  restoreHomeTrackScrollLeft,
   isHomeRowWindowSupported,
   HOME_ROW_PARKED_CLASS
 } from "./homeRowWindow.js";
@@ -27,7 +28,7 @@ function section({ height = 392, focused = false, rowKey = "" } = {}) {
   return node;
 }
 
-function setup(sections) {
+function setup(sections, options = {}) {
   const observers = [];
   class IntersectionObserver {
     constructor(callback) {
@@ -46,7 +47,7 @@ function setup(sections) {
       this.connected = false;
     }
   }
-  const rowWindow = createHomeRowWindow({ root: {}, scope: { IntersectionObserver } });
+  const rowWindow = createHomeRowWindow({ root: {}, scope: { IntersectionObserver }, ...options });
   rowWindow.observe(sections);
   const report = (visible) =>
     observers[observers.length - 1].callback(
@@ -135,7 +136,8 @@ test("a parked track reports the scroll offset it had when parked", () => {
   // Without content-visibility the parked track has no box and reads 0.
   const row = section();
   const track = { scrollLeft: 900, closest: () => (parked(row) ? row : null) };
-  row.querySelectorAll = (selector) => (selector === ".home-track" ? [track] : []);
+  row.querySelectorAll = (selector) =>
+    selector.split(", ").includes(".home-track") ? [track] : [];
   const { report } = setup([row]);
   report([]);
   track.scrollLeft = 0;
@@ -143,4 +145,154 @@ test("a parked track reports the scroll offset it had when parked", () => {
   report([0]);
   track.scrollLeft = 120;
   assert.equal(getHomeTrackScrollLeft(track), 120);
+});
+
+test("restoring an offset only writes to the tracks that have to move", () => {
+  const row = section();
+  let offset = 0;
+  let writes = 0;
+  const track = {
+    get scrollLeft() {
+      return offset;
+    },
+    set scrollLeft(value) {
+      writes += 1;
+      offset = value;
+    },
+    closest: () => (parked(row) ? row : null)
+  };
+  row.querySelectorAll = (selector) =>
+    selector.split(", ").includes(".home-track") ? [track] : [];
+  const { report } = setup([row]);
+  report([]);
+
+  restoreHomeTrackScrollLeft(track, 0);
+  assert.equal(writes, 0, "a parked row at its saved offset is not laid out");
+
+  restoreHomeTrackScrollLeft(track, 300);
+  assert.deepEqual([writes, offset], [1, 300]);
+  assert.equal(
+    getHomeTrackScrollLeft(track),
+    300,
+    "the row is still parked and reports the new offset"
+  );
+
+  restoreHomeTrackScrollLeft(track, 0);
+  assert.deepEqual([writes, offset], [2, 0]);
+});
+
+test("rows returning from parked notify the hydration pass", () => {
+  const revealed = [];
+  const rows = [section(), section(), section()];
+  const { report } = setup(rows, { onRowsRevealed: () => revealed.push("revealed") });
+  report([0]);
+  assert.equal(parked(rows[1]), true);
+  assert.equal(revealed.length, 0, "parking rows must not request artwork");
+
+  report([1]);
+  assert.equal(parked(rows[1]), false);
+  assert.equal(revealed.length, 1, "unparking a row must request a hydration pass");
+
+  report([1, 2]);
+  assert.equal(revealed.length, 2, "each newly revealed row triggers one coalesced request");
+  report([1, 2]);
+  assert.equal(revealed.length, 2, "already visible rows must not request repeated passes");
+});
+
+// Chromium before 58: no isIntersecting, and no entry for a row that is
+// already outside the margin when it is observed.
+function legacySetup(rows, inside) {
+  const observers = [];
+  const frames = [];
+  const timers = [];
+  class IntersectionObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.last = new Map();
+      this.records = [];
+      observers.push(this);
+    }
+    observe(target) {
+      this.last.set(target, false);
+    }
+    unobserve(target) {
+      this.last.delete(target);
+    }
+    disconnect() {
+      this.last.clear();
+      this.records = [];
+    }
+    takeRecords() {
+      return this.records.splice(0);
+    }
+    compute() {
+      this.last.forEach((was, target) => {
+        const now = inside.has(target);
+        if (was !== now) {
+          this.last.set(target, now);
+          this.records.push({
+            target,
+            intersectionRatio: now ? inside.get(target) : 0,
+            intersectionRect: { width: now ? 1920 : 0, height: 0 }
+          });
+        }
+      });
+    }
+  }
+  const rowWindow = createHomeRowWindow({
+    root: {},
+    scope: {
+      IntersectionObserver,
+      IntersectionObserverEntry: class {},
+      requestAnimationFrame: (callback) => frames.push(callback),
+      setTimeout: (callback) => timers.push(callback),
+      clearTimeout() {}
+    }
+  });
+  rowWindow.observe(rows);
+  const frame = ({ deliver = false } = {}) => {
+    frames.splice(0).forEach((callback) => callback());
+    const current = observers[observers.length - 1];
+    current.compute();
+    if (deliver) current.callback(current.takeRecords());
+    timers.splice(0).forEach((callback) => callback());
+    if (current.records.length) current.callback(current.takeRecords());
+  };
+  return { rowWindow, frame };
+}
+
+test("engines before Chromium 58 park the rows that start outside the margin", () => {
+  for (const deliver of [true, false]) {
+    const rows = [section(), section(), section()];
+    const inside = new Map([[rows[0], 1]]);
+    const { rowWindow, frame } = legacySetup(rows, inside);
+    frame({ deliver });
+    assert.deepEqual(rows.map(parked), [false, true, true]);
+
+    // A catalog that loads later, below the visible rows.
+    const late = section();
+    rowWindow.observe([...rows, late]);
+    frame({ deliver });
+    assert.equal(parked(late), true);
+
+    // The margin edge touches the row first: ratio 0, but it is coming in.
+    inside.set(rows[1], 0);
+    frame({ deliver });
+    assert.deepEqual(rows.map(parked), [false, false, true]);
+
+    // A row restored by hand outside the margin is parked again.
+    rows[2].previousElementSibling = rows[1];
+    assert.equal(rowWindow.ensureReady(rows[2]), true);
+    assert.equal(parked(rows[2]), false);
+    frame({ deliver });
+    assert.deepEqual(rows.map(parked), [false, false, true]);
+  }
+});
+
+test("a window destroyed before the first frame parks nothing", () => {
+  const rows = [section()];
+  const { rowWindow, frame } = legacySetup(rows, new Map());
+  rowWindow.destroy();
+  frame();
+  assert.equal(parked(rows[0]), false);
 });

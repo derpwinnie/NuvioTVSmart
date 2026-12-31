@@ -18,7 +18,11 @@ import { libraryRepository, LibrarySourceMode } from "../../../data/repository/l
 
 import { detailWatchedEnrichmentService } from "../../../data/repository/detailWatchedEnrichmentService.js";
 
-import { watchedSeriesReconciliationService } from "../../../data/repository/watchedSeriesReconciliationService.js";
+import {
+  getReleasedMainEpisodes,
+  isSeriesType,
+  watchedSeriesReconciliationService
+} from "../../../data/repository/watchedSeriesReconciliationService.js";
 
 import { TmdbService } from "../../../core/tmdb/tmdbService.js";
 
@@ -45,6 +49,8 @@ import { mdbListRepository } from "../../../data/repository/mdbListRepository.js
 import { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
 
 import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
+import { StreamLinkCacheStore } from "../../../data/local/streamLinkCacheStore.js";
+import { streamRepository } from "../../../data/repository/streamRepository.js";
 
 import { MoreLikeThisSourcePreference, TraktSettingsStore, WatchProgressSource } from "../../../data/local/traktSettingsStore.js";
 
@@ -170,7 +176,7 @@ import { buildResumeContentIds } from "./metaDetailsScreenHelpers-02-has-in-prog
 
 import { formatResumeRemaining } from "./metaDetailsScreenHelpers-02-has-in-progress-simkl-movie-progress.js";
 
-import { isSeriesDetailMeta } from "./metaDetailsScreenHelpers-02-has-in-progress-simkl-movie-progress.js";
+import { isSeriesDetailMeta, isSeriesLikeType } from "./metaDetailsScreenHelpers-02-has-in-progress-simkl-movie-progress.js";
 
 import { resolveWatchedProjectionType } from "./metaDetailsScreenHelpers-02-has-in-progress-simkl-movie-progress.js";
 
@@ -320,6 +326,8 @@ export {
   libraryRepository,
   LibrarySourceMode,
   detailWatchedEnrichmentService,
+  getReleasedMainEpisodes,
+  isSeriesType,
   watchedSeriesReconciliationService,
   TmdbService,
   TmdbMetadataService,
@@ -337,6 +345,8 @@ export {
   mdbListRepository,
   TmdbSettingsStore,
   PlayerSettingsStore,
+  StreamLinkCacheStore,
+  streamRepository,
   MoreLikeThisSourcePreference,
   TraktSettingsStore,
   WatchProgressSource,
@@ -409,6 +419,7 @@ export {
   buildResumeContentIds,
   formatResumeRemaining,
   isSeriesDetailMeta,
+  isSeriesLikeType,
   resolveWatchedProjectionType,
   buildDetailContentReference,
   isDetailTitleWatched,

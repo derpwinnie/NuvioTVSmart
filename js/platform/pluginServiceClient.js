@@ -1,6 +1,8 @@
+import { hasVidaaRuntime, VidaaPluginService } from "./vidaa/companion.js";
 import { Platform } from "./index.js";
 import { TizenCapabilities } from "./tizen/tizenCapabilities.js";
 import { TizenPluginService } from "./tizen/tizenPluginService.js";
+import { VegaPluginService } from "./vega/vegaPluginService.js";
 import { WebOsPluginService } from "./webos/webosPluginService.js";
 import {
   normalizePluginHeaders,
@@ -20,7 +22,6 @@ const WATCHDOG_FAILURE_THRESHOLD = 2;
 const WATCHDOG_RECOVERY_BACKOFF_INITIAL_MS = 30000;
 const WATCHDOG_RECOVERY_BACKOFF_MAX_MS = 120000;
 let lifecycleMonitorTimer = null;
-let lifecycleMonitorStartPromise = null;
 let lifecycleMonitorProbePromise = null;
 let lifecycleMonitorGeneration = 0;
 let lifecycleLastFailure = "";
@@ -34,8 +35,10 @@ let lifecycleMonitorPauseWhen = null;
 export const PLUGIN_PROTOCOL_VERSION = 1;
 
 function serviceForPlatform() {
+  if (hasVidaaRuntime()) return VidaaPluginService;
   if (Platform.isTizen()) return TizenPluginService;
   if (Platform.isWebOS()) return WebOsPluginService;
+  if (Platform.getName() === "vega") return VegaPluginService;
   return null;
 }
 
@@ -328,9 +331,6 @@ function ensureLifecycleMonitorRunning() {
 }
 
 export const PluginServiceClient = {
-  getService() {
-    return serviceForPlatform();
-  },
 
   configureLifecycleMonitor({ pauseProbeWhen = null } = {}) {
     lifecycleMonitorPauseWhen = typeof pauseProbeWhen === "function" ? pauseProbeWhen : null;
@@ -350,23 +350,6 @@ export const PluginServiceClient = {
     if (!force && cachedHealth && now - cachedHealthAt < HEALTH_TTL_MS) return cachedHealth;
     const service = serviceForPlatform();
     if (!service) {
-      if (Platform.isVidaa()) {
-        cachedHealth = {
-          returnValue: true,
-          status: "vidaa",
-          protocolVersion: PLUGIN_PROTOCOL_VERSION,
-          serviceVersion: 1,
-          runtimeVersion: "1.0.0",
-          quickjsVersion: "2024-01-13",
-          workerSupport: true,
-          maxConcurrency: 4,
-          memoryTier: "modern",
-          jsPluginCapability: true,
-          networkBoundary: true
-        };
-        cachedHealthAt = now;
-        return cachedHealth;
-      }
       cachedHealth = {
         returnValue: globalThis.__NUVIO_ALLOW_BROWSER_PLUGIN_RUNTIME__ === true,
         status:
@@ -405,39 +388,6 @@ export const PluginServiceClient = {
     return assertCompatibleHealth(health);
   },
 
-  startLifecycleMonitor() {
-    if (!Platform.isTizen() || !areTizenPluginsSupported()) {
-      return Promise.resolve({ status: "skipped" });
-    }
-    if (lifecycleMonitorStartPromise) {
-      return lifecycleMonitorStartPromise;
-    }
-    if (lifecycleMonitorTimer) {
-      return Promise.resolve({ status: "running" });
-    }
-    if (!lifecycleMonitorStartPromise) {
-      // Start supervising before the first health check. If a cold TV boot
-      // misses the initial startup window, later ticks must still retry while
-      // the UI continues booting independently.
-      ensureLifecycleMonitorRunning();
-      const generation = lifecycleMonitorGeneration;
-      lifecycleMonitorStartPromise = (async () => {
-        // The platform start call is only an acknowledgement. The initial
-        // health check is intentionally asynchronous for the optional service;
-        // callers may await this promise when they explicitly need readiness.
-        const health = await this.ensureReady({ force: true });
-        if (generation !== lifecycleMonitorGeneration) {
-          return { status: "stopped", health };
-        }
-        resetLifecycleRecoveryState();
-        return { status: "running", health };
-      })().finally(() => {
-        lifecycleMonitorStartPromise = null;
-      });
-    }
-    return lifecycleMonitorStartPromise;
-  },
-
   checkLifecycleNow() {
     if (!Platform.isTizen() || !areTizenPluginsSupported()) {
       return Promise.resolve({ status: "skipped" });
@@ -473,8 +423,8 @@ export const PluginServiceClient = {
         throw new Error(TIZEN_PLUGIN_UNSUPPORTED_DETAIL);
       }
       ensureLifecycleMonitorRunning();
-      if (Platform.isBrowser() || Platform.isVidaa()) {
-        if (Platform.isBrowser() && globalThis.__NUVIO_ALLOW_BROWSER_PLUGIN_RUNTIME__ !== true)
+      if (Platform.isBrowser()) {
+        if (globalThis.__NUVIO_ALLOW_BROWSER_PLUGIN_RUNTIME__ !== true)
           throw new Error("Plugin execution is TV-only");
         const result = await directBrowserFetch(request);
         if (!result.ok || result.truncated || result.returnValue === false) {

@@ -21,8 +21,8 @@ import * as session from "./session.mjs";
 const USAGE = `nuvio vidaa-tile — put Nuvio on a Hisense VIDAA TV as a launcher tile
 
 Usage:
-  npm run vidaa:tile                     start the local dashboard
-  npm run vidaa:tile -- <command> [opts]
+  node tools/vidaa-tile/cli.mjs          start the local dashboard
+  node tools/vidaa-tile/cli.mjs <command> [opts]
 
 Commands:
   discover                               find VIDAA TVs on the network

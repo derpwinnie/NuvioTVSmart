@@ -1,6 +1,6 @@
 .collections-shell {
   width: 100vw;
-  height: 100vh;
+  height: var(--app-screen-height, 100vh);
   background: var(--bg-color);
   color: var(--text-color);
 }
@@ -91,16 +91,11 @@
   font-weight: 700;
 }
 
-.collections-card-subtitle,
-.collections-card-pinned {
+.collections-card-subtitle {
   margin: 8px 0 0;
   font-size: 22px;
   line-height: 30px;
   color: var(--text-secondary);
-}
-
-.collections-card-pinned {
-  color: var(--secondary-color);
 }
 
 .collections-card-actions {
@@ -153,7 +148,6 @@
   flex-direction: column;
   gap: 16px;
   margin-top: 32px;
-  max-width: 1400px;
 }
 
 .collections-form-row {
@@ -323,8 +317,8 @@
 }
 
 .collections-dialog {
-  width: 54vw;
-  max-width: 1040px;
+  width: min(45.73vw, 878px);
+  max-width: 878px;
   padding: 40px;
   border-radius: 32px;
   border: 2px solid #333333;

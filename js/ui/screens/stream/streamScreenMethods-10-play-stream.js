@@ -1,5 +1,14 @@
-import { activeStreamLinkProfile } from "../../../data/local/streamLinkCacheStore.js";
-/* eslint-disable no-unused-vars */
+import { USENET_UNAVAILABLE_BADGE } from "../../../core/usenet/usenetRelease.js";
+import { StreamLinkCacheStore, activeStreamLinkProfile } from "../../../data/local/streamLinkCacheStore.js";
+import { SimklAuthService } from "../../../data/repository/simklAuthService.js";
+import { SimklSyncService } from "../../../data/repository/simklSyncService.js";
+import { SimklRewatchConsent } from "../../../data/repository/simklRewatchConsent.js";
+import {
+  activeRewatchSessionId,
+  isSimklRewatchPlanEligible,
+  shouldAskToStartSimklRewatch
+} from "../../../data/repository/simklRewatchMode.js";
+import { SimklRewatchMode, TraktSettingsStore } from "../../../data/local/traktSettingsStore.js";
 import * as internals from "./streamScreen.js";
 
 export function createStreamScreenMethods10() {
@@ -12,31 +21,263 @@ export function createStreamScreenMethods10() {
     clamp,
     getDpadDirection,
     isBackEvent,
-    normalizeType
+    normalizeType,
+    DirectDebridResolver,
+    UsenetResolver,
+    WebOsEngineFsResolver,
+    TizenStreamingServerResolver,
+    TorrentSettingsStore,
+    NuvioDialog,
+    t
   } = internals;
 
   return {
+    shouldAskP2pConsent(stream = {}) {
+      if (!DirectDebridResolver.isTorrentStream(stream)) {
+        return false;
+      }
+      if (TorrentSettingsStore.get().p2pEnabled) {
+        return false;
+      }
+      const resolveContext = {
+        season: this.params?.season == null ? null : Number(this.params.season),
+        episode: this.params?.episode == null ? null : Number(this.params.episode)
+      };
+      if (DirectDebridResolver.canResolveStream(stream, resolveContext)) {
+        return false;
+      }
+      return Boolean(WebOsEngineFsResolver.supportsP2p() || TizenStreamingServerResolver.supportsP2p());
+    },
+    openP2pConsentDialog(streamId, options = {}) {
+      if (this.p2pConsentDialog) {
+        return;
+      }
+      this.pendingP2pPlay = { streamId, options: { ...options } };
+      let bodyEl = null;
+      const dialog = new NuvioDialog({
+        title: t("p2p_consent_title", {}, "P2P Streaming"),
+        widthVw: 54.2,
+        usePlatformDefaultWidth: false,
+        panelClassName: "stream-p2p-consent-panel",
+        actionsClassName: "stream-p2p-consent-actions",
+        suppressEnterUntilKeyUp: true,
+        content: () => {
+          bodyEl = document.createElement("div");
+          bodyEl.className = "stream-p2p-consent-body";
+          bodyEl.textContent = t("p2p_consent_body");
+          return bodyEl;
+        },
+        onKey: (key) => {
+          if (!bodyEl || (!key.isUp && !key.isDown)) {
+            return false;
+          }
+          const maxScroll = Math.max(0, bodyEl.scrollHeight - bodyEl.clientHeight);
+          if (!maxScroll) {
+            return false;
+          }
+          const nextScroll = Math.max(0, Math.min(maxScroll, bodyEl.scrollTop + (key.isDown ? 100 : -100)));
+          if (nextScroll === bodyEl.scrollTop) {
+            return false;
+          }
+          bodyEl.scrollTop = nextScroll;
+          return true;
+        },
+        buttons: [
+          {
+            key: "cancel",
+            label: t("p2p_consent_cancel", {}, "Cancel"),
+            onAction: () => this.finishP2pConsent(false)
+          },
+          {
+            key: "enable",
+            label: t("p2p_consent_enable", {}, "Enable P2P"),
+            onAction: () => this.finishP2pConsent(true)
+          }
+        ],
+        onDismiss: () => {
+          this.p2pConsentDialog = null;
+          this.pendingP2pPlay = null;
+          this.revealStreamPickerFromAutoPlay();
+        }
+      });
+      this.p2pConsentDialog = dialog;
+      dialog.mount(document.body);
+    },
+    finishP2pConsent(enable) {
+      const pending = this.pendingP2pPlay;
+      if (!pending) {
+        return;
+      }
+      this.pendingP2pPlay = null;
+      const dialog = this.p2pConsentDialog;
+      this.p2pConsentDialog = null;
+      dialog?.destroy();
+      if (enable) {
+        TorrentSettingsStore.setP2pEnabled(true);
+        void this.playStream(pending.streamId, pending.options);
+        return;
+      }
+      this.revealStreamPickerFromAutoPlay();
+    },
+    async prepareSimklRewatchPrompt(progressPercent = 0) {
+      if (!SimklAuthService.isAuthenticated()) return;
+      const mode = TraktSettingsStore.get()?.simklRewatchMode || SimklRewatchMode.OFF;
+      if (mode !== SimklRewatchMode.SEMI_AUTOMATIC) return;
+      const accountType = SimklAuthService.getCurrentAuthState().accountType;
+      if (!isSimklRewatchPlanEligible(accountType)) return;
+      const itemType = normalizeType(this.params?.itemType || "movie");
+      const isSeries = ["series", "tv", "anime"].includes(String(itemType || "").toLowerCase());
+      const season = isSeries && this.params?.season != null ? Number(this.params.season) : null;
+      const episode = isSeries && this.params?.episode != null ? Number(this.params.episode) : null;
+      const item = {
+        itemId: String(this.params?.itemId || this.params?.imdbId || "").trim(),
+        imdbId: this.params?.imdbId || this.params?.imdb_id || null,
+        tmdbId: this.params?.tmdbId ?? this.params?.tmdb_id ?? null,
+        traktId: this.params?.traktId ?? this.params?.trakt_id ?? null,
+        contentType: isSeries ? "series" : "movie",
+        itemType,
+        title: String(this.params?.itemTitle || this.params?.title || ""),
+        year: Number(this.params?.year ?? this.params?.releaseYear ?? 0) || null,
+        season,
+        episode
+      };
+      const snapshot = SimklSyncService.getSnapshot();
+      const entry = SimklSyncService.findEntry(snapshot, item);
+      const ids = SimklSyncService.externalIds(item, entry);
+      const mediaRef = {
+        contentId: String(item.itemId || item.imdbId || ""),
+        imdbId: item.imdbId || ids.imdb || null,
+        tmdbId: item.tmdbId ?? ids.tmdb ?? null,
+        ids,
+        contentType: item.contentType,
+        title: item.title,
+        episode: isSeries && episode != null ? { season, number: episode } : null
+      };
+      const runningSessionId = activeRewatchSessionId(snapshot.rewatchSessions || [], mediaRef, snapshot.entries || []);
+      if (runningSessionId != null) {
+        SimklRewatchConsent.releaseGrant(mediaRef);
+        return;
+      }
+      const priorWatch = SimklSyncService.priorWatchForMark(snapshot, item);
+      if (
+        !shouldAskToStartSimklRewatch({
+          mode,
+          accountType,
+          priorWatch,
+          nowEpochMs: Date.now(),
+          progressPercent: Number(progressPercent) || 0
+        })
+      ) {
+        return;
+      }
+      if (!SimklRewatchConsent.ask(mediaRef)) return;
+      await this.showSimklRewatchPrompt();
+    },
+    showSimklRewatchPrompt() {
+      return new Promise((resolve) => {
+        let settled = false;
+        let unsubscribe = () => {};
+        let dialog = null;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          unsubscribe();
+          dialog?.destroy?.();
+          this.simklRewatchPromptDialog = null;
+          this.cancelSimklRewatchPrompt = null;
+          resolve();
+        };
+        unsubscribe = SimklRewatchConsent.subscribe((question) => {
+          if (!question) finish();
+        });
+        dialog = new NuvioDialog({
+          title: t("rewatch_prompt_title", {}, "You already finished this title."),
+          subtitle: t("rewatch_prompt_subtitle", {}, "Start a rewatch session on Simkl?"),
+          widthVw: 54.2,
+          usePlatformDefaultWidth: false,
+          initialFocusIndex: 1,
+          suppressEnterUntilKeyUp: true,
+          buttons: [
+            {
+              key: "decline",
+              label: t("rewatch_prompt_dismiss", {}, "No"),
+              onAction: () => SimklRewatchConsent.decline()
+            },
+            {
+              key: "grant",
+              label: t("rewatch_prompt_confirm", {}, "Yes"),
+              onAction: () => SimklRewatchConsent.grant()
+            }
+          ],
+          onDismiss: () => SimklRewatchConsent.dismiss()
+        });
+        this.simklRewatchPromptDialog = dialog;
+        this.cancelSimklRewatchPrompt = () => {
+          if (!settled) {
+            SimklRewatchConsent.dismiss();
+            finish();
+          }
+        };
+        dialog.mount(document.body);
+      });
+    },
     async playStream(streamId, { cachedLink = null, autoSelected = false } = {}) {
       const loadToken = this.loadToken;
       const profileId = activeStreamLinkProfile();
-      this.cancelAutoPlayCountdown();
       this.cancelAutoPlaySelectionWait();
       const filtered = this.getFilteredStreams();
-      const selected = filtered.find((stream) => stream.id === streamId) || filtered[0];
+      let selected = filtered.find((stream) => stream.id === streamId) || filtered[0];
       if (!selected) {
+        if (autoSelected) {
+          this.revealStreamPickerFromAutoPlay();
+        }
         return;
       }
-      streamRepository.setLocalPluginSearchPaused(true);
-      const playerStreamCandidates = this.getFilteredStreams();
-      const itemType = normalizeType(this.params?.itemType);
-      const playerEpisodes =
-        itemType === "series" || itemType === "tv" ? (Array.isArray(this.params?.episodes) ? this.params.episodes : null) : [];
+      if (this.shouldAskP2pConsent(selected)) {
+        this.openP2pConsentDialog(streamId, { cachedLink, autoSelected });
+        return;
+      }
       const startFromBeginning = Boolean(this.params?.startFromBeginning);
       const routeResumeProgress = {
         positionMs: Number(this.params?.resumePositionMs || 0) || 0,
         progressPercent: this.params?.resumeProgressPercent,
         durationMs: Number(this.params?.resumeDurationMs || 0) || 0
       };
+      await this.prepareSimklRewatchPrompt(
+        !startFromBeginning && Number(routeResumeProgress.progressPercent) > 0 ? Number(routeResumeProgress.progressPercent) : 0
+      );
+      if (loadToken !== this.loadToken || Router.getCurrent() !== "stream" || profileId !== activeStreamLinkProfile()) return;
+      if (UsenetResolver?.canResolveStream?.(selected)) {
+        const resolvedUsenet = await UsenetResolver?.resolve?.(selected, {
+          season: this.params?.season ?? null,
+          episode: this.params?.episode ?? null
+        });
+        if (loadToken !== this.loadToken || Router.getCurrent() !== "stream" || profileId !== activeStreamLinkProfile()) return;
+        if (resolvedUsenet?.status !== "success" || !resolvedUsenet.stream?.url) {
+          this.showStreamToast?.(resolvedUsenet?.detail || t("usenet_playback_failed", {}, "Could not start this Usenet stream."));
+          if (resolvedUsenet?.unavailable) {
+            const badges = (selected.badges || selected.raw?.badges || []).filter((badge) => badge?.name !== "AVAILABLE");
+            this.replaceStreamInList(selected.id, { badges: [USENET_UNAVAILABLE_BADGE, ...badges] });
+            this.requestRender({ delayMs: 0 });
+          }
+          if (autoSelected) {
+            this.revealStreamPickerFromAutoPlay();
+          }
+          if (cachedLink) {
+            // The remembered release was the whole list: search the sources as usual.
+            StreamLinkCacheStore.remove(this.params || {}, profileId);
+            void this.loadStreams({ forceRefresh: false });
+          }
+          return;
+        }
+        selected = { ...selected, ...resolvedUsenet.stream };
+        this.replaceStreamInList(selected.id, selected);
+      }
+      streamRepository.setLocalPluginSearchPaused(true);
+      const playerStreamCandidates = this.getFilteredStreams();
+      const itemType = normalizeType(this.params?.itemType);
+      const playerEpisodes =
+        itemType === "series" || itemType === "tv" ? (Array.isArray(this.params?.episodes) ? this.params.episodes : null) : [];
       const hasRouteResume = !startFromBeginning && isWatchProgressInProgress(routeResumeProgress);
       let resumePositionMs = hasRouteResume ? routeResumeProgress.positionMs : 0;
       let resumeProgressPercent = hasRouteResume ? routeResumeProgress.progressPercent : null;
@@ -60,64 +301,71 @@ export function createStreamScreenMethods10() {
       }
 
       if (loadToken !== this.loadToken || Router.getCurrent() !== "stream" || profileId !== activeStreamLinkProfile()) return;
-      Router.navigate("player", {
-        streamUrl: selected.url || selected.externalUrl || null,
-        itemId: this.params?.itemId || null,
-        itemType: itemType || "movie",
-        imdbId: this.params?.imdbId || null,
-        tmdbId: this.params?.tmdbId || this.params?.tmdb_id || null,
-        traktId: this.params?.traktId || this.params?.trakt_id || null,
-        contentLanguage:
-          cachedLink?.contentLanguage ||
-          this.params?.contentLanguage ||
-          this.params?.originalLanguage ||
-          this.params?.original_language ||
-          null,
-        videoId: this.params?.videoId || null,
-        resumePositionMs,
-        resumeProgressPercent,
-        resumeDurationMs,
-        startFromBeginning,
-        episodeLabel: this.params?.season && this.params?.episode ? `S${this.params.season}E${this.params.episode}` : null,
-        playerTitle: this.params?.itemTitle || this.params?.playerTitle || "Untitled",
-        playerSubtitle: this.params?.episodeTitle || this.params?.playerSubtitle || "",
-        playerEpisodeTitle: this.params?.episodeTitle || "",
-        playerReleaseYear: cachedLink?.year || this.params?.year || "",
-        playerBackdropUrl: this.getBackdropUrl() || null,
-        playerLogoUrl: this.params?.logo || null,
-        parentalWarnings: this.params?.parentalWarnings || null,
-        parentalGuide: this.params?.parentalGuide || null,
-        season: this.params?.season == null ? null : Number(this.params.season),
-        episode: this.params?.episode == null ? null : Number(this.params.episode),
-        episodes: playerEpisodes,
-        streamCandidates: playerStreamCandidates,
-        preferredStreamId: selected.id,
-        playbackSourceContext: selected.streamOrigin || {
-          addonId: selected.addonId || "",
-          addonBaseUrl: selected.addonBaseUrl || "",
-          addonName: selected.addonName || "",
-          addonOrderIndex: Number.isFinite(Number(selected.addonOrderIndex)) ? Number(selected.addonOrderIndex) : null,
-          sourceProviderId: selected.sourceProviderId || "",
-          sourceIds: Array.isArray(selected.sources) ? selected.sources : [],
-          selectedStreamId: selected.id || ""
+      // Android auto-play navigates with popUpTo(Stream, inclusive = true): the
+      // source list leaves the back stack, so Back from the player reaches the
+      // screen playback started from rather than the source screen.
+      const playerNavigationOptions = autoSelected ? { dropCurrentRoute: true, replaceHistory: true } : undefined;
+      Router.navigate(
+        "player",
+        {
+          streamUrl: selected.url || selected.externalUrl || null,
+          itemId: this.params?.itemId || null,
+          itemType: itemType || "movie",
+          imdbId: this.params?.imdbId || null,
+          tmdbId: this.params?.tmdbId || this.params?.tmdb_id || null,
+          traktId: this.params?.traktId || this.params?.trakt_id || null,
+          contentLanguage:
+            cachedLink?.contentLanguage ||
+            this.params?.contentLanguage ||
+            this.params?.originalLanguage ||
+            this.params?.original_language ||
+            null,
+          videoId: this.params?.videoId || null,
+          resumePositionMs,
+          resumeProgressPercent,
+          resumeDurationMs,
+          startFromBeginning,
+          episodeLabel: this.params?.season && this.params?.episode ? `S${this.params.season}E${this.params.episode}` : null,
+          playerTitle: this.params?.itemTitle || this.params?.playerTitle || "Untitled",
+          playerSubtitle: this.params?.episodeTitle || this.params?.playerSubtitle || "",
+          playerEpisodeTitle: this.params?.episodeTitle || "",
+          playerReleaseYear: cachedLink?.year || this.params?.year || this.params?.playerReleaseYear || "",
+          playerBackdropUrl: this.getBackdropUrl() || null,
+          playerLogoUrl: this.params?.logo || null,
+          parentalWarnings: this.params?.parentalWarnings || null,
+          parentalGuide: this.params?.parentalGuide || null,
+          season: this.params?.season == null ? null : Number(this.params.season),
+          episode: this.params?.episode == null ? null : Number(this.params.episode),
+          episodes: playerEpisodes,
+          streamCandidates: playerStreamCandidates,
+          preferredStreamId: selected.id,
+          playbackSourceContext: selected.streamOrigin || {
+            addonId: selected.addonId || "",
+            addonBaseUrl: selected.addonBaseUrl || "",
+            addonName: selected.addonName || "",
+            addonOrderIndex: Number.isFinite(Number(selected.addonOrderIndex)) ? Number(selected.addonOrderIndex) : null,
+            sourceProviderId: selected.sourceProviderId || "",
+            sourceIds: Array.isArray(selected.sources) ? selected.sources : [],
+            selectedStreamId: selected.id || ""
+          },
+          returnToStreamOnBack: !autoSelected,
+          fromLinkCache: Boolean(cachedLink),
+          // Android autoPlayNav: picked by auto source selection, so it may fall back.
+          autoPlayNav: Boolean(autoSelected),
+          streamRouteParams: this.params ? { ...this.params } : null,
+          fromDetailRoute: Boolean(this.params?.fromDetailRoute),
+          nextEpisodeVideoId: this.params?.nextEpisodeVideoId || null,
+          nextEpisodeLabel: this.params?.nextEpisodeLabel || null,
+          nextEpisodeSeason: this.params?.nextEpisodeSeason ?? null,
+          nextEpisodeEpisode: this.params?.nextEpisodeEpisode ?? null,
+          nextEpisodeTitle: this.params?.nextEpisodeTitle || "",
+          nextEpisodeReleased: this.params?.nextEpisodeReleased || "",
+          nextEpisodeMetadataResolved: this.params?.nextEpisodeMetadataResolved ?? null
         },
-        returnToStreamOnBack: true,
-        fromLinkCache: Boolean(cachedLink),
-        // Android autoPlayNav: picked by auto source selection, so it may fall back.
-        autoPlayNav: Boolean(autoSelected),
-        streamRouteParams: this.params ? { ...this.params } : null,
-        fromDetailRoute: Boolean(this.params?.fromDetailRoute),
-        nextEpisodeVideoId: this.params?.nextEpisodeVideoId || null,
-        nextEpisodeLabel: this.params?.nextEpisodeLabel || null,
-        nextEpisodeSeason: this.params?.nextEpisodeSeason ?? null,
-        nextEpisodeEpisode: this.params?.nextEpisodeEpisode ?? null,
-        nextEpisodeTitle: this.params?.nextEpisodeTitle || "",
-        nextEpisodeReleased: this.params?.nextEpisodeReleased || "",
-        nextEpisodeMetadataResolved: this.params?.nextEpisodeMetadataResolved ?? null
-      });
+        playerNavigationOptions
+      );
     },
     refreshStreams() {
-      this.cancelAutoPlayCountdown();
       this.streamVirtualFocusReset = true;
       void this.loadStreams({ forceRefresh: true });
       this.render();
@@ -176,22 +424,16 @@ export function createStreamScreenMethods10() {
       return false;
     },
     onKeyDown(event) {
-      // Any key during the auto-play countdown hands control back to the user.
-      // Back just cancels and stays on the picker; other keys cancel and then do
-      // their normal thing (OK on the highlighted stream plays it right away).
-      if (this.autoPlayCountdown) {
-        this.cancelAutoPlayCountdown();
-        if (isBackEvent(event)) {
-          event?.preventDefault?.();
-          return;
-        }
-      }
-
       if (isBackEvent(event)) {
         event?.preventDefault?.();
         if (!this.navigateBackFromStream()) {
           Router.back();
         }
+        return;
+      }
+
+      if (this.directAutoPlayOverlayActive || this.autoResumeUiActive) {
+        event?.preventDefault?.();
         return;
       }
 

@@ -95,11 +95,13 @@ function setup(results) {
     document: { createElement: (tag) => new FakeElement(tag) },
     requestAnimationFrame: (callback) => setTimeout(callback, 0),
     setTimeout,
+    canDecodeHeroBackdropBitmap: () => false,
     preloadHeroBackdrop: (src) => Promise.resolve(results[src]),
     prepareHeroImageEnter: (node, enterClass) => {
       node.classList.remove("is-visible");
       node.classList.add(enterClass);
-    }
+    },
+    restoreHeroImageTransition: () => {}
   });
   vm.runInContext(source, context);
   const wrap = new FakeElement("div");
@@ -110,7 +112,9 @@ function setup(results) {
   return { swap: context.animateHeroBackdropSwap, wrap, image };
 }
 
-const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+// The rAF steps are setTimeout callbacks in this harness, so give the queued
+// frames and the crossfade timer room to run under a loaded test runner.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 test("bitmap backdrops crossfade over the previous artwork and keep the <img> as anchor", async () => {
   const bitmapB = { width: 1920, height: 1080 };
@@ -149,10 +153,65 @@ test("a failed bitmap decode falls back to the visible <img> layer", async () =>
   });
   swap(image, "https://img/b.webp");
   await settle();
-  swap(image, "https://img/d.webp", "", 0, { transitionMode: "single-layer" });
+  swap(image, "https://img/d.webp", "", 0);
   await settle();
   assert.deepEqual(wrap.children, [image]);
   assert.equal(image.getAttribute("src"), "https://img/d.webp");
   assert.equal(image.style.props.visibility, undefined);
   assert.ok(!image.classList.has("home-hero-backdrop-transition-enter"));
+});
+
+// Tizen 4 and other TVs without the bitmap path (#2631).
+test("<img> backdrops keep the previous artwork visible under the new one", async () => {
+  const { swap, wrap, image } = setup({ "https://img/b.webp": { loaded: true, bitmap: null } });
+  swap(image, "https://img/b.webp");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const [ghost, next] = wrap.children;
+  assert.ok(ghost.classList.has(GHOST));
+  assert.equal(ghost.getAttribute("src"), "https://img/a.webp");
+  assert.equal(next, image);
+  assert.equal(image.getAttribute("src"), "https://img/b.webp");
+  await settle();
+  assert.deepEqual(wrap.children, [image], "ghost removed after the crossfade");
+});
+
+test("the hero waits for the colours around it and fades together with them", async () => {
+  const { swap, wrap, image } = setup({ "https://img/b.webp": { loaded: true, bitmap: null } });
+  let colorsReady;
+  const shown = [];
+  const artwork = {
+    load: () => new Promise((resolve) => (colorsReady = resolve)),
+    show: (url) => shown.push([url, wrap.children[0].classList.has("is-fading-out")])
+  };
+  swap(image, "https://img/b.webp", "", 0, artwork);
+  await settle();
+  assert.equal(image.getAttribute("src"), "https://img/a.webp");
+  colorsReady();
+  await settle();
+  assert.equal(image.getAttribute("src"), "https://img/b.webp");
+  assert.deepEqual(shown, [["https://img/b.webp", true]]);
+});
+
+test("the outgoing artwork is released after its fade even while the next preload is pending", async () => {
+  for (const bitmap of [null, { width: 1920, height: 1080 }]) {
+    const results = {
+      "https://img/b.webp": { loaded: true, bitmap },
+      "https://img/c.webp": { loaded: true, bitmap },
+      "https://img/d.webp": new Promise(() => {})
+    };
+    const { swap, wrap, image } = setup(results);
+    swap(image, "https://img/b.webp");
+    await settle();
+    swap(image, "https://img/c.webp", "", 30);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const ghost = wrap.children.find((node) => node.classList.has(GHOST));
+    assert.ok(ghost.classList.has("is-fading-out"), "the fade is running");
+    swap(image, "https://img/d.webp");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.ok(!wrap.children.includes(ghost), "the faded artwork is gone");
+    const visible = bitmap ? wrap.children.at(-1) : image;
+    assert.ok(visible.classList.has("is-visible"), "the current artwork stays on screen");
+    if (bitmap) assert.equal(ghost.width, 0, "the canvas memory is released");
+    else assert.equal(image.getAttribute("src"), "https://img/c.webp");
+  }
 });

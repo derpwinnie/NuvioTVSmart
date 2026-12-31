@@ -1,3 +1,4 @@
+import { hasVidaaRuntime } from "./vidaa/companion.js";
 import { Platform } from "./index.js";
 
 export const Environment = {
@@ -5,16 +6,33 @@ export const Environment = {
     return Platform.isWebOS();
   },
 
-  isTizen() {
-    return Platform.isTizen();
+  // These platforms read embedded subtitles from the file and draw them in HTML.
+  extractsEmbeddedSubtitles() {
+    return Platform.isWebOS() || Platform.getName() === "vega" || hasVidaaRuntime();
   },
 
   isVidaa() {
     return Platform.isVidaa();
   },
 
+  isVega() {
+    return Platform.getName() === "vega";
+  },
+
+  isTizen() {
+    return Platform.isTizen();
+  },
+
+  getWebOsMajorVersion() {
+    return Platform.getWebOsMajorVersion();
+  },
+
   isBrowser() {
     return Platform.isBrowser();
+  },
+
+  isTv() {
+    return Platform.isTv();
   },
 
   isBackEvent(event) {
@@ -23,11 +41,5 @@ export const Environment = {
 
   getDeviceLabel() {
     return Platform.getDeviceLabel();
-  },
-
-  // Which label glyphs the device can draw ({ emoji, flags, symbols, letters }),
-  // or null when it draws them all (only VIDAA reports this).
-  getGlyphSupport() {
-    return Platform.getCapabilities?.()?.glyphs || null;
   }
 };

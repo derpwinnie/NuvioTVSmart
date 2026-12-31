@@ -1,15 +1,16 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerController.js";
 
 export function createPlayerControllerMethods09() {
   const { Platform, logTizenAvPlayDebug, isTizenAvPlayDebugEnabled } = internals;
 
   return {
-    playWithAvPlay(url, requestHeaders = {}, _sourceType = null, playToken = null) {
+    // `requestUrl` is the playback the session belongs to when AVPlay opens a
+    // local rewrite of it (audio conversion or MKV subtitle filtering).
+    playWithAvPlay(url, requestHeaders = {}, _sourceType = null, playToken = null, requestUrl = url, mkvSession = null) {
       if (!this.canUseAvPlay()) {
         return false;
       }
-      if (!this.isPlaybackRequestActive(playToken, url)) {
+      if (!this.isPlaybackRequestActive(playToken, requestUrl)) {
         return false;
       }
 
@@ -19,9 +20,24 @@ export function createPlayerControllerMethods09() {
       }
 
       this.teardownAvPlay();
+      this.tizenMkvSession = mkvSession;
+      // A direct retry uses the same token and source. Ignore any late
+      // notifications from the discarded local session.
+      const isCurrent = () => (!mkvSession || this.tizenMkvSession === mkvSession) && this.isPlaybackRequestActive(playToken, requestUrl);
+      const retryDirect = () =>
+        mkvSession && !this.avplayPreparedHandled && this.playWithAvPlay(requestUrl, requestHeaders, _sourceType, playToken);
 
       this.avplayUrl = String(url || "");
+      if (/[^ -~]/.test(this.avplayUrl)) {
+        // Android's HTTP client percent-encodes these characters itself.
+        try {
+          this.avplayUrl = new URL(this.avplayUrl).href;
+        } catch (_) {
+          // Let AVPlay report the malformed URL.
+        }
+      }
       this.avplayReady = false;
+      this.avplayInitialBufferingStarted = false;
       this.avplayEnded = false;
       this.avplayCurrentTimeMs = 0;
       this.avplayTimelinePolledAt = 0;
@@ -40,6 +56,8 @@ export function createPlayerControllerMethods09() {
         this.configureAvPlayBuffering();
       } catch (error) {
         this.lastPlaybackErrorCode = this.mapAvPlayErrorToMediaCode([error?.name, error?.message].filter(Boolean).join(": ") || error);
+        this.cancelProxyRedirectObservation?.();
+        this.cancelProxyRedirectObservation = null;
         this.teardownAvPlay();
         this.playbackEngine = "none";
         return false;
@@ -48,7 +66,7 @@ export function createPlayerControllerMethods09() {
       try {
         avplay.setListener?.({
           onbufferingstart: () => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            if (!isCurrent()) {
               return;
             }
             if (!this.avplayBufferingStartedAt) {
@@ -56,10 +74,25 @@ export function createPlayerControllerMethods09() {
             }
             this.avplayBufferingProgress = null;
             this.avplayReady = false;
-            this.emitVideoEvent("waiting", { playbackEngine: this.playbackEngine });
+            let armedInitialBufferingBlackout = false;
+            if (!this.avplayInitialBufferingStarted && !this.avplayPreparedHandled) {
+              this.avplayInitialBufferingStarted = true;
+              this.emitVideoEvent("avplaybufferingstart", { playbackEngine: this.playbackEngine });
+              armedInitialBufferingBlackout = Boolean(this.hdrDimPaintPending);
+            }
+            if (armedInitialBufferingBlackout) {
+              setTimeout(() => {
+                if (!isCurrent() || this.avplayReady) {
+                  return;
+                }
+                this.emitVideoEvent("waiting", { playbackEngine: this.playbackEngine });
+              }, 50);
+            } else {
+              this.emitVideoEvent("waiting", { playbackEngine: this.playbackEngine });
+            }
           },
           onbufferingprogress: (percent) => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            if (!isCurrent()) {
               return;
             }
             const numericPercent = Number(percent);
@@ -77,7 +110,7 @@ export function createPlayerControllerMethods09() {
             }
           },
           onbufferingcomplete: () => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            if (!isCurrent()) {
               return;
             }
             if (this.avplayBufferingStartedAt) {
@@ -87,6 +120,19 @@ export function createPlayerControllerMethods09() {
             if (this.avplaySeekInFlight) {
               return;
             }
+            // prepareAsync() reports success before some firmware leaves IDLE,
+            // so a start-position seek requested from the prepared events is
+            // deferred a second time with no later callback to apply it. The
+            // player is READY here, which is enough to land the resume seek
+            // before the first play().
+            const deferredSeekMs = Number(this.avplayDeferredSeekMs || 0);
+            if (deferredSeekMs > 0) {
+              this.avplayDeferredSeekMs = 0;
+              if (this.seekAvPlayTo(deferredSeekMs) || !this.isUsingAvPlay()) {
+                return;
+              }
+              this.avplayDeferredSeekMs = deferredSeekMs;
+            }
             this.avplayReady = true;
             this.reapplyAvPlayPlaybackRate();
             this.retryPendingAvPlayStartupAudioTrackSelection();
@@ -94,7 +140,7 @@ export function createPlayerControllerMethods09() {
             this.emitVideoEvent("canplay", { playbackEngine: this.playbackEngine });
           },
           oncurrentplaytime: (currentTimeMs) => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            if (!isCurrent()) {
               return;
             }
             if (this.avplaySeekInFlight) {
@@ -109,27 +155,36 @@ export function createPlayerControllerMethods09() {
             this.emitVideoEvent("timeupdate", { playbackEngine: this.playbackEngine });
           },
           onstreamcompleted: () => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            if (!isCurrent()) {
               return;
             }
             this.avplayEnded = true;
             this.isPlaying = false;
-            this.syncWebOsPlaybackKeepAwake();
+            this.syncPlaybackKeepAwake();
             this.stopAvPlayTickTimer();
+            const lastPositionMs = Number(this.avplayCurrentTimeMs || 0);
             this.refreshAvPlayTimeline();
+            // Some firmware resets the native clock before reporting the end.
+            this.avplayCurrentTimeMs = Math.max(Number(this.avplayCurrentTimeMs || 0), lastPositionMs);
             const completedDurationMs = Number(this.avplayDurationMs || 0);
-            if (Number.isFinite(completedDurationMs) && completedDurationMs > 0) {
+            if (Number.isFinite(completedDurationMs) && completedDurationMs > 0 && !this.isAvPlayEndedEarly()) {
               this.avplayCurrentTimeMs = Math.max(Number(this.avplayCurrentTimeMs || 0), completedDurationMs);
             }
             this.emitVideoEvent("ended", { playbackEngine: this.playbackEngine });
-            try {
-              avplay.stop?.();
-            } catch (_) {
-              // Ignore stream-complete stop failures.
-            }
+            this.avplayReady = false;
+            this.avplayPlaybackStarted = false;
+            this.avplayPreparedHandled = false;
+            this.cancelProxyRedirectObservation?.();
+            this.cancelProxyRedirectObservation = null;
+            // Close the native session on completion so the TV leaves HDR while
+            // post-play is shown; the final frame is not retained without
+            // setVideoStillMode().
+            this.closeNativeAvPlaySession(avplay, { clearListener: false });
           },
           onsubtitlechange: (duration, subtitles, type, attributes) => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            // A cue sent during a seek is stale or belongs to the text track
+            // selected only for that seek.
+            if (this.avplaySeekInFlight || !isCurrent()) {
               return;
             }
             const diagnosticSelectionAt = Number(this.avplaySubtitleDiagnosticCallbackPendingAt || 0);
@@ -163,22 +218,35 @@ export function createPlayerControllerMethods09() {
             });
           },
           onerror: (errorValue) => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            if (!isCurrent()) {
               return;
             }
+            if (retryDirect()) return;
             const avplayErrorDetail = this.getLastAvPlayErrorDiagnostic();
             const avplaySnapshot = this.getAvPlayDiagnosticSnapshot();
             this.clearAvPlaySeekTimeout();
             if (this.avplaySeekInFlight) {
               this.avplaySeekInFlight = false;
+              this.avplayPauseAfterSeek = false;
               this.avplaySeekRequestToken = Number(this.avplaySeekRequestToken || 0) + 1;
             }
             this.avplayReady = false;
+            this.avplayStartAfterHdrDimPaint = null;
             this.isPlaying = false;
-            this.syncWebOsPlaybackKeepAwake();
+            this.syncPlaybackKeepAwake();
             this.avplayBufferingStartedAt = 0;
             this.lastPlaybackErrorCode = this.mapAvPlayErrorToMediaCode(errorValue);
             this.stopAvPlayTickTimer();
+            // A startup error can precede a successful play on Samsung
+            // firmware (see startPreparedAvPlayPlayback); closing there would
+            // destroy the session the startup flow is still waiting for.
+            if (this.avplayPlaybackStarted) {
+              this.avplayPlaybackStarted = false;
+              this.avplayPreparedHandled = false;
+              this.cancelProxyRedirectObservation?.();
+              this.cancelProxyRedirectObservation = null;
+              this.closeNativeAvPlaySession(avplay, { clearListener: false });
+            }
             this.emitVideoEvent("error", {
               playbackEngine: this.playbackEngine,
               mediaErrorCode: this.lastPlaybackErrorCode,
@@ -188,7 +256,7 @@ export function createPlayerControllerMethods09() {
             });
           },
           onerrormsg: (errorType, errorMessage) => {
-            if (!this.isPlaybackRequestActive(playToken, url)) {
+            if (!isCurrent()) {
               return;
             }
             const detail = this.normalizeAvPlayErrorDiagnostic(errorType, errorMessage);
@@ -206,19 +274,42 @@ export function createPlayerControllerMethods09() {
       // configuring the display and starting prepareAsync.
       this.setAvPlayDisplayRect();
 
+      // Some firmware reaches READY without ever calling prepareAsync's success
+      // callback (Tizen 6 logs show state READY, time 0 and no playback start),
+      // so the state is polled once prepareAsync has been issued and the same
+      // handler runs from whichever arrives first.
+      this.avplayPreparedHandled = false;
+      // AVPlay is a single native session: when the native URL is still the one
+      // being prepared, a superseded play token must not drop the only signal
+      // that the file is ready, or nothing ever starts.
+      const belongsToNativeSession = () =>
+        !mkvSession && Boolean(this.avplayActive) && String(this.avplayUrl || "") === String(url || "").trim();
       const onPrepared = () => {
-        if (!this.isUsingAvPlay() || !this.isPlaybackRequestActive(playToken, url)) {
+        if (!this.isUsingAvPlay() || (!isCurrent() && !belongsToNativeSession())) {
           return;
         }
+        if (this.avplayPreparedHandled) {
+          return;
+        }
+        this.avplayPreparedHandled = true;
         this.avplayReady = true;
         this.avplayEnded = false;
-        this.reapplyTizenAvPlayDisplayRect();
-        this.refreshAvPlayTimeline();
-        this.syncAvPlayTrackInfo({ force: true });
-        this.emitVideoEvent("loadedmetadata", { playbackEngine: this.playbackEngine });
-        this.emitVideoEvent("loadeddata", { playbackEngine: this.playbackEngine });
-        this.emitVideoEvent("canplay", { playbackEngine: this.playbackEngine });
-        this.emitVideoEvent("avplaytrackschanged", { playbackEngine: this.playbackEngine });
+        // The handlers below can release the startup gate, which starts playback.
+        // On slow TVs they run for seconds, and the sound would play behind the
+        // loading screen, so the start waits until they are done (#472).
+        this.avplayPreparedHandlersRunning = true;
+        try {
+          this.emitVideoEvent("avplayprepared", { playbackEngine: this.playbackEngine });
+          this.reapplyTizenAvPlayDisplayRect();
+          this.refreshAvPlayTimeline();
+          this.syncAvPlayTrackInfo({ force: true });
+          this.emitVideoEvent("loadedmetadata", { playbackEngine: this.playbackEngine });
+          this.emitVideoEvent("loadeddata", { playbackEngine: this.playbackEngine });
+          this.emitVideoEvent("canplay", { playbackEngine: this.playbackEngine });
+          this.emitAvPlayTracksChanged();
+        } finally {
+          this.avplayPreparedHandlersRunning = false;
+        }
         // Apply a seek that was requested while prepareAsync() was running
         // (normally the resume position). AVPlay is READY now, where seekTo()
         // is valid; the playback start below waits for it to settle.
@@ -235,14 +326,17 @@ export function createPlayerControllerMethods09() {
       };
 
       const onPrepareError = (errorValue) => {
-        if (!this.isPlaybackRequestActive(playToken, url)) {
+        if (!isCurrent()) {
           return;
         }
+        if (retryDirect()) return;
         const avplayErrorDetail = this.getLastAvPlayErrorDiagnostic();
         const avplaySnapshot = this.getAvPlayDiagnosticSnapshot();
         this.lastPlaybackErrorCode = this.mapAvPlayErrorToMediaCode(errorValue);
         this.isPlaying = false;
-        this.syncWebOsPlaybackKeepAwake();
+        this.syncPlaybackKeepAwake();
+        this.cancelProxyRedirectObservation?.();
+        this.cancelProxyRedirectObservation = null;
         this.teardownAvPlay();
         this.playbackEngine = "none";
         this.emitVideoEvent("error", {
@@ -254,9 +348,31 @@ export function createPlayerControllerMethods09() {
         });
       };
 
+      const pollPreparedState = ({ deadline = Date.now() + 20000 } = {}) => {
+        this.clearAvPlayPreparedPoll();
+        const tick = () => {
+          if (this.avplayPreparedHandled || !this.isUsingAvPlay()) {
+            return;
+          }
+          if (!isCurrent() && !belongsToNativeSession()) {
+            return;
+          }
+          if (String(this.getAvPlayState?.() || "").toUpperCase() === "READY") {
+            onPrepared();
+            return;
+          }
+          if (Date.now() >= deadline) {
+            return;
+          }
+          this.avplayPreparedPollTimer = setTimeout(tick, 400);
+        };
+        this.avplayPreparedPollTimer = setTimeout(tick, 400);
+      };
+
       try {
         if (typeof avplay.prepareAsync === "function") {
           avplay.prepareAsync(onPrepared, onPrepareError);
+          if (!mkvSession || this.tizenMkvSession === mkvSession) pollPreparedState();
         } else if (typeof avplay.prepare === "function") {
           avplay.prepare();
           onPrepared();

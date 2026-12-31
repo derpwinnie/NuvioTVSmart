@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  canUseModernTvArtworkBounding,
   getArtworkCacheLimit,
   getArtworkEvictIdleMs,
   getArtworkEvictMarginPx,
@@ -27,8 +28,11 @@ test("constrained and legacy TV generations keep today's aggressive release", ()
     assert.equal(isModernTvProfile(profile), false);
     assert.equal(getArtworkEvictIdleMs(profile), 0);
     assert.equal(getArtworkEvictMarginPx(profile), 1600);
-    // Short enough to drop the paused iframe right after the focus frame.
-    assert.equal(getTrailerCleanupDelayMs(profile), 80);
+    // Removing the paused iframe waits for focus to rest, up to a fixed limit.
+    assert.equal(getTrailerCleanupDelayMs(profile), 300);
+    assert.equal(getTrailerCleanupDelayMs(profile, 300, 120), 180);
+    assert.equal(getTrailerCleanupDelayMs(profile, 300, 300), 0);
+    assert.equal(getTrailerCleanupDelayMs(profile, 900, 0), 0);
     assert.equal(getTrailerMountGraceMs(profile), 0);
   }
 });
@@ -54,4 +58,36 @@ test("only constrained sets wait for focus to rest before enriching the hero", (
   assert.equal(getHeroEnrichDwellMs({ isTvRuntime: true, isPerformanceConstrained: true }), 500);
   assert.equal(getHeroEnrichDwellMs({ isTvRuntime: true, isPerformanceConstrained: false }), 0);
   assert.equal(getHeroEnrichDwellMs(null), 0);
+});
+
+test("modern >=2 GB TVs keep bounded artwork rescaling even when measured slow", () => {
+  assert.equal(canUseModernTvArtworkBounding(modern, 2), true);
+  assert.equal(
+    canUseModernTvArtworkBounding(
+      {
+        isTvRuntime: true,
+        isLegacyTvRuntime: false,
+        isPerformanceConstrained: true,
+        isMeasuredSlow: true
+      },
+      2
+    ),
+    true
+  );
+  assert.equal(
+    canUseModernTvArtworkBounding(
+      {
+        isTvRuntime: true,
+        isLegacyTvRuntime: false,
+        isPerformanceConstrained: true,
+        isMeasuredSlow: true
+      },
+      1
+    ),
+    false
+  );
+  assert.equal(canUseModernTvArtworkBounding(constrained, 4), false);
+  assert.equal(canUseModernTvArtworkBounding(legacyOnly, 4), false);
+  assert.equal(canUseModernTvArtworkBounding(browser, 4), false);
+  assert.equal(canUseModernTvArtworkBounding(null, 4), false);
 });

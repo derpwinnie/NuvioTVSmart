@@ -1,4 +1,4 @@
-/* eslint-disable no-unused-vars */
+import { hasVidaaRuntime } from "../../platform/vidaa/companion.js";
 import * as internals from "./playerController.js";
 
 export function createPlayerControllerMethods16() {
@@ -6,6 +6,15 @@ export function createPlayerControllerMethods16() {
 
   return {
     setWebOsEmbeddedSubtitleTrack(trackIndex, selectedTrackIndex = trackIndex) {
+      if (this.video?.loadNativeSource || hasVidaaRuntime()) {
+        // The page draws embedded subtitles. Vega never draws them itself; VIDAA would,
+        // in its own style, so its tracks are switched off.
+        if (hasVidaaRuntime()) {
+          for (const track of this.video?.textTracks || []) track.mode = "disabled";
+        }
+        this.selectedWebOsEmbeddedSubtitleTrackIndex = Number(trackIndex) < 0 ? -1 : Number(selectedTrackIndex);
+        return true;
+      }
       if (!Platform.isWebOS() || !this.video || !this.isUsingNativePlayback()) {
         return false;
       }
@@ -84,6 +93,29 @@ export function createPlayerControllerMethods16() {
       if (!this.video) {
         return;
       }
+      const handlePlayRejection = (error) => {
+        if (playToken !== null && playToken !== this.playRequestToken) {
+          return null;
+        }
+        if (this.isExpectedPlayInterruption(error)) {
+          return null;
+        }
+        if (typeof onRejected === "function") {
+          try {
+            const handled = onRejected(error);
+            if (handled) {
+              return null;
+            }
+          } catch (_) {
+            // Ignore rejection handler failures and continue to warning output.
+          }
+        }
+        this.isPlaying = false;
+        this.stopProgressSaving();
+        this.syncPlaybackKeepAwake?.();
+        console.warn(warningLabel, error);
+        return null;
+      };
       Promise.resolve()
         .then(() => beforePlay?.())
         .then(() => {
@@ -91,39 +123,34 @@ export function createPlayerControllerMethods16() {
             return null;
           }
           this.applyStartupAudioGateToVideo();
-          const playPromise = this.video.play();
-          return this.handleNativePlayStartedUnderStartupGate(playPromise);
-        })
-        .then((playPromise) => {
-          if (!playPromise || typeof playPromise.catch !== "function") {
-            return null;
-          }
-          return playPromise.catch((error) => {
-            if (this.isExpectedPlayInterruption(error)) {
+          if (this.currentClearKeys && this.playbackEngine === "dash.js" && typeof this.dashInstance?.play === "function") {
+            // An early video.play() while dash.js is still wiring the live MSE
+            // leaves its scheduler stuck (bufferStalled after the first buffer).
+            // The player API starts live DASH correctly.
+            try {
+              this.dashInstance.play();
               return null;
+            } catch (_) {
+              // Fall back to the element below.
             }
-            if (typeof onRejected === "function") {
-              try {
-                const handled = onRejected(error);
-                if (handled) {
-                  return null;
-                }
-              } catch (_) {
-                // Ignore rejection handler failures and continue to warning output.
-              }
-            }
-            this.isPlaying = false;
-            this.stopProgressSaving();
-            console.warn(warningLabel, error);
-            return null;
-          });
+          }
+          const playPromise = this.video.play();
+          const handledPromise = this.handleNativePlayStartedUnderStartupGate(playPromise);
+          if (handledPromise && typeof handledPromise.catch === "function") {
+            return handledPromise.catch(handlePlayRejection);
+          }
+          return null;
         })
         .catch((error) => {
+          if (playToken !== null && playToken !== this.playRequestToken) {
+            return;
+          }
           if (this.isExpectedPlayInterruption(error)) {
             return;
           }
           this.isPlaying = false;
           this.stopProgressSaving();
+          this.syncPlaybackKeepAwake?.();
           console.warn(warningLabel, error);
         });
     },
@@ -148,9 +175,6 @@ export function createPlayerControllerMethods16() {
     },
     async ensureAdaptiveLibrariesForSource(sourceType, playbackEngine = null) {
       const normalizedEngine = String(playbackEngine || "").trim();
-      if (Platform.isVidaa() && normalizedEngine.startsWith("native-")) {
-        return;
-      }
       if (Platform.isTizen() && normalizedEngine !== "hls.js" && normalizedEngine !== "dash.js") {
         return;
       }
@@ -182,29 +206,29 @@ export function createPlayerControllerMethods16() {
       }
 
       this.video.addEventListener("ended", () => {
-        if (this.isLivePlaybackItemType() && this.playbackSessionActive && !(Platform.isVidaa() && document.visibilityState === "hidden")) {
+        if (this.isLivePlaybackItemType() && this.playbackSessionActive) {
           this.isPlaying = true;
           this.resume();
-          this.syncWebOsPlaybackKeepAwake();
+          this.syncPlaybackKeepAwake();
           return;
         }
         this.isPlaying = false;
         this.stopProgressSaving();
         this.cancelProgressSyncAfterSeek();
-        this.syncWebOsPlaybackKeepAwake();
+        this.syncPlaybackKeepAwake();
         const context = this.createProgressContext();
         const durationMs = Math.floor(this.getDurationSeconds() * 1000);
         const positionMs = Math.floor(this.getCurrentTimeSeconds() * 1000);
         // Android keeps an unknown-duration playback in progress. Do not turn
         // the current live position into a synthetic finite duration here.
-        this.flushProgress(positionMs, durationMs, false, context);
+        this.flushProgress(positionMs, durationMs, false, context, { naturalEnd: true });
       });
 
       this.video.addEventListener("error", (e) => {
         this.isPlaying = false;
         this.stopProgressSaving();
         this.cancelProgressSyncAfterSeek();
-        this.syncWebOsPlaybackKeepAwake();
+        this.syncPlaybackKeepAwake();
         const customErrorCode = Number(e?.detail?.mediaErrorCode || 0);
         const nativeErrorCode = Number(this.video?.error?.code || 0);
         const mediaErrorCode = customErrorCode || nativeErrorCode || this.getLastPlaybackErrorCode();
@@ -217,6 +241,21 @@ export function createPlayerControllerMethods16() {
         });
       });
 
+      const resumeAvPlayProgressSavingIfNeeded = () => {
+        if (
+          this.isUsingAvPlay?.() &&
+          this.playbackSessionActive &&
+          this.isPlaying &&
+          this.avplayReady &&
+          !this.avplayEnded &&
+          !this.avplaySeekInFlight &&
+          !this.startupAudioGateActive &&
+          this.progressSaveTimer == null
+        ) {
+          this.startProgressSaving();
+        }
+      };
+
       const syncNativeMediaId = (event) => {
         this.syncNativeMediaId();
         if (event?.type === "loadedmetadata" || event?.type === "canplay" || event?.type === "playing") {
@@ -227,6 +266,11 @@ export function createPlayerControllerMethods16() {
         }
         if (event?.type === "playing" && this.playbackSessionActive && this.isPlaying) {
           this.startProgressSaving();
+        } else if (event?.type === "canplay") {
+          // Tizen AVPlay emits "waiting" on seek/rebuffering (stopping the
+          // periodic checkpoint timer) and resumes with "seeked"/"canplay"
+          // without a follow-up "playing" event.
+          resumeAvPlayProgressSavingIfNeeded();
         }
       };
       this.video.addEventListener("loadedmetadata", syncNativeMediaId);
@@ -242,8 +286,10 @@ export function createPlayerControllerMethods16() {
       ["playing", "timeupdate", "pause", "ended", "emptied"].forEach((eventName) => {
         this.video.addEventListener(eventName, () => this.clearHlsBufferStallWarning());
       });
+      this.video.addEventListener("timeupdate", resumeAvPlayProgressSavingIfNeeded);
       this.video.addEventListener("seeked", () => {
         this.reapplyWebOsPlaybackRate().catch(() => {});
+        resumeAvPlayProgressSavingIfNeeded();
       });
       this.video.addEventListener("emptied", () => {
         this.resetNativeMediaState();
@@ -272,17 +318,14 @@ export function createPlayerControllerMethods16() {
       if (!this.lifecycleBound) {
         this.lifecycleBound = true;
         this.lifecycleFlushHandler = () => {
-          if (Platform.isVidaa() && this.playbackSessionActive && this.video && !this.video.paused) {
-            // Use the shared pause path so UI, progress and playback state
-            // remain in sync when VIDAA hides or suspends the WebApp.
-            this.pause();
-            return;
-          }
           this.flushCurrentProgress({ forceCloudSync: true });
         };
         this.visibilityFlushHandler = () => {
           if (document.visibilityState === "hidden") {
             this.lifecycleFlushHandler?.();
+          }
+          if (Platform.isTizen()) {
+            this.syncTizenPlaybackKeepAwake?.();
           }
         };
         window.addEventListener("pagehide", this.lifecycleFlushHandler);

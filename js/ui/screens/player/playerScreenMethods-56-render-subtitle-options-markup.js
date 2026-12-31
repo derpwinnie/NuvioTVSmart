@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerScreenMethods56() {
@@ -34,7 +33,7 @@ export function createPlayerScreenMethods56() {
               <span>${escapeHtml(t("subtitle_loading_builtin", {}, "Loading subtitle tracks..."))}</span>
             </div>
           `
-          : `<div class="player-dialog-empty">${escapeHtml(t("subtitle_none", {}, "No subtitles"))}</div>`;
+          : `<div class="player-dialog-empty">${escapeHtml(t("subtitle_no_subtitles_found", {}, "No subtitles found"))}</div>`;
       }
 
       const optionKeys = this.getSubtitleOptionKeys(options);
@@ -111,7 +110,7 @@ export function createPlayerScreenMethods56() {
         clearTimeout(this.subtitleOptionVirtualMeasureTimer);
         this.subtitleOptionVirtualMeasureTimer = null;
       }
-      const options = this.getSubtitleOptionsForLanguage(this.getSelectedSubtitleLanguageKey());
+      const options = this.getSubtitleOptionsForLanguage(this.getSubtitleDisplayLanguageKey());
       if (!this.subtitleDialogVisible || options.length < SUBTITLE_VIRTUALIZATION_THRESHOLD) {
         return;
       }
@@ -143,7 +142,7 @@ export function createPlayerScreenMethods56() {
       if (!changed) {
         return;
       }
-      const options = this.getSubtitleOptionsForLanguage(this.getSelectedSubtitleLanguageKey());
+      const options = this.getSubtitleOptionsForLanguage(this.getSubtitleDisplayLanguageKey());
       if (options.length < SUBTITLE_VIRTUALIZATION_THRESHOLD) {
         return;
       }
@@ -171,8 +170,8 @@ export function createPlayerScreenMethods56() {
       if (!(rail instanceof HTMLElement) || !this.subtitleDialogVisible) {
         return false;
       }
-      const selectedLanguageKey = this.getSelectedSubtitleLanguageKey();
-      const options = this.getSubtitleOptionsForLanguage(selectedLanguageKey);
+      const displayLanguageKey = this.getSubtitleDisplayLanguageKey();
+      const options = this.getSubtitleOptionsForLanguage(displayLanguageKey);
       const subtitleLoadingVisible = Boolean(
         this.subtitleLoading ||
         this.manifestLoading ||
@@ -181,9 +180,9 @@ export function createPlayerScreenMethods56() {
       );
       rail.innerHTML = this.renderSubtitleOptionsMarkup(options, {
         subtitleLoadingVisible,
-        languageKey: selectedLanguageKey
+        languageKey: displayLanguageKey
       });
-      rail.classList.toggle("hidden", selectedLanguageKey === SUBTITLE_LANGUAGE_OFF_KEY && !subtitleLoadingVisible);
+      rail.classList.toggle("hidden", displayLanguageKey === SUBTITLE_LANGUAGE_OFF_KEY && !subtitleLoadingVisible);
       this.renderedSubtitleDialogMarkup = "";
       this.applySubtitleOptionVirtualScrollPosition();
       if (scheduleMeasurement) {

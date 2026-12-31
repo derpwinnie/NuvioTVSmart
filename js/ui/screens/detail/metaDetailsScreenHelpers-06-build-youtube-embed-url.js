@@ -1,104 +1,38 @@
-import { Router } from "../../navigation/routerState.js";
-
-import { ScreenUtils } from "../../navigation/screen.js";
-
-import { metaRepository } from "../../../data/repository/metaRepository.js";
-
-import { watchProgressRepository } from "../../../data/repository/watchProgressRepository.js";
-
-import { savedLibraryRepository } from "../../../data/repository/savedLibraryRepository.js";
-
-import { watchedItemsRepository } from "../../../data/repository/watchedItemsRepository.js";
-
-import { watchedItemsShareIdentity } from "../../../data/repository/watchedIdentity.js";
-
-import { watchedTitleStateRepository } from "../../../data/repository/watchedTitleStateRepository.js";
-
-import { libraryRepository, LibrarySourceMode } from "../../../data/repository/libraryRepository.js";
-
-import { detailWatchedEnrichmentService } from "../../../data/repository/detailWatchedEnrichmentService.js";
-
-import { watchedSeriesReconciliationService } from "../../../data/repository/watchedSeriesReconciliationService.js";
+import { applyTrailerCaptionParams, trailerCaptionOptions } from "../../../core/detail/trailerCaptions.js";
 
 import { TmdbService } from "../../../core/tmdb/tmdbService.js";
 
 import { TmdbMetadataService } from "../../../core/tmdb/tmdbMetadataService.js";
 
-import { normalizeTmdbBackdropUrl } from "../../../core/tmdb/tmdbImageUrl.js";
-
-import { LayoutPreferences } from "../../../data/local/layoutPreferences.js";
-
-import { showHomeRatings, showStandardDetailRatings } from "../../../core/util/imdbRatingVisibility.js";
-
-import { imdbEpisodeRatingsRepository } from "../../../data/repository/imdbEpisodeRatingsRepository.js";
-
-import { formatHeroRuntime, normalizeEpisodeImdbRating, parseEpisodeRuntimeMinutes } from "./episodeCardMetadata.js";
-
-import { mdbListRepository } from "../../../data/repository/mdbListRepository.js";
-
 import { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
 
 import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
 
-import { MoreLikeThisSourcePreference, TraktSettingsStore, WatchProgressSource } from "../../../data/local/traktSettingsStore.js";
-
-import { requestJson as traktRequestJson, TraktAuthService } from "../../../data/repository/traktAuthService.js";
-
-import { toTraktImageUrl } from "../../../core/trakt/traktImageUrl.js";
-
-import { supportsMembershipFor } from "../../../core/tracking/trackingLibraryMembership.js";
-
 import { Environment } from "../../../platform/environment.js";
 
-import { Platform } from "../../../platform/index.js";
-
-import { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
-
-import { TMDB_API_KEY, TRAKT_API_URL, TRAKT_CLIENT_ID, YOUTUBE_PROXY_URL } from "../../../config.js";
+import { TMDB_API_KEY } from "../../../config.js";
 
 import { I18n } from "../../../i18n/index.js";
-
-import { localizedGenreLabel } from "../../../i18n/genreLabels.js";
-
-import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
-
-import { mdbListRatingIcon } from "../../../core/util/mdbListRatingStatus.js";
-
-import { NuvioDialog } from "../../components/nuvioDialog.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { resolveMovieStreamIdentity } from "./movieStreamIdentity.js";
-
-import { posterItemFromNode, PosterOptionsDialogController } from "../../components/posterOptionsMenu.js";
-
-import { StreamPreferencesStore } from "../../../data/local/streamPreferencesStore.js";
-
-import { buildWatchedTitleIdSet, isTitleItemWatched } from "../../components/watchedTitleBadge.js";
-
-import {
-  getWatchProgressFraction,
-  isWatchProgressCompleted,
-  isWatchProgressInProgress,
-  watchProgressCompletedThreshold,
-  resolveWatchProgressResumePositionMs
-} from "../../../domain/model/watchProgress.js";
 
 import {
   shouldUseDirectYoutubeEmbedOnTv,
   buildDirectYoutubeEmbedUrl,
-  getYoutubeProxyBaseUrl,
-  resolveYoutubeId
+  getYoutubeProxyBaseUrl
 } from "./metaDetailsScreenHelpers-05-get-addon-badge-label.js";
 import { withTimeout } from "./metaDetailsScreenHelpers-03-meta-with-route-external-ids.js";
+import { collectTrailerEntries } from "../../../core/media/trailerMetadata.js";
 
-export function buildYoutubeEmbedUrl(ytId = "", { muted = false } = {}) {
+export function detailTrailerCaptionOptions() {
+  return trailerCaptionOptions(PlayerSettingsStore.get() || {});
+}
+
+export function buildYoutubeEmbedUrl(ytId = "", { muted = false, captionsEnabled = false, captionsLanguage = "" } = {}) {
   const cleanId = String(ytId || "").trim();
   if (!cleanId) {
     return "";
   }
   if (shouldUseDirectYoutubeEmbedOnTv()) {
-    return buildDirectYoutubeEmbedUrl(cleanId, { muted });
+    return buildDirectYoutubeEmbedUrl(cleanId, { muted, captionsEnabled, captionsLanguage });
   }
   const proxyBase = getYoutubeProxyBaseUrl();
   if (proxyBase) {
@@ -112,8 +46,7 @@ export function buildYoutubeEmbedUrl(ytId = "", { muted = false } = {}) {
       proxyUrl.searchParams.set("playlist", cleanId);
       proxyUrl.searchParams.set("playsinline", "1");
       proxyUrl.searchParams.set("rel", "0");
-      proxyUrl.searchParams.set("cc_load_policy", "0");
-      proxyUrl.searchParams.set("_cb", `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+      applyTrailerCaptionParams(proxyUrl.searchParams, { captionsEnabled, captionsLanguage });
       return proxyUrl.toString();
     } catch (_) {
       return "";
@@ -131,9 +64,9 @@ export function buildYoutubeEmbedUrl(ytId = "", { muted = false } = {}) {
     playsinline: "1",
     rel: "0",
     modestbranding: "1",
-    cc_load_policy: "0",
     enablejsapi: "1"
   });
+  applyTrailerCaptionParams(params, { captionsEnabled, captionsLanguage });
   const origin = String(globalThis?.location?.origin || "").trim();
   if (/^https?:\/\//i.test(origin)) {
     params.set("origin", origin);
@@ -141,13 +74,16 @@ export function buildYoutubeEmbedUrl(ytId = "", { muted = false } = {}) {
   return `https://www.youtube-nocookie.com/embed/${cleanId}?${params.toString()}`;
 }
 
-export function buildInlineYoutubePlayerUrl(ytId = "", { muted = false, loop = false, statePollMs = 250 } = {}) {
+export function buildInlineYoutubePlayerUrl(
+  ytId = "",
+  { muted = false, loop = false, statePollMs = 250, captionsEnabled = false, captionsLanguage = "" } = {}
+) {
   const cleanId = String(ytId || "").trim();
   if (!cleanId) {
     return "";
   }
   if (shouldUseDirectYoutubeEmbedOnTv()) {
-    return buildDirectYoutubeEmbedUrl(cleanId, { muted, loop });
+    return buildDirectYoutubeEmbedUrl(cleanId, { muted, loop, captionsEnabled, captionsLanguage });
   }
   const proxyBase = getYoutubeProxyBaseUrl();
   if (proxyBase) {
@@ -165,9 +101,8 @@ export function buildInlineYoutubePlayerUrl(ytId = "", { muted = false, loop = f
       }
       proxyUrl.searchParams.set("playsinline", "1");
       proxyUrl.searchParams.set("rel", "0");
-      proxyUrl.searchParams.set("cc_load_policy", "0");
+      applyTrailerCaptionParams(proxyUrl.searchParams, { captionsEnabled, captionsLanguage });
       proxyUrl.searchParams.set("state_poll_ms", String(Math.max(0, Number(statePollMs || 0))));
-      proxyUrl.searchParams.set("_cb", `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
       return proxyUrl.toString();
     } catch (_) {
       return "";
@@ -183,6 +118,7 @@ export function buildInlineYoutubePlayerUrl(ytId = "", { muted = false, loop = f
     modestbranding: "1",
     enablejsapi: "1"
   });
+  applyTrailerCaptionParams(params, { captionsEnabled, captionsLanguage });
   if (loop) {
     params.set("playlist", cleanId);
   }
@@ -194,33 +130,38 @@ export function buildInlineYoutubePlayerUrl(ytId = "", { muted = false, loop = f
 }
 
 export function resolveTrailerSource(meta = {}) {
-  const trailerCandidates = [...(Array.isArray(meta?.trailers) ? meta.trailers : []), ...(Array.isArray(meta?.videos) ? meta.videos : [])];
-  for (const entry of trailerCandidates) {
-    const ytId = resolveYoutubeId(entry?.ytId || entry?.youtubeId || entry?.source || entry?.url || entry?.link || "");
-    if (ytId) {
-      const embedUrl = buildYoutubeEmbedUrl(ytId);
-      if (!embedUrl) {
-        continue;
-      }
-      return {
-        kind: "youtube",
-        ytId,
-        embedUrl
-      };
-    }
-  }
-  const ytId = resolveYoutubeId(Array.isArray(meta?.trailerYtIds) ? meta.trailerYtIds[0] : "");
-  if (!ytId) {
+  const entries = collectTrailerEntries(meta);
+  const first = entries[0];
+  if (!first) {
     return null;
   }
-  const embedUrl = buildYoutubeEmbedUrl(ytId);
+  if (!first.ytId) {
+    // Android plays a direct trailer stream without going through YouTube.
+    return {
+      kind: "video",
+      url: first.url,
+      ytId: "",
+      name: first.name || "",
+      thumbnail: first.thumbnail || null,
+      candidates: []
+    };
+  }
+  const embedUrl = buildYoutubeEmbedUrl(first.ytId, detailTrailerCaptionOptions());
   if (!embedUrl) {
     return null;
   }
+  // Keep the ranked rest so a video that refuses embedding can fall through
+  // to the next candidate instead of ending the trailer (Android tries 3).
   return {
     kind: "youtube",
-    ytId,
-    embedUrl
+    ytId: first.ytId,
+    embedUrl,
+    name: first.name || "",
+    thumbnail: first.thumbnail || null,
+    candidates: entries
+      .slice(1)
+      .map((entry) => entry.ytId)
+      .filter(Boolean)
   };
 }
 
@@ -251,26 +192,10 @@ export async function resolveTmdbTrailerSource(meta = {}, itemType = "movie") {
 }
 
 export function resolveTrailerItems(meta = {}) {
-  const candidates = [
-    ...(Array.isArray(meta?.trailers) ? meta.trailers : []),
-    ...(Array.isArray(meta?.trailerYtIds) ? meta.trailerYtIds.map((ytId) => ({ ytId, name: "Trailer" })) : [])
-  ];
-  const seen = new Set();
-  return candidates
-    .map((entry) => {
-      const ytId = resolveYoutubeId(
-        typeof entry === "string" ? entry : entry?.ytId || entry?.youtubeId || entry?.source || entry?.url || entry?.link || ""
-      );
-      if (!ytId || seen.has(ytId)) return null;
-      seen.add(ytId);
-      return {
-        ytId,
-        name: typeof entry === "object" ? entry.name || entry.type || "Trailer" : "Trailer",
-        type: typeof entry === "object" ? entry.type || "" : "",
-        lang: typeof entry === "object" ? entry.lang || entry.language || "" : ""
-      };
-    })
-    .filter(Boolean);
+  return collectTrailerEntries(meta).map((entry) => ({
+    ...entry,
+    name: entry.name || entry.type || "Trailer"
+  }));
 }
 
 export function stripTraktSpoilerMarkup(value = "") {
@@ -281,7 +206,7 @@ export function stripTraktSpoilerMarkup(value = "") {
 }
 
 export function containsTraktInlineSpoiler(value = "") {
-  return /\[spoiler\].*?\[\/spoiler\]/is.test(String(value || ""));
+  return /\[spoiler\][^]*?\[\/spoiler\]/i.test(String(value || ""));
 }
 
 export function formatEpisodeCardDate(value = "") {

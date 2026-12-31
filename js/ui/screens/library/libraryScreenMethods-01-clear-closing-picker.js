@@ -1,12 +1,9 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./libraryScreen.js";
-import { animateVidaaFocusScroll, getVidaaCardScrollTop } from "../../navigation/vidaaFocusScroll.js";
 
 export function createLibraryScreenMethods01() {
   const {
     Router,
     ScreenUtils,
-    Platform,
     LayoutPreferences,
     LibraryController,
     LIBRARY_VIEW_MODE,
@@ -21,6 +18,7 @@ export function createLibraryScreenMethods01() {
     escapeHtml,
     t,
     scrollIntoNearestView,
+    scrollFocusedIntoContainer,
     filterStructureSignature
   } = internals;
 
@@ -108,6 +106,11 @@ export function createLibraryScreenMethods01() {
         }
         this.pendingHydrationState = null;
         this.updateRenderedLibraryContent(nextState, { preservePickerRow: false });
+        return;
+      }
+
+      // An open options menu draws the page again when it closes.
+      if (change?.reason === "watchedTitleProjection" && this.posterOptionsController?.dialog) {
         return;
       }
 
@@ -236,7 +239,12 @@ export function createLibraryScreenMethods01() {
       }
       if (!sidebarFocused) {
         this.lastMainFocus = target;
-        if (!this.scrollVidaaLibraryCardIntoView(target)) {
+        const main = this.container?.querySelector(".library-main");
+        if (main && main.contains(target) && !target.closest?.(".library-picker-menu")) {
+          const topRow = main.querySelector(".library-view-mode-row");
+          const isTopRow = topRow ? topRow.contains(target) : target === main.querySelector(".focusable");
+          scrollFocusedIntoContainer(main, target, { pad: 56, isTopRow });
+        } else {
           scrollIntoNearestView(target);
         }
         if (target.closest?.(".library-actions-row") && target.dataset.action) {
@@ -249,17 +257,6 @@ export function createLibraryScreenMethods01() {
       if (target.dataset.focusKey) {
         this.controller.setFocusedPosterKey(target.dataset.focusKey);
       }
-    },
-    scrollVidaaLibraryCardIntoView(target) {
-      if (!Platform.isVidaa() || !target.matches?.(".library-grid-card")) {
-        return false;
-      }
-      const scroller = target.closest?.(".library-main");
-      if (!scroller) {
-        return false;
-      }
-      animateVidaaFocusScroll(this, scroller, "y", getVidaaCardScrollTop(scroller, target));
-      return true;
     },
     isModalFocusLocked() {
       return Boolean(this.posterOptionsController?.dialog);

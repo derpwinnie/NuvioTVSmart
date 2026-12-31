@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./tmdbMetadataService.js";
 import { fetchTmdbJson } from "./tmdbService.js";
 
@@ -248,9 +247,8 @@ export function createTmdbMetadataServiceMethods01() {
       const fallback = String(fallbackName || "").trim();
       try {
         const url = `${TMDB_BASE_URL}/${kind}/${encodeURIComponent(normalizedId)}?api_key=${encodeURIComponent(apiKey || TMDB_API_KEY)}`;
-        const response = await fetch(url);
-        if (response.ok) {
-          const data = await response.json();
+        const data = await fetchTmdbJson(url);
+        if (data) {
           const originCountry = Array.isArray(data?.origin_country)
             ? data.origin_country.filter(Boolean).join(", ")
             : String(data?.origin_country || "").trim();
@@ -320,11 +318,10 @@ export function createTmdbMetadataServiceMethods01() {
 
       const result = { items: [], hasMore: false };
       try {
-        const response = await fetch(`${TMDB_BASE_URL}/discover/${normalizedMediaType}?${params}`);
-        if (!response.ok) {
+        const data = await fetchTmdbJson(`${TMDB_BASE_URL}/discover/${normalizedMediaType}?${params}`);
+        if (!data) {
           return result;
         }
-        const data = await response.json();
         const items = (Array.isArray(data?.results) ? data.results : [])
           .map((item) => mapEntityDiscoverResult(item, normalizedMediaType))
           .filter(Boolean)
@@ -348,11 +345,10 @@ export function createTmdbMetadataServiceMethods01() {
 
       const lang = normalizeTmdbLanguageCode(language || settings.language);
       const url = `${TMDB_BASE_URL}/tv/${encodeURIComponent(String(tmdbId))}/season/${encodeURIComponent(String(seasonNumber))}?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(lang)}`;
-      const response = await fetch(url);
-      if (!response.ok) {
+      const data = await fetchTmdbJson(url);
+      if (!data) {
         return [];
       }
-      const data = await response.json();
       const episodes = Array.isArray(data?.episodes) ? data.episodes : [];
       return episodes
         .map((episode) => ({

@@ -1,4 +1,5 @@
 import { StreamInfoMethods } from "./streamInfoOverlay.js";
+import { PlayerStatsHudMethods } from "./playerStatsHud.js";
 import { createPlayerScreenMethods01 } from "./playerScreenMethods-01-mount.js";
 import { createPlayerScreenMethods02 } from "./playerScreenMethods-02-get-post-play-state.js";
 import { createPlayerScreenMethods03 } from "./playerScreenMethods-03-render-post-play-manual-dialog.js";
@@ -60,6 +61,7 @@ import { createPlayerScreenMethods58 } from "./playerScreenMethods-58-capture-su
 import { createPlayerScreenMethods59 } from "./playerScreenMethods-59-handle-subtitle-dialog-key.js";
 import { createPlayerScreenMethods60 } from "./playerScreenMethods-60-get-audio-entries.js";
 import { createPlayerScreenMethods61 } from "./playerScreenMethods-61-apply-audio-track.js";
+import { createPlayerScreenDirectConversionMethods } from "./playerScreenDirectConversion.js";
 import { createPlayerScreenMethods62 } from "./playerScreenMethods-62-render-audio-control-item.js";
 import { createPlayerScreenMethods63 } from "./playerScreenMethods-63-get-source-request-key.js";
 import { createPlayerScreenMethods64 } from "./playerScreenMethods-64-move-sources-focus.js";
@@ -78,10 +80,10 @@ import { createPlayerScreenMethods76 } from "./playerScreenMethods-76-chapters-p
 import { createPlayerScreenMethods77 } from "./playerScreenMethods-77-episode-options.js";
 
 import { createPlayerPartyMethods } from "./playerParty.js";
-import { createPlayerScreenVidaaMethods } from "./playerScreenVidaa.js";
 export * from "./playerScreenContext.js";
 export const PlayerScreen = {
   ...StreamInfoMethods,
+  ...PlayerStatsHudMethods,
   ...createPlayerScreenMethods01(),
   ...createPlayerScreenMethods02(),
   ...createPlayerScreenMethods03(),
@@ -143,6 +145,7 @@ export const PlayerScreen = {
   ...createPlayerScreenMethods59(),
   ...createPlayerScreenMethods60(),
   ...createPlayerScreenMethods61(),
+  ...createPlayerScreenDirectConversionMethods(),
   ...createPlayerScreenMethods62(),
   ...createPlayerScreenMethods63(),
   ...createPlayerScreenMethods64(),
@@ -159,6 +162,5 @@ export const PlayerScreen = {
   ...createPlayerScreenMethods75(),
   ...createPlayerScreenMethods76(),
   ...createPlayerScreenMethods77(),
-  ...createPlayerPartyMethods(),
-  ...createPlayerScreenVidaaMethods()
+  ...createPlayerPartyMethods()
 };

@@ -1,88 +1,8 @@
-import { Router } from "../../navigation/routerState.js";
-
-import { ScreenUtils } from "../../navigation/screen.js";
-
-import { metaRepository } from "../../../data/repository/metaRepository.js";
-
-import { watchProgressRepository } from "../../../data/repository/watchProgressRepository.js";
-
-import { savedLibraryRepository } from "../../../data/repository/savedLibraryRepository.js";
-
-import { watchedItemsRepository } from "../../../data/repository/watchedItemsRepository.js";
-
-import { watchedItemsShareIdentity } from "../../../data/repository/watchedIdentity.js";
-
-import { watchedTitleStateRepository } from "../../../data/repository/watchedTitleStateRepository.js";
-
-import { libraryRepository, LibrarySourceMode } from "../../../data/repository/libraryRepository.js";
-
-import { detailWatchedEnrichmentService } from "../../../data/repository/detailWatchedEnrichmentService.js";
-
-import { watchedSeriesReconciliationService } from "../../../data/repository/watchedSeriesReconciliationService.js";
-
-import { TmdbService } from "../../../core/tmdb/tmdbService.js";
-
-import { TmdbMetadataService } from "../../../core/tmdb/tmdbMetadataService.js";
-
-import { normalizeTmdbBackdropUrl } from "../../../core/tmdb/tmdbImageUrl.js";
-
 import { LayoutPreferences } from "../../../data/local/layoutPreferences.js";
 
-import { showHomeRatings, showStandardDetailRatings } from "../../../core/util/imdbRatingVisibility.js";
-
-import { imdbEpisodeRatingsRepository } from "../../../data/repository/imdbEpisodeRatingsRepository.js";
-
-import { formatHeroRuntime, normalizeEpisodeImdbRating, parseEpisodeRuntimeMinutes } from "./episodeCardMetadata.js";
-
-import { mdbListRepository } from "../../../data/repository/mdbListRepository.js";
-
-import { TmdbSettingsStore } from "../../../data/local/tmdbSettingsStore.js";
-
-import { PlayerSettingsStore } from "../../../data/local/playerSettingsStore.js";
-
-import { MoreLikeThisSourcePreference, TraktSettingsStore, WatchProgressSource } from "../../../data/local/traktSettingsStore.js";
-
-import { requestJson as traktRequestJson, TraktAuthService } from "../../../data/repository/traktAuthService.js";
-
-import { toTraktImageUrl } from "../../../core/trakt/traktImageUrl.js";
-
-import { supportsMembershipFor } from "../../../core/tracking/trackingLibraryMembership.js";
-
-import { Environment } from "../../../platform/environment.js";
-
-import { Platform } from "../../../platform/index.js";
-
-import { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
-
-import { TMDB_API_KEY, TRAKT_API_URL, TRAKT_CLIENT_ID, YOUTUBE_PROXY_URL } from "../../../config.js";
+import { normalizeEpisodeImdbRating } from "./episodeCardMetadata.js";
 
 import { I18n } from "../../../i18n/index.js";
-
-import { localizedGenreLabel } from "../../../i18n/genreLabels.js";
-
-import { contentTextDirection } from "../../../core/util/contentTextDirection.js";
-
-import { mdbListRatingIcon } from "../../../core/util/mdbListRatingStatus.js";
-
-import { NuvioDialog } from "../../components/nuvioDialog.js";
-
-import { renderLoadingIndicator } from "../../components/loadingIndicator.js";
-
-import { resolveMovieStreamIdentity } from "./movieStreamIdentity.js";
-
-import { posterItemFromNode, PosterOptionsDialogController } from "../../components/posterOptionsMenu.js";
-
-import { StreamPreferencesStore } from "../../../data/local/streamPreferencesStore.js";
-
-import { buildWatchedTitleIdSet, isTitleItemWatched } from "../../components/watchedTitleBadge.js";
-
-import {
-  getWatchProgressFraction,
-  isWatchProgressCompleted,
-  isWatchProgressInProgress,
-  watchProgressCompletedThreshold,
-  resolveWatchProgressResumePositionMs
-} from "../../../domain/model/watchProgress.js";
 
 export function detectQuality(text = "") {
   const value = String(text).toLowerCase();
@@ -98,10 +18,16 @@ export function renderImdbBadge(rating) {
     return "";
   }
   const value = formatRatingValue(raw, { digits: 1 });
+  const escapedValue = String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
   return `
     <span class="series-imdb-badge">
       <img src="assets/icons/imdb_logo_2016.svg" alt="IMDb" />
-      <span>${value}</span>
+      <span>${escapedValue}</span>
     </span>
   `;
 }
@@ -276,7 +202,7 @@ export function renderTrailerGlyph() {
 
 export function renderLibraryGlyph(isSaved = false) {
   return isSaved
-    ? `<svg class="series-btn-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41L9 16.17Z" fill="currentColor"/></svg>`
+    ? `<svg class="series-btn-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2Z" fill="currentColor"/></svg>`
     : `<svg class="series-btn-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12H20M12 4V20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 

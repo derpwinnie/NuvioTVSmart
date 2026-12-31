@@ -9,6 +9,7 @@ const fixtures = {
   renderRootSidebar: () => "",
   bindRootSidebarEvents() {},
   escapeHtml: String,
+  searchPosterStyle: () => "",
   Router: { getCurrent: () => "search" },
   t: (_key, _params, fallback) => fallback
 };
@@ -50,7 +51,7 @@ function screen(query = "alien") {
     rows: [],
     navModel: { rows: [] },
     focusZone: "content",
-    container: { querySelector: () => input },
+    container: { querySelector: (selector) => (selector === ".search-content" ? null : input) },
     input,
     keyboardOpen: true,
     renders: 0,
@@ -106,10 +107,10 @@ const waiting = screen();
 waiting.resultsQuery = "old";
 waiting.rows = [{ items: [{}] }];
 let finish;
-waiting.searchRows = (_query, { onFirstResults }) =>
+waiting.searchRows = (_query, { onRowsPublished }) =>
   new Promise((resolve) => {
     finish = (rows) => {
-      onFirstResults(rows);
+      onRowsPublished(rows);
       resolve(rows);
     };
   });

@@ -26,12 +26,15 @@
           search.indexOf("wrapper=tizen") !== -1 ||
           userAgent.indexOf("tizen") !== -1
         );
+        var isVidaaLaunch = root.__NUVIO_PLATFORM__ === "vidaa";
 
-        if (!isTizenLaunch) {
+        if (!isTizenLaunch && !isVidaaLaunch) {
           return;
         }
 
-        root.__NUVIO_PLATFORM__ = "tizen";
+        if (isTizenLaunch) {
+          root.__NUVIO_PLATFORM__ = "tizen";
+        }
         var viewport = document.querySelector("meta[name='viewport']");
         if (!viewport) {
           viewport = document.createElement("meta");
@@ -43,113 +46,27 @@
           "width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
         );
       })();
-      (function configureVidaaLaunch() {
-        var root = typeof globalThis !== "undefined" ? globalThis : window;
-        var search = String((window.location && window.location.search) || "").toLowerCase();
-        var userAgent = String(
-          (window.navigator && window.navigator.userAgent) || ""
-        ).toLowerCase();
-        var isVidaaLaunch = Boolean(
-          root.__NUVIO_PLATFORM__ === "vidaa" ||
-          root.Hisense_GetOSVersion ||
-          root.Hisense_GetFirmWareVersion ||
-          root.Hisense_installApp ||
-          root.Hisense_Exit ||
-          root.omi_platform ||
-          root.opera_omi ||
-          search.indexOf("wrapper=vidaa") !== -1 ||
-          search.indexOf("platform=vidaa") !== -1 ||
-          userAgent.indexOf("vidaa") !== -1 ||
-          userAgent.indexOf("hisense") !== -1
-        );
-
-        if (!isVidaaLaunch) {
-          return;
-        }
-
-        root.__NUVIO_PLATFORM__ = "vidaa";
-        var viewport = document.querySelector("meta[name='viewport']");
-        if (!viewport) {
-          viewport = document.createElement("meta");
-          viewport.name = "viewport";
-          document.head.appendChild(viewport);
-        }
-        viewport.setAttribute(
-          "content",
-          "width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
-        );
-        if (document.documentElement) document.documentElement.classList.add("vidaa-tv");
-
-        // The platform adapter installs the focused-field keyboard fallback.
-
-        // PWA/offline support is VIDAA-only. Do not register a service worker
-        // or manifest on Tizen, webOS, or normal browser launches.
-        try {
-          var manifestLink = document.querySelector("link[data-nuvio-vidaa-manifest]");
-          if (!manifestLink) {
-            manifestLink = document.createElement("link");
-            manifestLink.rel = "manifest";
-            manifestLink.href = "manifest.json";
-            manifestLink.setAttribute("data-nuvio-vidaa-manifest", "true");
-            document.head.appendChild(manifestLink);
-          }
-        } catch (_) {}
-        if ("serviceWorker" in navigator) {
-          window.addEventListener("load", function () {
-            navigator.serviceWorker.register("sw.js").catch(function () {});
-          });
-        }
-      })();
-    </script>
-    <script>
-      // The service worker only exists for the hosted VIDAA build (registered
-      // above). Remove any copy left over from an earlier build on this origin
-      // so it cannot serve stale files to other platforms.
-      if ("serviceWorker" in navigator && window.__NUVIO_PLATFORM__ !== "vidaa") {
-        window.addEventListener("load", function () {
-          if (!navigator.serviceWorker.getRegistrations) return;
-          navigator.serviceWorker
-            .getRegistrations()
-            .then(function (registrations) {
-              registrations.forEach(function (registration) {
-                var worker = registration.active || registration.waiting || registration.installing;
-                if (worker && /\/sw\.js(\?|$)/.test(worker.scriptURL)) {
-                  registration.unregister();
-                }
-              });
-            })
-            .catch(function () {});
-        });
-      }
     </script>
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="application-name" content="Nuvio" />
-    <meta name="theme-color" content="#0a0a14" />
-    <link rel="icon" type="image/png" sizes="80x80" href="assets/images/icon.png" />
-    <link rel="icon" type="image/png" sizes="1080x1080" href="assets/images/tizenIcon.png" />
-    <link rel="apple-touch-icon" href="assets/images/tizenIcon.png" />
-    <title>Nuvio TV</title>
+    <title>Nuvio</title>
 
-    <link rel="stylesheet" href="css/base.css?v=20260925vidaa-viewportfit2" />
+    <link rel="stylesheet" href="css/base.css?v=20260509s" />
     <link rel="stylesheet" href="css/layout.css?v=20260509s" />
-    <link rel="stylesheet" href="css/components.css?v=20260925vidaa-player-sources1" />
+    <link rel="stylesheet" href="css/components.css?v=20260531supporters2" />
     <link rel="stylesheet" href="css/themes.css?v=20260509s" />
   </head>
   <body>
     <script src="boot-guard.js"></script>
     <!-- Tizen fast path: deferred scripts keep document order but no longer
-         parser-block first paint / focus-engine init on single-core TVs. -->
-    <script
-      defer
-      src="core-js.bundle.js"
-      onerror="window.NuvioBootGuard && window.NuvioBootGuard.scriptFailed(this.src)"
-    ></script>
+         parser-block first paint / focus-engine init on single-core TVs.
+         The guard picks the ES5 bundles on Chromium below 56. -->
+    <script>
+      window.NuvioBootGuard.writeCoreJsScript(true);
+    </script>
     <script defer src="nuvio.env.js"></script>
 
-    <script
-      defer
-      src="app.bundle.js?v=20260925vidaa-player-sources1"
-      onerror="window.NuvioBootGuard && window.NuvioBootGuard.scriptFailed(this.src)"
-    ></script>
+    <script>
+      window.NuvioBootGuard.writeAppBundleScript(true);
+    </script>
   </body>
 </html>

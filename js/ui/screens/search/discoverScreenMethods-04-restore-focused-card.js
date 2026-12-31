@@ -1,26 +1,18 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./discoverScreen.js";
 import { getTvRuntimePerformanceProfile } from "../../../platform/tvRuntimePerformance.js";
 
 export function createDiscoverScreenMethods04() {
   const {
     MODERN_HOME_CONSTANTS,
-    Platform,
     focusWithoutAutoScroll,
     setLegacySidebarExpanded,
     groupNodesByOffsetTop,
     setContainerScrollTop,
-    scrollNodeIntoContainerView,
-    animateVidaaFocusScroll,
-    getVidaaCardScrollTop
+    scrollNodeIntoContainerView
   } = internals;
 
   return {
     shouldUseImmediateFocusScroll() {
-      // VIDAA keeps its own focus animation and held-key fast scroll.
-      if (getTvRuntimePerformanceProfile().platform === "vidaa") {
-        return false;
-      }
       const profile = getTvRuntimePerformanceProfile();
       return (
         Boolean(profile.isPerformanceConstrained) || Boolean(globalThis?.document?.body?.classList?.contains("performance-constrained"))
@@ -62,14 +54,10 @@ export function createDiscoverScreenMethods04() {
       focusWithoutAutoScroll(target);
       this.rememberRowFocus(target);
       if (scrollMode !== "none") {
-        if (getTvRuntimePerformanceProfile().platform === "vidaa") {
-          this.scrollVidaaDiscoverFocusNode(target, { center: scrollMode === "center" });
-        } else {
-          scrollNodeIntoContainerView(target, this.getContentScroller(), {
-            center: scrollMode === "center",
-            padding: 20
-          });
-        }
+        scrollNodeIntoContainerView(target, this.getContentScroller(), {
+          center: scrollMode === "center",
+          padding: 20
+        });
       }
       this.lastFocusedKey = target.dataset.focusKey || this.lastFocusedKey;
     },
@@ -77,7 +65,7 @@ export function createDiscoverScreenMethods04() {
       const menu = this.container?.querySelector(".library-picker.open .library-picker-menu");
       const option = menu?.querySelector(".library-picker-option.focused");
       if (menu && option) {
-        option.scrollIntoView({ block: "nearest" });
+        scrollNodeIntoContainerView(option, menu, { padding: 0, behavior: "auto" });
       }
     },
     buildNavigationModel() {
@@ -132,42 +120,27 @@ export function createDiscoverScreenMethods04() {
       const scroller = this.getContentScroller();
       const isFirstRow = Number(target.dataset.navRow || 0) === 0;
       const shouldLoadMore = this.shouldAutoLoadMore(target.dataset.itemIndex);
-      // VIDAA retargets one short animation while native scroll remains the
-      // established path on the other TV platforms.
-      const nextScrollTop =
-        getTvRuntimePerformanceProfile().platform === "vidaa"
-          ? this.scrollVidaaDiscoverFocusNode(target, { toTop: isFirstRow })
-          : isFirstRow
-            ? setContainerScrollTop(scroller, 0, "auto")
-            : scrollNodeIntoContainerView(target, scroller, {
-                center: false,
-                padding: 20,
-                behavior: "auto"
-              });
+      // Instant scroll on per-keypress focus (smooth scrollTo jittered on held repeats).
+      const nextScrollTop = isFirstRow
+        ? setContainerScrollTop(scroller, 0, "auto")
+        : scrollNodeIntoContainerView(target, scroller, {
+            center: false,
+            padding: 20,
+            behavior: "auto"
+          });
       if (Number.isFinite(nextScrollTop)) {
         this.savedScrollTop = nextScrollTop;
       }
       if (shouldLoadMore) {
         this.loadNextPage({ preserveViewport: true });
       }
-      if (this.maybeExpandRenderedItems(target.dataset.itemIndex)) {
+      if (this.maybeExpandRenderedItems(target.dataset.itemIndex) && !this.appendRenderedDiscoverCards()) {
         this.updateRenderedDiscoverResults();
       }
       if (!this.layoutPrefs?.modernSidebar) {
         setLegacySidebarExpanded(this.container, false);
       }
       return true;
-    },
-    scrollVidaaDiscoverFocusNode(target, { center = false, toTop = false } = {}) {
-      const scroller = this.getContentScroller();
-      if (!scroller || !target) {
-        return null;
-      }
-      let nextTop = toTop ? 0 : getVidaaCardScrollTop(scroller, target, { center });
-      const maxTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-      nextTop = Math.max(0, Math.min(maxTop, Math.round(nextTop)));
-      animateVidaaFocusScroll(this, scroller, "y", nextTop);
-      return nextTop;
     },
     endDiscoverVerticalFastScroll({ land = true } = {}) {
       const state = this.discoverVerticalFastScrollState || null;
@@ -212,10 +185,6 @@ export function createDiscoverScreenMethods04() {
       }
 
       this.endDiscoverVerticalFastScroll({ land: true });
-      if (getTvRuntimePerformanceProfile().platform === "vidaa") {
-        // The held-scroll loop becomes the sole writer until it lands focus.
-        animateVidaaFocusScroll(this, scroller, "y", scroller.scrollTop, { duration: 0 });
-      }
       const state = {
         scroller,
         direction,

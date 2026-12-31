@@ -1,17 +1,71 @@
-var URL = require("url").URL;
+var urlModule = require("url");
 var http = require("http");
 var https = require("https");
 var net = require("net");
 var zlib = require("zlib");
 
+// Tizen 5.0/5.5 run this reader on Node 4.4.3 (packaged as
+// embedded-text-subtitle-parser.cjs and bundled into audio-transcode.cjs).
+// That Node's built-in roots predate current CAs such as ISRG Root X1, so
+// HTTPS reads from those hosts fail with "unable to get local issuer
+// certificate" (#1984). Verify against the Mozilla roots the package already
+// ships for plugin-http.cjs. Kept inline because this module is shared with
+// webOS and bundled for Tizen; same logic as
+// services/tizen/runtime/legacy-trusted-ca.cjs. Node 6+ keeps its default store.
+var legacyTrustedCaList;
+
+function legacyTrustedCa() {
+  var version = (typeof process !== "undefined" && process.versions && process.versions.node) || "";
+  var major = Number(String(version).split(".")[0]) || 0;
+  if (!(major > 0 && major < 6)) return null;
+  if (legacyTrustedCaList === undefined) {
+    legacyTrustedCaList = null;
+    try {
+      // services/webos/src and services/tizen/runtime both resolve to
+      // services/plugin-ca.pem.
+      var pem = require("fs").readFileSync(
+        require("path").join(__dirname, "..", "..", "plugin-ca.pem"),
+        "utf8"
+      );
+      legacyTrustedCaList =
+        pem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || null;
+    } catch (_) {
+      legacyTrustedCaList = null;
+    }
+  }
+  return legacyTrustedCaList;
+}
+
+function parseUrl(input, base) {
+  if (typeof urlModule.URL === "function") {
+    return base ? new urlModule.URL(input, base) : new urlModule.URL(input);
+  }
+  var resolved = base
+    ? urlModule.resolve(
+        typeof base === "string" ? base : String(base.href || ""),
+        String(input || "")
+      )
+    : String(input || "");
+  var legacy = urlModule.parse(resolved);
+  if (!legacy || !legacy.protocol || !legacy.hostname) {
+    throw new TypeError("Invalid URL");
+  }
+  // WHATWG URL percent-encodes non-ASCII text; url.parse leaves it raw.
+  ["pathname", "search", "href"].forEach(function (key) {
+    if (legacy[key]) legacy[key] = legacy[key].replace(/[^\x00-\x7f]+/g, encodeURIComponent);
+  });
+  return legacy;
+}
+
 var HEADER_PROBE_BYTES = 2 * 1024 * 1024;
 var CUES_PROBE_BYTES = 64 * 1024;
-var MAX_CUES_BYTES = 8 * 1024 * 1024;
+var MAX_CUES_BYTES = 16 * 1024 * 1024;
 var MAX_CLUSTER_BYTES = 20 * 1024 * 1024;
 var MAX_WINDOW_BYTES = 3 * 1024 * 1024;
 var MAX_BLOCK_BYTES = 1024 * 1024;
 var MAX_CUED_FRAME_CACHE_BYTES = 2 * 1024 * 1024;
 var CUED_BLOCK_PROBE_BYTES = 64 * 1024;
+var MIN_SHARED_PROBE_BLOCK_BYTES = 64;
 var MAX_CUED_BLOCK_ELEMENT_BYTES = MAX_BLOCK_BYTES + 64 * 1024;
 var MIN_CLUSTER_HEADER_BYTES = 5;
 var MAX_CLUSTER_HEADER_BYTES = 12;
@@ -32,10 +86,16 @@ var MAX_TEXT_SUBTITLE_WINDOW_BYTES = 512 * 1024;
 var MAX_TEXT_ASS_BODY_BYTES = 512 * 1024;
 var MAX_TEXT_CODEC_PRIVATE_BYTES = 256 * 1024;
 var DEFAULT_TEXT_CUE_DURATION_MS = 5000;
-var MAX_TEXT_CUE_DURATION_MS = 30000;
+var MAX_UNTIMED_TEXT_CUE_DURATION_MS = 30000;
 var MAX_CONCURRENT_CLUSTER_REQUESTS = 3;
 var MAX_CONCURRENT_CUED_BLOCK_REQUESTS = 6;
 var MAX_TEXT_SUBTITLE_TIMELINE_CUES = 12000;
+var PGS_SILENCE_BOUNDARY_MS = 10000;
+var PGS_MIN_DISPLAY_DURATION_MS = 150;
+var PGS_MAX_DISPLAY_DURATION_MS = 10000;
+var PGS_MIN_EXPLICIT_DIALOGUE_DURATION_MS = 400;
+var LAST_MKV_CUE_ESTIMATED_DURATION_MS = 2000;
+var MAX_MKV_INTER_CUE_ESTIMATED_DURATION_MS = 4000;
 var PGS_SYNC_SCAN_BATCH_CUES = 8;
 var PGS_MAX_SYNC_SCAN_CUES = 96;
 var PGS_MAX_SYNC_LOOKBACK_MS = 15 * 60 * 1000;
@@ -113,7 +173,7 @@ function normalizeMediaUrl(value) {
   var text = String(value || "").trim();
   var parsed;
   try {
-    parsed = new URL(text);
+    parsed = parseUrl(text);
   } catch (_) {
     throw bitmapSubtitleError("INVALID_URL", "Bitmap subtitle source URL is invalid");
   }
@@ -203,120 +263,246 @@ function cuedFrameCacheKey(mediaUrl, track, cue) {
   );
 }
 
+function destroyClientRequest(req, error) {
+  if (!req) return;
+  if (typeof req.abort === "function") {
+    try {
+      req.abort();
+      return;
+    } catch (_) {}
+  }
+  if (typeof req.destroy === "function") {
+    try {
+      req.destroy(error);
+    } catch (_) {}
+  }
+}
+
+function createRangeAgents() {
+  var options = { keepAlive: true, maxSockets: 4, maxFreeSockets: 2, keepAliveMsecs: 1000 };
+  return {
+    "http:": new http.Agent(options),
+    "https:": new https.Agent(options)
+  };
+}
+
+// Range readers such as audioTranscode fetch consecutive source units; a
+// shared keep-alive agent avoids a TCP/TLS handshake and slow start per unit.
+// Contexts given the agents of another one share its connections and its TLS
+// sessions, and leave them open when they are cancelled.
+function createRangeRequestContext(sharedAgents) {
+  return {
+    cancelled: false,
+    requests: new Set(),
+    sharedAgents: Boolean(sharedAgents),
+    agents: sharedAgents || createRangeAgents()
+  };
+}
+
 function requestRange(url, start, end, maxBytes, redirects, requestContext) {
   var redirectCount = Number(redirects || 0);
   return new Promise(function (resolve, reject) {
+    var settled = false;
+    function finishResolve(value) {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    }
+    function finishReject(error) {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    }
     if (requestContext && requestContext.cancelled) {
-      reject(bitmapSubtitleError("REQUEST_SUPERSEDED", "Bitmap subtitle request was superseded"));
+      finishReject(
+        bitmapSubtitleError("REQUEST_SUPERSEDED", "Bitmap subtitle request was superseded")
+      );
       return;
     }
     var parsed;
     try {
-      parsed = new URL(url);
+      parsed = parseUrl(url);
     } catch (_) {
-      reject(bitmapSubtitleError("INVALID_URL", "Invalid bitmap subtitle range URL"));
+      finishReject(bitmapSubtitleError("INVALID_URL", "Invalid bitmap subtitle range URL"));
       return;
     }
 
     var transport = parsed.protocol === "https:" ? https : http;
-    var req = transport.request(
-      parsed,
-      {
-        method: "GET",
-        // Node 20 can abandon a viable IPv4 connection after 250 ms, then
-        // fail on unroutable IPv6. Keep dual-stack selection, but allow the
-        // measured slow handshakes without changing process-wide defaults.
-        autoSelectFamilyAttemptTimeout:
-          typeof net.getDefaultAutoSelectFamilyAttemptTimeout === "function"
-            ? Math.max(
-                MIN_ADDRESS_ATTEMPT_TIMEOUT_MS,
-                net.getDefaultAutoSelectFamilyAttemptTimeout()
-              )
-            : undefined,
-        headers: {
-          Range: "bytes=" + start + "-" + end,
-          "Accept-Encoding": "identity",
-          "User-Agent": "NuvioTV/bitmap-subtitles"
-        }
-      },
-      function (res) {
-        var statusCode = Number(res.statusCode || 0);
-        if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
-          res.resume();
-          if (requestContext) requestContext.requests.delete(req);
-          if (redirectCount >= MAX_REDIRECTS) {
-            reject(
-              bitmapSubtitleError(
-                "TOO_MANY_REDIRECTS",
-                "Bitmap subtitle source redirected too many times"
-              )
-            );
-            return;
-          }
-          var redirected = new URL(res.headers.location, parsed).href;
-          requestRange(redirected, start, end, maxBytes, redirectCount + 1, requestContext).then(
-            resolve,
-            reject
+    var requestOptions = {
+      protocol: parsed.protocol,
+      hostname: String(parsed.hostname || "").replace(/^\[|\]$/g, ""),
+      port: parsed.port || undefined,
+      path: (parsed.pathname || "/") + (parsed.search || ""),
+      method: "GET",
+      headers: {
+        Range: "bytes=" + start + "-" + end,
+        "Accept-Encoding": "identity",
+        "User-Agent": "NuvioTV/bitmap-subtitles"
+      }
+    };
+    if (requestContext && requestContext.agents) {
+      var rangeAgent = requestContext.agents[parsed.protocol];
+      if (rangeAgent) requestOptions.agent = rangeAgent;
+    }
+    if (requestContext && requestContext.strictMkvRange && requestContext.lookup) {
+      requestOptions.lookup = requestContext.lookup;
+      requestOptions.family = 4;
+    }
+    if (parsed.auth) {
+      requestOptions.auth = parsed.auth;
+    } else if (parsed.username || parsed.password) {
+      requestOptions.auth =
+        decodeURIComponent(parsed.username || "") + ":" + decodeURIComponent(parsed.password || "");
+    }
+    if (parsed.protocol === "https:") {
+      var trustedCa = legacyTrustedCa();
+      if (trustedCa) requestOptions.ca = trustedCa;
+    }
+    if (typeof net.getDefaultAutoSelectFamilyAttemptTimeout === "function") {
+      // Node 20 can abandon a viable IPv4 connection after 250 ms, then
+      // fail on unroutable IPv6. Keep dual-stack selection, but allow the
+      // measured slow handshakes without changing process-wide defaults.
+      requestOptions.autoSelectFamilyAttemptTimeout = Math.max(
+        MIN_ADDRESS_ATTEMPT_TIMEOUT_MS,
+        net.getDefaultAutoSelectFamilyAttemptTimeout()
+      );
+    }
+    var req = transport.request(requestOptions, function (res) {
+      var statusCode = Number(res.statusCode || 0);
+      // A seekable rewritten MKV must never splice in bytes from a different offset.
+      if (requestContext && requestContext.strictMkvRange) {
+        var match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(String(res.headers["content-range"] || ""));
+        var etag = res.headers.etag;
+        if (
+          statusCode !== 206 ||
+          !match ||
+          +match[1] !== start ||
+          +match[2] !== end ||
+          !Number.isSafeInteger(+match[3]) ||
+          +match[3] <= end ||
+          (requestContext.mkvEtag && requestContext.mkvEtag !== etag) ||
+          (res.headers["content-encoding"] && res.headers["content-encoding"] !== "identity") ||
+          (res.headers["content-length"] != null &&
+            +res.headers["content-length"] !== end - start + 1)
+        ) {
+          requestContext.requests.delete(req);
+          finishReject(
+            bitmapSubtitleError(
+              statusCode >= 500 ? "RANGE_HTTP_ERROR" : "RANGE_MISMATCH",
+              "Unexpected byte range"
+            )
           );
+          res.destroy();
           return;
         }
-
-        if (statusCode !== 206 && !(statusCode === 200 && start === 0)) {
-          res.resume();
-          if (requestContext) requestContext.requests.delete(req);
-          reject(
+        if (etag && !/^W\//i.test(etag)) requestContext.mkvEtag = etag;
+      }
+      if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
+        res.resume();
+        if (requestContext) requestContext.requests.delete(req);
+        if (redirectCount >= MAX_REDIRECTS) {
+          finishReject(
             bitmapSubtitleError(
-              "RANGE_UNAVAILABLE",
-              "Bitmap subtitle source did not honor HTTP Range",
-              { statusCode: statusCode }
+              "TOO_MANY_REDIRECTS",
+              "Bitmap subtitle source redirected too many times"
             )
           );
           return;
         }
-
-        var chunks = [];
-        var received = 0;
-        res.on("data", function (chunk) {
-          received += chunk.length;
-          if (received > maxBytes) {
-            req.destroy(
-              bitmapSubtitleError(
-                "RANGE_TOO_LARGE",
-                "Bitmap subtitle range exceeded its safety limit"
-              )
-            );
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on("end", function () {
-          var totalSize = null;
-          var contentRange = String(res.headers["content-range"] || "");
-          var rangeMatch = contentRange.match(/bytes\s+\d+-\d+\/(\d+|\*)/i);
-          if (rangeMatch && rangeMatch[1] !== "*") {
-            totalSize = Number(rangeMatch[1]);
-          } else if (statusCode === 200) {
-            totalSize = Number(res.headers["content-length"] || 0) || null;
-          }
-          if (requestContext) requestContext.requests.delete(req);
-          resolve({
-            buffer: Buffer.concat(chunks),
-            totalSize: totalSize,
-            finalUrl: parsed.href,
-            statusCode: statusCode
-          });
-        });
+        var redirected;
+        try {
+          // Node reads headers as Latin-1: escape() restores raw UTF-8 bytes.
+          redirected = parseUrl(res.headers.location.replace(/[\x80-\xff]+/g, escape), parsed).href;
+        } catch (_) {
+          finishReject(bitmapSubtitleError("INVALID_URL", "Invalid bitmap subtitle redirect URL"));
+          return;
+        }
+        requestRange(redirected, start, end, maxBytes, redirectCount + 1, requestContext).then(
+          finishResolve,
+          finishReject
+        );
+        return;
       }
-    );
+
+      if (statusCode !== 206 && !(statusCode === 200 && start === 0)) {
+        res.resume();
+        if (requestContext) requestContext.requests.delete(req);
+        var isRangeUnsupported =
+          statusCode === 200 || statusCode === 405 || statusCode === 416 || statusCode === 501;
+        finishReject(
+          bitmapSubtitleError(
+            isRangeUnsupported ? "RANGE_UNAVAILABLE" : "RANGE_HTTP_ERROR",
+            isRangeUnsupported
+              ? "Bitmap subtitle source did not honor HTTP Range"
+              : "Bitmap subtitle source returned HTTP " + statusCode,
+            { statusCode: statusCode }
+          )
+        );
+        return;
+      }
+
+      var chunks = [];
+      var received = 0;
+      res.on("data", function (chunk) {
+        if (settled) return;
+        received += chunk.length;
+        if (received > maxBytes) {
+          var sizeError = bitmapSubtitleError(
+            "RANGE_TOO_LARGE",
+            "Bitmap subtitle range exceeded its safety limit"
+          );
+          if (requestContext) requestContext.requests.delete(req);
+          destroyClientRequest(req, sizeError);
+          finishReject(sizeError);
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.once("aborted", function () {
+        if (requestContext) requestContext.requests.delete(req);
+        finishReject(
+          bitmapSubtitleError("RANGE_ABORTED", "Bitmap subtitle range response aborted")
+        );
+      });
+      res.on("error", function () {
+        if (requestContext) requestContext.requests.delete(req);
+        finishReject(
+          bitmapSubtitleError("RANGE_ABORTED", "Bitmap subtitle range response aborted")
+        );
+      });
+      res.on("end", function () {
+        var totalSize = null;
+        var contentRange = String(res.headers["content-range"] || "");
+        var rangeMatch = contentRange.match(/bytes\s+\d+-\d+\/(\d+|\*)/i);
+        if (rangeMatch && rangeMatch[1] !== "*") {
+          totalSize = Number(rangeMatch[1]);
+        } else if (statusCode === 200) {
+          totalSize = Number(res.headers["content-length"] || 0) || null;
+        }
+        if (requestContext) requestContext.requests.delete(req);
+        finishResolve({
+          buffer: Buffer.concat(chunks),
+          totalSize: totalSize,
+          finalUrl: parsed.href,
+          statusCode: statusCode
+        });
+      });
+    });
 
     if (requestContext) requestContext.requests.add(req);
 
     req.setTimeout(REQUEST_TIMEOUT_MS, function () {
-      req.destroy(bitmapSubtitleError("RANGE_TIMEOUT", "Bitmap subtitle range request timed out"));
+      var timeoutError = bitmapSubtitleError(
+        "RANGE_TIMEOUT",
+        "Bitmap subtitle range request timed out"
+      );
+      if (requestContext) requestContext.requests.delete(req);
+      destroyClientRequest(req, timeoutError);
+      finishReject(timeoutError);
     });
     req.on("error", function (error) {
       if (requestContext) requestContext.requests.delete(req);
-      reject(error);
+      finishReject(error);
     });
     req.end();
   });
@@ -518,35 +704,66 @@ function parseHeader(data, totalSize) {
   };
 }
 
-function parseCues(data, timecodeScaleNs) {
+// Files with several styled ASS tracks index every subtitle line, so Cues can
+// hold hundreds of thousands of positions: walk them once, without building an
+// object per position.
+function forEachCue(data, visit) {
   var cuesElement = readElement(data, 0, data.length, false);
   if (!cuesElement || cuesElement.id !== ID_CUES) {
     throw bitmapSubtitleError("INVALID_CUES", "Matroska Cues element is invalid or truncated");
   }
+  var found = false;
+  var pointOffset = cuesElement.dataStart;
+  while (pointOffset < cuesElement.dataEnd) {
+    var point = readElement(data, pointOffset, cuesElement.dataEnd, false);
+    if (!point || point.declaredDataEnd <= pointOffset) break;
+    pointOffset = point.declaredDataEnd;
+    if (point.id !== ID_CUE_POINT) continue;
+    var children = childElements(data, point.dataStart, point.dataEnd);
+    var cueTicks = null;
+    for (var index = 0; index < children.length; index += 1) {
+      if (children[index].id !== ID_CUE_TIME) continue;
+      cueTicks = readUnsigned(data, children[index]);
+      break;
+    }
+    if (cueTicks == null) continue;
+    for (index = 0; index < children.length; index += 1) {
+      if (children[index].id !== ID_CUE_TRACK_POSITIONS) continue;
+      var fields = childElements(data, children[index].dataStart, children[index].dataEnd);
+      var track = null;
+      var clusterPosition = null;
+      var relativePosition = null;
+      var durationTicks = null;
+      // Backwards, so the first of a repeated element wins.
+      for (var field = fields.length - 1; field >= 0; field -= 1) {
+        var id = fields[field].id;
+        if (id === ID_CUE_TRACK) track = readUnsigned(data, fields[field]);
+        else if (id === ID_CUE_CLUSTER_POSITION)
+          clusterPosition = readUnsigned(data, fields[field]);
+        else if (id === ID_CUE_RELATIVE_POSITION)
+          relativePosition = readUnsigned(data, fields[field]);
+        else if (id === ID_CUE_DURATION) durationTicks = readUnsigned(data, fields[field]);
+      }
+      if (track == null || clusterPosition == null) continue;
+      found = true;
+      visit(cueTicks, track, clusterPosition, relativePosition, durationTicks);
+    }
+  }
+  if (!found)
+    throw bitmapSubtitleError("EMPTY_CUES", "Matroska Cues did not contain usable positions");
+}
+
+function parseCues(data, timecodeScaleNs, trackNumber) {
   var cues = [];
-  childElements(data, cuesElement.dataStart, cuesElement.dataEnd).forEach(function (point) {
-    if (point.id !== ID_CUE_POINT) return;
-    var cueTicks = readUnsigned(data, findChild(data, point, ID_CUE_TIME));
-    if (cueTicks == null) return;
-    var timeMs = (cueTicks * timecodeScaleNs) / 1000000;
-    childElements(data, point.dataStart, point.dataEnd).forEach(function (position) {
-      if (position.id !== ID_CUE_TRACK_POSITIONS) return;
-      var track = readUnsigned(data, findChild(data, position, ID_CUE_TRACK));
-      var clusterPosition = readUnsigned(data, findChild(data, position, ID_CUE_CLUSTER_POSITION));
-      var relativePosition = readUnsigned(
-        data,
-        findChild(data, position, ID_CUE_RELATIVE_POSITION)
-      );
-      var durationTicks = readUnsigned(data, findChild(data, position, ID_CUE_DURATION));
-      if (track == null || clusterPosition == null) return;
-      cues.push({
-        timeMs: timeMs,
-        timeTicks: cueTicks,
-        track: track,
-        clusterPosition: clusterPosition,
-        relativePosition: relativePosition,
-        durationTicks: durationTicks
-      });
+  forEachCue(data, function (cueTicks, track, clusterPosition, relativePosition, durationTicks) {
+    if (trackNumber != null && track !== trackNumber) return;
+    cues.push({
+      timeMs: (cueTicks * timecodeScaleNs) / 1000000,
+      timeTicks: cueTicks,
+      track: track,
+      clusterPosition: clusterPosition,
+      relativePosition: relativePosition,
+      durationTicks: durationTicks
     });
   });
   cues.sort(function (left, right) {
@@ -557,9 +774,32 @@ function parseCues(data, timecodeScaleNs) {
       left.track - right.track
     );
   });
-  if (!cues.length)
-    throw bitmapSubtitleError("EMPTY_CUES", "Matroska Cues did not contain usable positions");
   return cues;
+}
+
+// Keeps the raw index and the positions of the last track read from it: only
+// one subtitle track plays at a time, and the raw bytes are several times
+// smaller than one object per position.
+function indexCues(metadata, data) {
+  var clusterPositions = new Set();
+  var cueCount = 0;
+  forEachCue(data, function (cueTicks, track, clusterPosition) {
+    clusterPositions.add(clusterPosition);
+    cueCount += 1;
+  });
+  metadata.cueCount = cueCount;
+  metadata.clusterPositions = Array.from(clusterPositions).sort(function (a, b) {
+    return a - b;
+  });
+  var lastTrack = null;
+  var lastCues = null;
+  metadata.readTrackCues = function (trackNumber) {
+    if (trackNumber !== lastTrack) {
+      lastCues = parseCues(data, metadata.timecodeScaleNs, trackNumber);
+      lastTrack = trackNumber;
+    }
+    return lastCues;
+  };
 }
 
 async function loadMetadata(mediaUrl) {
@@ -600,16 +840,7 @@ async function loadMetadata(mediaUrl) {
         )
       ).buffer;
     }
-    metadata.cues = parseCues(cuesBuffer, metadata.timecodeScaleNs);
-    metadata.clusterPositions = Array.from(
-      new Set(
-        metadata.cues.map(function (cue) {
-          return cue.clusterPosition;
-        })
-      )
-    ).sort(function (a, b) {
-      return a - b;
-    });
+    indexCues(metadata, cuesBuffer);
     setCached(metadataCache, mediaUrl, metadata, METADATA_CACHE_TTL_MS, MAX_METADATA_CACHE_ENTRIES);
     return metadata;
   })();
@@ -687,14 +918,12 @@ function parseBlock(
   var absoluteTicks = clusterTicks + relativeTicks;
   if (absoluteTicks < 0) return null;
   var timestampNs = absoluteTicks * timecodeScaleNs;
-  var durationTicks = Number(blockDurationTicks || 0);
   return {
     timestampMs: timestampNs / 1000000,
     timestampNs: timestampNs,
+    // Null when the file has no duration; 0 is a line that is never visible.
     durationMs:
-      Number.isFinite(durationTicks) && durationTicks > 0
-        ? (durationTicks * timecodeScaleNs) / 1000000
-        : 0,
+      blockDurationTicks == null ? null : (blockDurationTicks * timecodeScaleNs) / 1000000,
     payload: payload,
     blockOrder: Number(blockOrder || 0)
   };
@@ -716,12 +945,12 @@ function parseCluster(data, track, timecodeScaleNs) {
   var frames = [];
   children.forEach(function (child, childIndex) {
     var block = null;
-    var blockDurationTicks = 0;
+    var blockDurationTicks = null;
     if (child.id === ID_SIMPLE_BLOCK) {
       block = child;
     } else if (child.id === ID_BLOCK_GROUP) {
       block = findChild(data, child, ID_BLOCK);
-      blockDurationTicks = readUnsigned(data, findChild(data, child, ID_BLOCK_DURATION)) || 0;
+      blockDurationTicks = readUnsigned(data, findChild(data, child, ID_BLOCK_DURATION));
     }
     if (!block) return;
     var frame = parseBlock(
@@ -746,9 +975,7 @@ function nextClusterPosition(metadata, clusterPosition) {
 }
 
 function selectClusterPositions(metadata, trackNumber, startMs, endMs) {
-  var trackCues = metadata.cues.filter(function (cue) {
-    return cue.track === trackNumber;
-  });
+  var trackCues = metadata.readTrackCues(trackNumber);
   var selected = trackCues.filter(function (cue) {
     return cue.timeMs >= startMs && cue.timeMs <= endMs;
   });
@@ -771,28 +998,30 @@ function selectClusterPositions(metadata, trackNumber, startMs, endMs) {
 
 function getTrackCues(metadata, trackNumber) {
   var seenPositions = new Set();
-  return metadata.cues.filter(function (cue) {
+  return metadata.readTrackCues(trackNumber).filter(function (cue) {
     var key =
       cue.relativePosition == null
         ? String(cue.clusterPosition)
         : cue.clusterPosition + ":" + cue.relativePosition;
-    if (cue.track !== trackNumber || seenPositions.has(key)) return false;
+    if (seenPositions.has(key)) return false;
     seenPositions.add(key);
     return true;
   });
 }
 
+// Several lines can still be on screen when a window begins. The index usually
+// has their duration, so only those are downloaded, however long ago they
+// started. Without it, lines already read keep the end found in their block, and
+// the others are candidates only if they started in the last seconds.
 function selectTextSubtitleCues(metadata, trackNumber, startMs, endMs) {
-  var trackCues = getTrackCues(metadata, trackNumber);
-  var selected = trackCues.filter(function (cue) {
-    return cue.timeMs >= startMs && cue.timeMs <= endMs;
+  return getTrackCues(metadata, trackNumber).filter(function (cue) {
+    if (cue.timeMs >= startMs) return cue.timeMs <= endMs;
+    if (cue.readEndMs != null) return cue.readEndMs > startMs;
+    var durationMs = cue.durationTicks
+      ? (cue.durationTicks * metadata.timecodeScaleNs) / 1000000
+      : MAX_UNTIMED_TEXT_CUE_DURATION_MS;
+    return cue.timeMs + durationMs > startMs;
   });
-  var previous = null;
-  trackCues.forEach(function (cue) {
-    if (cue.timeMs < startMs && (!previous || cue.timeMs > previous.timeMs)) previous = cue;
-  });
-  if (previous && startMs - previous.timeMs <= 30000) selected.unshift(previous);
-  return selected;
 }
 
 function selectTimelineTextTrack(metadata, trackNumber, trackOrdinal) {
@@ -821,9 +1050,217 @@ function selectTimelineTextTrack(metadata, trackNumber, trackOrdinal) {
   return best;
 }
 
+function buildDefaultBitmapTimelineCues(cues) {
+  var starts = cues.map(function (cue) {
+    return Math.max(0, Math.round(Number(cue.startMs) || 0));
+  });
+  var durations = cues.map(function (cue) {
+    var durationMs = Number(cue.durationMs);
+    return Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs) : 0;
+  });
+  var result = [];
+  for (var index = 0; index < starts.length; index += 1) {
+    var startMs = starts[index];
+    var explicit = durations[index];
+    var durationMs = explicit > 0 ? explicit : LAST_MKV_CUE_ESTIMATED_DURATION_MS;
+    if (!(explicit > 0) && index + 1 < starts.length && starts[index + 1] > startMs) {
+      durationMs = Math.max(
+        1,
+        Math.min(MAX_MKV_INTER_CUE_ESTIMATED_DURATION_MS, starts[index + 1] - startMs)
+      );
+    }
+    result.push({ startMs: startMs, durationMs: Math.max(1, durationMs) });
+  }
+  return result;
+}
+
+function pgsDurationPenalty(durationMs) {
+  if (durationMs < 150) return 2.5;
+  if (durationMs < 350) return 0.5;
+  if (durationMs <= 6500) return 0;
+  if (durationMs <= 8500) return 0.35;
+  return 1;
+}
+
+function emitPgsRunCues(starts, durations, runStart, runEnd, outCues) {
+  var length = runEnd - runStart + 1;
+  if (length === 1) {
+    var singleStart = starts[runStart];
+    var singleExplicit = durations[runStart];
+    var singleDuration =
+      singleExplicit >= PGS_MIN_EXPLICIT_DIALOGUE_DURATION_MS
+        ? singleExplicit
+        : LAST_MKV_CUE_ESTIMATED_DURATION_MS;
+    outCues.push({ startMs: singleStart, durationMs: Math.max(1, singleDuration) });
+    return;
+  }
+  var fastPath = (length & 1) === 0;
+  if (fastPath) {
+    for (var pairIndex = 0; pairIndex < length; pairIndex += 2) {
+      var gap = starts[runStart + pairIndex + 1] - starts[runStart + pairIndex];
+      if (gap < PGS_MIN_DISPLAY_DURATION_MS || gap > PGS_MAX_DISPLAY_DURATION_MS) {
+        fastPath = false;
+        break;
+      }
+    }
+  }
+  if (fastPath) {
+    for (var index = runStart; index < runEnd; index += 2) {
+      var displayStart = starts[index];
+      var clearStart = starts[index + 1];
+      var explicit = durations[index];
+      var endTimeMs =
+        explicit >= PGS_MIN_EXPLICIT_DIALOGUE_DURATION_MS
+          ? Math.min(displayStart + explicit, clearStart)
+          : clearStart;
+      if (endTimeMs > displayStart) {
+        outCues.push({ startMs: displayStart, durationMs: endTimeMs - displayStart });
+      }
+    }
+    return;
+  }
+  var costOff = [];
+  var costOn = [];
+  var prevOffFromOn = [];
+  var prevOnReplace = [];
+  for (var init = 0; init < length; init += 1) {
+    costOff.push(Infinity);
+    costOn.push(Infinity);
+    prevOffFromOn.push(-1);
+    prevOnReplace.push(false);
+  }
+  costOn[0] = 0;
+  for (var k = 1; k < length; k += 1) {
+    var currentStart = starts[runStart + k];
+    var previousStart = starts[runStart + k - 1];
+    var dt = currentStart - previousStart;
+    var penalty = pgsDurationPenalty(dt);
+    if (isFinite(costOn[k - 1]) && dt <= PGS_MAX_DISPLAY_DURATION_MS) {
+      var offCost = costOn[k - 1] + penalty;
+      if (offCost < costOff[k]) {
+        costOff[k] = offCost;
+        prevOffFromOn[k] = k - 1;
+      }
+    }
+    if (k >= 2 && isFinite(costOn[k - 2])) {
+      var updateDelta = previousStart - starts[runStart + k - 2];
+      var totalDelta = currentStart - starts[runStart + k - 2];
+      if (
+        updateDelta < 300 &&
+        totalDelta >= PGS_MIN_DISPLAY_DURATION_MS &&
+        totalDelta <= PGS_MAX_DISPLAY_DURATION_MS
+      ) {
+        var replaceCost = costOn[k - 2] + 0.6 + pgsDurationPenalty(totalDelta);
+        if (replaceCost < costOff[k]) {
+          costOff[k] = replaceCost;
+          prevOffFromOn[k] = k - 2;
+        }
+      }
+    }
+    if (k < length - 1) {
+      if (isFinite(costOff[k - 1])) {
+        var onFromOff = costOff[k - 1] + (dt < 40 ? 0.4 : 0);
+        if (onFromOff < costOn[k]) {
+          costOn[k] = onFromOff;
+          prevOnReplace[k] = false;
+        }
+      }
+      if (isFinite(costOn[k - 1]) && dt <= PGS_MAX_DISPLAY_DURATION_MS) {
+        var onFromOn = costOn[k - 1] + 1.15 + penalty;
+        if (onFromOn < costOn[k]) {
+          costOn[k] = onFromOn;
+          prevOnReplace[k] = true;
+        }
+      }
+    }
+  }
+  if (!isFinite(costOff[length - 1])) {
+    for (var fallbackIndex = 0; fallbackIndex < length - 1; fallbackIndex += 1) {
+      var fallbackStart = starts[runStart + fallbackIndex];
+      var fallbackEnd = Math.min(
+        starts[runStart + fallbackIndex + 1],
+        fallbackStart + MAX_MKV_INTER_CUE_ESTIMATED_DURATION_MS
+      );
+      if (fallbackEnd > fallbackStart) {
+        outCues.push({
+          startMs: fallbackStart,
+          durationMs: fallbackEnd - fallbackStart
+        });
+      }
+    }
+    return;
+  }
+  var runCues = [];
+  var cursor = length - 1;
+  var stateOff = true;
+  while (cursor > 0) {
+    if (stateOff) {
+      var displayIndex = prevOffFromOn[cursor];
+      if (displayIndex < 0) break;
+      var runStartMs = starts[runStart + displayIndex];
+      var runEndMs = starts[runStart + cursor];
+      if (runEndMs > runStartMs) {
+        runCues.push({ startMs: runStartMs, durationMs: runEndMs - runStartMs });
+      }
+      cursor = displayIndex;
+      stateOff = false;
+    } else if (prevOnReplace[cursor]) {
+      var replaceStart = starts[runStart + cursor - 1];
+      var replaceEnd = starts[runStart + cursor];
+      if (replaceEnd > replaceStart) {
+        runCues.push({
+          startMs: replaceStart,
+          durationMs: replaceEnd - replaceStart
+        });
+      }
+      cursor -= 1;
+    } else {
+      cursor -= 1;
+      stateOff = true;
+    }
+  }
+  runCues.reverse();
+  runCues.forEach(function (cue) {
+    outCues.push(cue);
+  });
+}
+
+function buildPgsTimelineCues(cues) {
+  var starts = cues
+    .map(function (cue) {
+      return Math.max(0, Math.round(Number(cue.startMs) || 0));
+    })
+    .filter(function (value) {
+      return Number.isFinite(value);
+    });
+  var durations = cues.map(function (cue) {
+    var durationMs = Number(cue.durationMs);
+    return Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs) : 0;
+  });
+  var count = starts.length;
+  if (count < 2) return [];
+  var plausibleExplicit = 0;
+  for (var index = 0; index < count; index += 1) {
+    if (durations[index] >= PGS_MIN_EXPLICIT_DIALOGUE_DURATION_MS) plausibleExplicit += 1;
+  }
+  var hasPlausibleExplicitDurations = plausibleExplicit * 4 >= count * 3;
+  if (hasPlausibleExplicitDurations) return buildDefaultBitmapTimelineCues(cues);
+  var output = [];
+  var runStart = 0;
+  while (runStart < count) {
+    var runEnd = runStart;
+    while (runEnd + 1 < count && starts[runEnd + 1] - starts[runEnd] <= PGS_SILENCE_BOUNDARY_MS) {
+      runEnd += 1;
+    }
+    emitPgsRunCues(starts, durations, runStart, runEnd, output);
+    runStart = runEnd + 1;
+  }
+  return output;
+}
+
 function buildTextSubtitleTimelinePayload(metadata, track) {
   var timecodeScaleMs = Number(metadata.timecodeScaleNs || 1000000) / 1000000;
-  var cues = getTrackCues(metadata, track.number)
+  var rawCues = getTrackCues(metadata, track.number)
     .map(function (cue) {
       var startMs = Math.max(0, Math.round(Number(cue.timeMs) || 0));
       var durationTicks = Number(cue.durationTicks);
@@ -841,6 +1278,13 @@ function buildTextSubtitleTimelinePayload(metadata, track) {
     .sort(function (left, right) {
       return left.startMs - right.startMs;
     });
+  var cues = rawCues;
+  if (isBitmapSubtitleTrack(track)) {
+    cues =
+      getBitmapSubtitleFormat(track) === "pgs"
+        ? buildPgsTimelineCues(rawCues)
+        : buildDefaultBitmapTimelineCues(rawCues);
+  }
   if (cues.length > MAX_TEXT_SUBTITLE_TIMELINE_CUES) {
     throw bitmapSubtitleError(
       "TIMELINE_TOO_LARGE",
@@ -959,12 +1403,12 @@ function findCuedBlockElement(data, track) {
 
 function parseCuedBlock(data, element, track, cue, timecodeScaleNs) {
   var block = null;
-  var blockDurationTicks = 0;
+  var blockDurationTicks = null;
   if (element.id === ID_SIMPLE_BLOCK) {
     block = element;
   } else if (element.id === ID_BLOCK_GROUP) {
     block = findChild(data, element, ID_BLOCK);
-    blockDurationTicks = readUnsigned(data, findChild(data, element, ID_BLOCK_DURATION)) || 0;
+    blockDurationTicks = readUnsigned(data, findChild(data, element, ID_BLOCK_DURATION));
   }
   if (!block) {
     throw invalidCuePosition("CueRelativePosition did not reference a subtitle block", {
@@ -992,21 +1436,18 @@ function parseCuedBlock(data, element, track, cue, timecodeScaleNs) {
     throw bitmapSubtitleError("BLOCK_TOO_LARGE", "Bitmap subtitle block exceeded its safety limit");
   }
   var timestampNs = cue.timeTicks * timecodeScaleNs;
-  var durationTicks = blockDurationTicks || Number(cue.durationTicks || 0);
+  var durationTicks = blockDurationTicks == null ? cue.durationTicks || null : blockDurationTicks;
   return {
     timestampMs: cue.timeMs,
     timestampNs: timestampNs,
-    durationMs:
-      Number.isFinite(durationTicks) && durationTicks > 0
-        ? (durationTicks * timecodeScaleNs) / 1000000
-        : 0,
+    durationMs: durationTicks == null ? null : (durationTicks * timecodeScaleNs) / 1000000,
     payload: payload,
     blockOrder: cue.relativePosition,
     clusterPosition: cue.clusterPosition
   };
 }
 
-async function loadCuedBlockFrame(mediaUrl, metadata, track, cue, requestContext) {
+async function loadCuedBlockFrame(mediaUrl, metadata, track, cue, requestContext, shared) {
   if (cue.relativePosition == null || cue.relativePosition < 0) {
     throw invalidCuePosition("Cue has no usable CueRelativePosition", {
       clusterPosition: cue.clusterPosition
@@ -1021,16 +1462,33 @@ async function loadCuedBlockFrame(mediaUrl, metadata, track, cue, requestContext
       relativePosition: cue.relativePosition
     });
   }
-  var probeBytes = Math.min(CUED_BLOCK_PROBE_BYTES + MAX_CLUSTER_HEADER_BYTES, availableBytes);
-  var response = await requestRange(
-    mediaUrl,
-    probeStart,
-    probeStart + probeBytes - 1,
-    CUED_BLOCK_PROBE_BYTES + MAX_CLUSTER_HEADER_BYTES,
-    0,
-    requestContext
-  );
-  var element = findCuedBlockElement(response.buffer, track);
+  // Effect-heavy ASS stores thousands of small blocks side by side, so nearby
+  // cues read the same probe instead of downloading it again for every line.
+  var probe = shared.probe;
+  if (
+    !probe ||
+    probeStart < probe.start ||
+    probeStart + MIN_SHARED_PROBE_BLOCK_BYTES > probe.end ||
+    clusterEnd !== probe.clusterEnd
+  ) {
+    var probeBytes = Math.min(CUED_BLOCK_PROBE_BYTES + MAX_CLUSTER_HEADER_BYTES, availableBytes);
+    probe = {
+      start: probeStart,
+      end: probeStart + probeBytes,
+      clusterEnd: clusterEnd,
+      request: requestRange(
+        mediaUrl,
+        probeStart,
+        probeStart + probeBytes - 1,
+        CUED_BLOCK_PROBE_BYTES + MAX_CLUSTER_HEADER_BYTES,
+        0,
+        requestContext
+      )
+    };
+    shared.probe = probe;
+  }
+  var probeData = (await probe.request).buffer.slice(probeStart - probe.start);
+  var element = findCuedBlockElement(probeData, track);
   var absoluteStart = element ? probeStart + element.start : probeStart;
   var elementAvailableBytes = clusterEnd - absoluteStart;
   if (
@@ -1043,7 +1501,7 @@ async function loadCuedBlockFrame(mediaUrl, metadata, track, cue, requestContext
       relativePosition: cue.relativePosition
     });
   }
-  var blockData = response.buffer.slice(element.start);
+  var blockData = probeData.slice(element.start);
   if (blockData.length < element.totalSize) {
     blockData = (
       await requestRange(
@@ -1069,9 +1527,17 @@ async function loadCuedBlockFrame(mediaUrl, metadata, track, cue, requestContext
   return parseCuedBlock(blockData, element, track, cue, metadata.timecodeScaleNs);
 }
 
+function getReadEndMs(frame) {
+  return (
+    frame.timestampMs +
+    (frame.durationMs == null ? MAX_UNTIMED_TEXT_CUE_DURATION_MS : frame.durationMs)
+  );
+}
+
 async function loadCueFrames(mediaUrl, metadata, track, cues, requestContext) {
   var directCues = [];
   var fallbackPositions = [];
+  var shared = { probe: null };
   cues.forEach(function (cue) {
     if (cue.relativePosition == null) fallbackPositions.push(cue.clusterPosition);
     else directCues.push(cue);
@@ -1087,7 +1553,14 @@ async function loadCueFrames(mediaUrl, metadata, track, cues, requestContext) {
       var cachedFrame = getCachedCuedFrame(cacheKey);
       if (cachedFrame) return { frame: cachedFrame };
       try {
-        var frame = await loadCuedBlockFrame(mediaUrl, metadata, track, cue, requestContext);
+        var frame = await loadCuedBlockFrame(
+          mediaUrl,
+          metadata,
+          track,
+          cue,
+          requestContext,
+          shared
+        );
         setCachedCuedFrame(cacheKey, frame);
         if (requestContext && requestContext.cancelled) {
           throw bitmapSubtitleError("REQUEST_SUPERSEDED", "Bitmap subtitle request was superseded");
@@ -1104,8 +1577,11 @@ async function loadCueFrames(mediaUrl, metadata, track, cues, requestContext) {
     }
   );
   var frames = [];
-  directResults.forEach(function (result) {
-    if (result.frame) frames.push(result.frame);
+  directResults.forEach(function (result, index) {
+    if (result.frame) {
+      frames.push(result.frame);
+      directCues[index].readEndMs = getReadEndMs(result.frame);
+    }
     if (result.fallbackClusterPosition != null) {
       fallbackPositions.push(result.fallbackClusterPosition);
     }
@@ -1115,16 +1591,24 @@ async function loadCueFrames(mediaUrl, metadata, track, cues, requestContext) {
     frames = frames.filter(function (frame) {
       return !fallbackClusters.has(frame.clusterPosition);
     });
-    frames.push.apply(
-      frames,
-      await loadClusterFrames(
-        mediaUrl,
-        metadata,
-        track,
-        Array.from(fallbackClusters),
-        requestContext
-      )
+    var clusterFrames = await loadClusterFrames(
+      mediaUrl,
+      metadata,
+      track,
+      Array.from(fallbackClusters),
+      requestContext
     );
+    var clusterEnds = new Map();
+    clusterFrames.forEach(function (frame) {
+      var endMs = clusterEnds.get(frame.clusterPosition) || 0;
+      clusterEnds.set(frame.clusterPosition, Math.max(endMs, getReadEndMs(frame)));
+    });
+    cues.forEach(function (cue) {
+      if (clusterEnds.has(cue.clusterPosition)) {
+        cue.readEndMs = clusterEnds.get(cue.clusterPosition);
+      }
+    });
+    frames.push.apply(frames, clusterFrames);
   }
   frames.sort(compareFrames);
   return frames;
@@ -1158,17 +1642,28 @@ function isTextSubtitleTrack(track) {
   );
 }
 
+function isTimelineSubtitleTrack(track) {
+  return isTextSubtitleTrack(track) || isBitmapSubtitleTrack(track);
+}
+
 function findTextSubtitleTrack(metadata, trackNumber, trackOrdinal) {
-  var normalizedTrackNumber = Math.trunc(Number(trackNumber));
-  if (Number.isFinite(normalizedTrackNumber) && normalizedTrackNumber > 0) {
-    var exactTrack = metadata.tracks.find(function (entry) {
-      return entry.number === normalizedTrackNumber && isTextSubtitleTrack(entry);
-    });
-    if (exactTrack) return exactTrack;
+  if (trackNumber != null && trackNumber !== "") {
+    var normalizedTrackNumber = Math.trunc(Number(trackNumber));
+    if (Number.isFinite(normalizedTrackNumber) && normalizedTrackNumber > 0) {
+      var exactTrack = metadata.tracks.find(function (entry) {
+        return entry.number === normalizedTrackNumber && isTimelineSubtitleTrack(entry);
+      });
+      if (exactTrack) return exactTrack;
+    }
   }
 
   var normalizedTrackOrdinal = Math.trunc(Number(trackOrdinal));
-  if (!Number.isFinite(normalizedTrackOrdinal) || normalizedTrackOrdinal < 0) {
+  if (
+    trackOrdinal == null ||
+    trackOrdinal === "" ||
+    !Number.isFinite(normalizedTrackOrdinal) ||
+    normalizedTrackOrdinal < 0
+  ) {
     return null;
   }
   return metadata.tracks.filter(isTextSubtitleTrack)[normalizedTrackOrdinal] || null;
@@ -1178,7 +1673,8 @@ function isAssSubtitleCodec(value) {
   var text = String(value || "").trim();
   if (!text) return false;
   return (
-    /^S_TEXT\/(?:ASS|SSA)$/i.test(text) ||
+    // S_ASS and S_SSA are the deprecated ids old Matroska files still use.
+    /^S_(?:TEXT\/)?(?:ASS|SSA)$/i.test(text) ||
     /^(?:text\/x-ass|application\/x-ass|text\/x-ssa|application\/x-ssa)$/i.test(text) ||
     /^(?:ass|ssa|advanced substation alpha|substation alpha)$/i.test(text)
   );
@@ -1241,9 +1737,7 @@ function parseAssTimestampMs(value) {
     .trim()
     .match(/^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$/);
   if (!match) return NaN;
-  var fraction = String(match[4] || "0")
-    .slice(0, 3)
-    .padEnd(3, "0");
+  var fraction = (String(match[4] || "0") + "000").slice(0, 3);
   return (
     Number(match[1]) * 3600000 +
     Number(match[2]) * 60000 +
@@ -1366,27 +1860,23 @@ function getTextCueEndMs(frame, nextFrame) {
   // Matroska packet text has no timing fields. Prefer the enclosing block's
   // duration, then the next packet; keep the embedded-timestamp path only as
   // a compatibility fallback for legacy non-Matroska payloads.
-  var durationMs = Number(frame && frame.durationMs);
-  if (Number.isFinite(durationMs) && durationMs > 0) {
-    return startMs + Math.min(durationMs, MAX_TEXT_CUE_DURATION_MS);
-  }
+  if (frame.durationMs != null) return startMs + frame.durationMs;
   var nextStartMs = Number(nextFrame && nextFrame.timestampMs);
   if (Number.isFinite(nextStartMs) && nextStartMs > startMs) {
-    return Math.min(nextStartMs, startMs + MAX_TEXT_CUE_DURATION_MS);
+    return Math.min(nextStartMs, startMs + MAX_UNTIMED_TEXT_CUE_DURATION_MS);
   }
   var embeddedDurationMs = getEmbeddedAssCueDurationMs(frame);
   if (embeddedDurationMs > 0) {
-    return startMs + Math.min(embeddedDurationMs, MAX_TEXT_CUE_DURATION_MS);
+    return startMs + embeddedDurationMs;
   }
   return startMs + DEFAULT_TEXT_CUE_DURATION_MS;
 }
 
 function selectTextFramesInRange(frames, startMs, endMs) {
-  var contextStartMs = Math.max(0, startMs - 30000);
-  var candidates = uniqueFramesInRange(frames, contextStartMs, endMs);
+  var candidates = uniqueFramesInRange(frames, 0, endMs);
   return candidates.filter(function (frame, index) {
     var cueEndMs = getTextCueEndMs(frame, candidates[index + 1]);
-    return frame.timestampMs < endMs && cueEndMs > startMs;
+    return frame.timestampMs < endMs && cueEndMs > Math.max(startMs, frame.timestampMs);
   });
 }
 
@@ -1547,7 +2037,13 @@ function buildAssSubtitleBody(track, frames) {
     var line = buildAssDialogueLine(track, frame, frames[index + 1]);
     if (line) events.push(line);
   });
-  return normalizeAssHeader(track && track.codecPrivate) + events.join("\n") + "\n";
+  var header = normalizeAssHeader(track && track.codecPrivate);
+  // Players skip Dialogue lines outside [Events], and other sections can follow it.
+  var eventsHeading = /^\s*\[Events\]\s*$/im.exec(header);
+  var insertAt = eventsHeading.index + eventsHeading[0].length;
+  var nextSection = header.slice(insertAt).search(/^[ \t]*\[.*\]/m);
+  insertAt = nextSection < 0 ? header.length : insertAt + nextSection;
+  return header.slice(0, insertAt) + events.join("\n") + "\n" + header.slice(insertAt);
 }
 
 async function mapWithConcurrency(items, concurrency, iteratee) {
@@ -2253,11 +2749,26 @@ function cancelActiveTextWindowRequest(activeKey) {
 function cancelRequestContext(requestContext) {
   requestContext.cancelled = true;
   requestContext.requests.forEach(function (activeRequest) {
-    activeRequest.destroy(
+    destroyClientRequest(
+      activeRequest,
       bitmapSubtitleError("REQUEST_SUPERSEDED", "Bitmap subtitle request was superseded")
     );
   });
   requestContext.requests.clear();
+  if (requestContext.agents && !requestContext.sharedAgents)
+    destroyRangeAgents(requestContext.agents);
+  requestContext.agents = null;
+}
+
+function destroyRangeAgents(agents) {
+  Object.keys(agents).forEach(function (protocol) {
+    var agent = agents[protocol];
+    if (agent && typeof agent.destroy === "function") {
+      try {
+        agent.destroy();
+      } catch (_) {}
+    }
+  });
 }
 
 async function prepareBitmapSubtitleSource(options) {
@@ -2276,7 +2787,7 @@ async function prepareBitmapSubtitleSource(options) {
         })
       )
     ),
-    cueCount: metadata.cues.length
+    cueCount: metadata.cueCount
   };
 }
 
@@ -2304,7 +2815,10 @@ module.exports = {
     parseCues: parseCues,
     readElement: readElement,
     requestRange: requestRange,
-    cancelRequestContext: cancelRequestContext
+    createRangeRequestContext: createRangeRequestContext,
+    cancelRequestContext: cancelRequestContext,
+    createRangeAgents: createRangeAgents,
+    destroyRangeAgents: destroyRangeAgents
   },
   getBitmapSubtitleWindow: getBitmapSubtitleWindow,
   getEmbeddedTextSubtitleWindow: getEmbeddedTextSubtitleWindow,
@@ -2312,12 +2826,15 @@ module.exports = {
   prepareBitmapSubtitleSource: prepareBitmapSubtitleSource,
   clearBitmapSubtitleCaches: clearBitmapSubtitleCaches,
   _test: {
+    legacyTrustedCa: legacyTrustedCa,
     parseHeader: parseHeader,
     parseCues: parseCues,
     parseCluster: parseCluster,
     getTrackCues: getTrackCues,
     selectTimelineTextTrack: selectTimelineTextTrack,
     buildTextSubtitleTimelinePayload: buildTextSubtitleTimelinePayload,
+    buildDefaultBitmapTimelineCues: buildDefaultBitmapTimelineCues,
+    buildPgsTimelineCues: buildPgsTimelineCues,
     loadCueFrames: loadCueFrames,
     requestRange: requestRange,
     cancelRequestContext: cancelRequestContext,

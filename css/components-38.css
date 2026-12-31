@@ -70,7 +70,6 @@
   transform: scaleX(0);
   transform-origin: left center;
   background: rgba(30, 30, 30, 0.85);
-  will-change: transform;
 }
 
 .player-aspect-toast {
@@ -269,7 +268,7 @@
 .series-detail-shell {
   position: relative;
   width: 100vw;
-  height: 100vh;
+  height: var(--app-screen-height, 100vh);
   overflow: hidden;
 }
 
@@ -306,7 +305,7 @@
 .series-detail-content {
   position: relative;
   z-index: 1;
-  height: 100vh;
+  height: var(--app-screen-height, 100vh);
   overflow-y: auto;
   overflow-x: hidden;
   padding: 30px 32px 120px;
@@ -407,14 +406,4 @@
   margin: 0 0 10px;
   font-size: 30px;
   color: rgba(237, 244, 251, 0.74);
-}
-
-.series-detail-meta {
-  margin: 18px 0 26px;
-  font-size: 34px;
-  color: rgba(233, 241, 250, 0.86);
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
 }

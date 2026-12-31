@@ -1,4 +1,3 @@
-/* eslint-disable no-unused-vars */
 import * as internals from "./playerScreenContext.js";
 
 export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
@@ -67,6 +66,7 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       this.pendingWebOsAudioSelection = null;
       console.warn("webOS audio track selection failed", detail?.error || detail);
       this.invalidateTrackDialogCaches();
+      this.ensureSupportedAudioTrackSelected();
       this.renderControlButtons();
       this.renderAudioDialog();
       if (this.startupAudioGateActive && this.startupAudioPreferenceApplied) {
@@ -83,6 +83,8 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
     if (this.isStartupErrorVisible()) {
       return;
     }
+    const mountToken = this.playerMountToken;
+    const errorPlaybackUrl = this.activePlaybackUrl;
     this.seekLoading = false;
     this.bufferingActive = false;
     this.seekLoadingBaselineSeconds = null;
@@ -186,6 +188,9 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
     if (!this.hasPresentedPlaybackFrame && (mediaErrorCode === 2 || mediaErrorCode === 3 || mediaErrorCode === 4)) {
       if (currentEngineFsState) {
         const stats = await this.fetchCurrentEngineFsStats({ timeoutMs: 2500 });
+        if (!this.playerRouteActive || this.playerMountToken !== mountToken || this.activePlaybackUrl !== errorPlaybackUrl) {
+          return;
+        }
         if (this.shouldRetryEngineFsStartupError(stats)) {
           this.scheduleEngineFsStartupRetry({ mediaErrorCode, stats });
           return;
@@ -219,6 +224,25 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
         return;
       }
 
+      // webOS 6 refuses an MKV that declares FLAC or Opus audio (#2085).
+      if (
+        !currentEngineFsState &&
+        mediaErrorCode === 4 &&
+        this.isCurrentSourceLikelyMkv(this.activePlaybackUrl, currentSourceCandidate) &&
+        (await PlayerController.startWebOsCompatibleAudioPlayback?.())
+      ) {
+        if (!this.playerRouteActive || this.playerMountToken !== mountToken || this.activePlaybackUrl !== errorPlaybackUrl) {
+          return;
+        }
+        this.lastPlaybackErrorAt = 0;
+        this.loadingVisible = true;
+        this.updateLoadingVisibility();
+        // The hidden tracks stay listed, as unsupported, like DTS without conversion.
+        this.embeddedAudioTracks = this.normalizeEmbeddedAudioTracks(this.embeddedAudioTracks.map((track) => track.raw));
+        this.refreshTrackDialogs();
+        return;
+      }
+
       this.markPlaybackSourceFailed(this.activePlaybackUrl);
       const targetEngine =
         !terminalHlsHttpFailure && typeof PlayerController.getAlternativePlaybackEngine === "function"
@@ -245,10 +269,18 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
         return;
       }
       this.markPlaybackSourceFailed(this.activePlaybackUrl);
-      if (this.tryVidaaAutoPlayNextSource(currentSourceCandidate, { mediaErrorCode })) {
-        return;
-      }
-      const startupErrorMessage = this.getStartupErrorMessage(mediaErrorCode, playbackErrorDetail, currentSourceCandidate);
+      // The controller also maps unknown AVPlay failures to code 4.
+      const unknownAvPlayError =
+        eventDetail.playbackEngine === "tizen-avplay" &&
+        mediaErrorCode === 4 &&
+        !eventDetail.avplayErrorDetail &&
+        ["", "unknown error", "undefined: unknown error", "null: unknown error", "unknownerror: unknown error", "[object object]"].includes(
+          avplayError.trim()
+        ) &&
+        !this.resolvePlaybackHttpStatus(playbackErrorDetail);
+      const startupErrorMessage = unknownAvPlayError
+        ? internals.t("player_error_stream_load_failed", {}, "Playback failed to load")
+        : this.getStartupErrorMessage(mediaErrorCode, playbackErrorDetail, currentSourceCandidate);
       this.clearPlaybackStallGuard();
       this.releaseStartupAudioGate({ resume: false });
       if (this.tryServerPlaybackFallback?.(currentSourceCandidate)) return;
@@ -258,7 +290,9 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
         eventDetail,
         streamCandidate: currentSourceCandidate,
         playbackUrl: this.activePlaybackUrl,
-        reason: "startup-media-error"
+        reason: "startup-media-error",
+        // An empty list skips diagnostics, including the URL embedded in the source ID.
+        details: unknownAvPlayError ? [] : null
       });
       console.warn("Playback failed during startup", {
         url: this.activePlaybackUrl,
@@ -268,58 +302,96 @@ export function createPlayerVideoEventHandlers(video, isTizenAvPlayPlayback) {
       return;
     }
 
-    const isTizenAvPlayConnectionFailure =
-      isTizenAvPlayPlayback() &&
+    const eventPlaybackEngine = String(eventDetail?.playbackEngine || "").trim();
+    const isTizenAvPlayErrorEvent =
+      isTizenAvPlayPlayback() || (Boolean(internals.Environment?.isTizen?.()) && eventPlaybackEngine === "tizen-avplay");
+    const isTizenAvPlayRecoverableMidPlaybackError =
+      isTizenAvPlayErrorEvent &&
       !currentEngineFsState &&
       !terminalHlsHttpFailure &&
-      mediaErrorCode === 2 &&
-      avplayError === "player_error_connection_failed";
-    if (this.hasPresentedPlaybackFrame && isTizenAvPlayConnectionFailure && this.scheduleTizenAvPlayConnectionErrorRetry?.()) {
-      return;
-    }
-
-    if (this.recoverVidaaPlaybackError(currentSourceCandidate, mediaErrorCode)) {
-      return;
-    }
-
-    if (this.tryServerPlaybackFallback?.(currentSourceCandidate)) return;
-    this.markPlaybackSourceFailed(this.activePlaybackUrl);
-
-    this.clearPlaybackStallGuard();
-    this.releaseStartupAudioGate({ resume: false });
-    this.loadingVisible = false;
-    this.bufferingActive = false;
-    this.paused = true;
-    this.dismissPauseOverlay();
-    this.updateLoadingVisibility();
-    this.setControlsVisible(true, { focus: false });
-    if (this.currentEngineFsStream) {
-      logEngineFsDebug("EngineFS playback failed; keeping torrent alive until player exit or source change", {
-        reason: "playback-error",
-        infoHash: this.currentEngineFsStream.infoHash,
-        fileIdx: this.currentEngineFsStream.fileIdx
+      ((mediaErrorCode === 2 &&
+        (avplayError === "player_error_connection_failed" || avplayError === "player_error_backend_disconnected")) ||
+        avplayError === "player_error_generic" ||
+        // A live channel that already played is not an unsupported format: the
+        // server sent something broken, and reopening it joins the live edge.
+        PlayerController.isLivePlaybackItemType?.() === true);
+    // hls.js reports a decode error only after its own media resets failed (#2702).
+    const isTizenHlsJsDecodeError = Boolean(internals.Environment?.isTizen?.()) && eventPlaybackEngine === "hls.js" && mediaErrorCode === 3;
+    // After a format error AVPlay keeps failing on valid segments too (#2340).
+    const nextLiveEngine =
+      this.hasPresentedPlaybackFrame &&
+      ((isTizenAvPlayRecoverableMidPlaybackError && mediaErrorCode === 4) || isTizenHlsJsDecodeError) &&
+      PlayerController.isLivePlaybackItemType?.() === true
+        ? PlayerController.getAlternativePlaybackEngine?.(this.activePlaybackUrl)
+        : null;
+    if (nextLiveEngine) {
+      console.warn("Live playback failed; switching player engine", { from: eventPlaybackEngine, to: nextLiveEngine });
+      this.loadingVisible = true;
+      this.updateLoadingVisibility();
+      void this.playStreamByUrl(this.activePlaybackUrl, {
+        preservePanel: true,
+        resetSilentAudioState: false,
+        preservePlaybackRecoveryState: true,
+        forceEngine: nextLiveEngine,
+        sourceCandidate: currentSourceCandidate
       });
+      return;
     }
-    // Keep source switching user-initiated after an in-playback failure. Opening
-    // the panel here steals focus from the player (notably on webOS) and differs
-    // from Android TV, where fatal playback errors do not open Sources. VIDAA opens
-    // it (see reportPlaybackFailureToSources).
-    this.reportPlaybackFailureToSources(
-      `${this.mediaErrorMessage(mediaErrorCode, playbackErrorDetail, currentSourceCandidate)}. Choose another source manually.`,
-      {
-        mediaErrorCode,
-        detail: playbackErrorDetail,
-        eventDetail,
-        streamCandidate: currentSourceCandidate,
-        playbackUrl: this.activePlaybackUrl,
-        reason: "media-error"
-      }
-    );
+    if (
+      this.hasPresentedPlaybackFrame &&
+      isTizenAvPlayRecoverableMidPlaybackError &&
+      this.scheduleTizenAvPlayConnectionErrorRetry?.({ engine: eventPlaybackEngine || PlayerController.playbackEngine })
+    ) {
+      return;
+    }
 
-    console.warn("Playback failed", {
-      url: this.activePlaybackUrl,
-      mediaErrorCode
-    });
+    const midPlaybackErrorMessage = this.getStartupErrorMessage(mediaErrorCode, playbackErrorDetail, currentSourceCandidate);
+    const midPlaybackErrorOptions = {
+      mediaErrorCode,
+      detail: playbackErrorDetail,
+      eventDetail,
+      streamCandidate: currentSourceCandidate,
+      playbackUrl: this.activePlaybackUrl,
+      reason: "media-error"
+    };
+    const presentMidPlaybackError = () => {
+      this.markPlaybackSourceFailed(this.activePlaybackUrl);
+
+      this.paused = true;
+      this.dismissPauseOverlay();
+      if (this.currentEngineFsStream) {
+        logEngineFsDebug("EngineFS playback failed; keeping torrent alive until player exit or source change", {
+          reason: "playback-error",
+          infoHash: this.currentEngineFsStream.infoHash,
+          fileIdx: this.currentEngineFsStream.fileIdx
+        });
+      }
+      // The native session is gone, so PLAY cannot resume it. Android shows its
+      // error screen for any fatal error, before or after the first frame.
+      this.showStartupError(midPlaybackErrorMessage, midPlaybackErrorOptions);
+
+      console.warn("Playback failed", {
+        url: this.activePlaybackUrl,
+        mediaErrorCode
+      });
+    };
+
+    // The native error handler already ended the old session; stop observing it
+    // before an expired-link refresh can wait up to 15s for fresh sources.
+    PlayerController.cancelProxyRedirectObservation?.();
+    PlayerController.cancelProxyRedirectObservation = null;
+    if (
+      !currentEngineFsState &&
+      this.tryRefreshExpiredLinkAfterError?.(midPlaybackErrorMessage, {
+        ...midPlaybackErrorOptions,
+        onFailure: presentMidPlaybackError
+      })
+    ) {
+      return;
+    }
+    if (this.tryServerPlaybackFallback?.(currentSourceCandidate)) return;
+
+    presentMidPlaybackError();
   };
 
   return { onWebOsAudioTrackSelectionChanged, onAvPlaySubtitleChange, onError };

@@ -1,3 +1,4 @@
+// Adapted from boulete31/nuvio-vidaa (GPL-3.0), tested there on a Hisense M2SE Pro.
 import { getEditableTextTarget, getTextInputTarget } from "../nativeTextInput.js";
 import { normalizeKeyEvent } from "../sharedKeys.js";
 
@@ -26,7 +27,7 @@ export function isVidaaTextInputEditingActive(event = null, documentRef = global
   return Boolean(editingTarget(event, documentRef));
 }
 
-export function shouldPreserveVidaaTextInputKey(event, documentRef = globalThis.document) {
+function shouldPreserveVidaaTextInputKey(event, documentRef = globalThis.document) {
   const target = editingTarget(event, documentRef);
   if (!target) return false;
   const code = getVidaaTextInputKeyCode(event);

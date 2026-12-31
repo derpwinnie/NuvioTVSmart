@@ -3,6 +3,11 @@ import { safeApiCall } from "../../core/network/safeApiCall.js";
 import { LocalStore } from "../../core/storage/localStore.js";
 import { ProfileManager } from "../../core/profile/profileManager.js";
 import { AddonApi } from "../remote/api/addonApi.js";
+import { mapWithConcurrency } from "../../core/network/mapWithConcurrency.js";
+import {
+  CONSTRAINED_MANIFEST_REFRESH_CONCURRENCY,
+  getConstrainedRequestConcurrency
+} from "./constrainedFanout.js";
 
 const ADDON_URLS_KEY = "installedAddonUrls";
 const ADDON_DISPLAY_NAMES_KEY = "installedAddonDisplayNames";
@@ -44,6 +49,10 @@ class AddonRepository {
     this.changeListeners = new Set();
     this.manifestChangeListeners = new Set();
     this.restoreManifestCache();
+  }
+
+  getManifestRequestConcurrency() {
+    return getConstrainedRequestConcurrency(CONSTRAINED_MANIFEST_REFRESH_CONCURRENCY);
   }
 
   restoreManifestCache() {
@@ -230,19 +239,6 @@ class AddonRepository {
         })
       : null;
     return !readBooleanFlag(profile?.usesPrimaryAddons ?? profile?.uses_primary_addons);
-  }
-
-  getKnownStorageProfileIds() {
-    const storedProfiles = LocalStore.get(PROFILES_KEY, null);
-    const ids = Array.isArray(storedProfiles)
-      ? storedProfiles
-          .map((profile) => String(profile?.id || profile?.profileIndex || "").trim())
-          .filter(Boolean)
-      : [];
-    if (!ids.includes("1")) {
-      ids.unshift("1");
-    }
-    return Array.from(new Set(ids));
   }
 
   isProfileScopedEnvelope(value) {
@@ -567,11 +563,17 @@ class AddonRepository {
     }
 
     const request = (async () => {
-      const result = await safeApiCall(() =>
-        AddonApi.getManifest(manifestUrl, timeoutMs === undefined ? {} : { timeoutMs })
-      );
+      // Android maps the manifest inside its safe call, so one malformed manifest
+      // fails only its own add-on instead of rejecting every installed add-on.
+      const result = await safeApiCall(async () => {
+        const data = await AddonApi.getManifest(
+          manifestUrl,
+          timeoutMs === undefined ? {} : { timeoutMs }
+        );
+        return this.mapManifest(data, cleanBaseUrl);
+      });
       if (result.status === "success") {
-        const addon = this.mapManifest(result.data, cleanBaseUrl);
+        const addon = result.data;
         this.setManifestCacheEntry(cleanBaseUrl, addon);
         this.manifestErrorCache.delete(cleanBaseUrl);
         return { status: "success", data: this.withDisplayNameOverride(addon) };
@@ -644,14 +646,17 @@ class AddonRepository {
       const previous = new Map(
         urls.map((url) => [url, JSON.stringify(this.manifestCache.get(url) || null)])
       );
-      await Promise.all(
-        urls.map((url) =>
-          this.fetchAddon(url, {
-            force: true,
-            timeoutMs
-          })
-        )
-      );
+      const fetchManifest = (url) =>
+        this.fetchAddon(url, {
+          force: true,
+          timeoutMs
+        });
+      const concurrency = Math.trunc(Number(this.getManifestRequestConcurrency?.() || 0));
+      if (concurrency > 0) {
+        await mapWithConcurrency(urls, concurrency, fetchManifest);
+      } else {
+        await Promise.all(urls.map(fetchManifest));
+      }
       const changed = urls.some(
         (url) => JSON.stringify(this.manifestCache.get(url) || null) !== previous.get(url)
       );
@@ -735,19 +740,25 @@ class AddonRepository {
     }
 
     const request = (async () => {
-      const fetched = await Promise.all(
-        urls.map((url) =>
-          this.fetchAddon(url, {
-            force,
-            preferCache: !force,
-            timeoutMs
-          })
-        )
-      );
+      const fetchManifest = (url) =>
+        this.fetchAddon(url, {
+          force,
+          preferCache: !force,
+          timeoutMs
+        });
+      const concurrency = Math.trunc(Number(this.getManifestRequestConcurrency?.() || 0));
+      const fetched =
+        concurrency > 0
+          ? await mapWithConcurrency(urls, concurrency, fetchManifest)
+          : await Promise.all(urls.map(fetchManifest));
 
-      const addons = fetched
-        .filter((result) => result.status === "success")
-        .map((result) => result.data);
+      // Android keeps an installed add-on in the list even when its manifest
+      // cannot be loaded (placeholder with no catalogs or resources). Dropping
+      // it hides the add-on from the manager, and the next Save rewrites the
+      // installed list without it, silently uninstalling it.
+      const addons = fetched.map((result, index) =>
+        result.status === "success" ? result.data : this.placeholderAddon(urls[index])
+      );
 
       const displayAddons = this.applyDisplayNames(addons);
       if (
@@ -838,22 +849,6 @@ class AddonRepository {
     this.invalidateInstalledAddonsCache();
     this.notifyAddonsChanged("remove");
     return true;
-  }
-
-  async refreshAddon(url) {
-    const clean = this.normalizeCinemetaUrl(this.canonicalizeUrl(url));
-    if (!clean) {
-      return { status: "error", message: "Invalid addon URL" };
-    }
-
-    this.deleteManifestCacheEntry(clean);
-    this.manifestErrorCache.delete(clean);
-    this.invalidateInstalledAddonsCache();
-    const result = await this.fetchAddon(clean, { force: true });
-    if (result.status === "success") {
-      this.notifyAddonsChanged("refresh");
-    }
-    return result;
   }
 
   async setAddonOrder(urls, options = {}) {
@@ -966,6 +961,26 @@ class AddonRepository {
     });
   }
 
+  placeholderAddon(url) {
+    const baseUrl = this.canonicalizeUrl(url);
+    const name = baseUrl.split("?")[0].split("/").filter(Boolean).pop() || baseUrl;
+    return {
+      id: baseUrl,
+      name,
+      displayName: name,
+      // Android's placeholder carries no version; the add-on row must not show one.
+      version: "",
+      description: null,
+      logo: null,
+      baseUrl,
+      types: [],
+      rawTypes: [],
+      idPrefixes: [],
+      catalogs: [],
+      resources: []
+    };
+  }
+
   mapManifest(manifest = {}, baseUrl) {
     const types = (manifest.types || []).map((value) => String(value).trim()).filter(Boolean);
     const catalogs = (manifest.catalogs || []).map((catalog) => ({
@@ -1002,15 +1017,22 @@ class AddonRepository {
       value === true ||
       (typeof value === "string" && value.trim().toLowerCase() === "true") ||
       (typeof value === "number" && value !== 0);
-    const addExtra = (name, isRequired = false, options = null) => {
+    const addExtra = (name, isRequired = false, options = null, defaultValue = null) => {
       const normalizedName = String(name || "").trim();
       if (!normalizedName) {
         return;
       }
+      const normalizedDefault =
+        typeof defaultValue === "string" && defaultValue.trim() ? defaultValue : null;
       const existing = extras.find(
         (entry) => entry.name.toLowerCase() === normalizedName.toLowerCase()
       );
       if (existing) {
+        // The default of the required declaration wins, as in Android requiredExtraDefaults.
+        existing.defaultValue =
+          isManifestBoolean(isRequired) && !existing.isRequired
+            ? normalizedDefault || existing.defaultValue
+            : existing.defaultValue || normalizedDefault;
         existing.isRequired = existing.isRequired || isManifestBoolean(isRequired);
         if (!existing.options && Array.isArray(options)) {
           existing.options = options;
@@ -1022,13 +1044,14 @@ class AddonRepository {
         // to the UI; keep the same canonical representation here.
         name: normalizedName.toLowerCase(),
         isRequired: isManifestBoolean(isRequired),
-        options: Array.isArray(options) ? options : null
+        options: Array.isArray(options) ? options : null,
+        defaultValue: normalizedDefault
       });
     };
 
     (Array.isArray(catalog.extra) ? catalog.extra : []).forEach((entry) => {
       const name = typeof entry === "string" ? entry : entry?.name;
-      addExtra(name, entry?.isRequired, entry?.options);
+      addExtra(name, entry?.isRequired, entry?.options, entry?.default);
     });
 
     // Keep legacy extraSupported/extraRequired separate. Android checks those
